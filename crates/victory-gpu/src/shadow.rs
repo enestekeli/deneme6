@@ -129,10 +129,88 @@ enum CardCpu {
     /// sized to exact `len.next_multiple_of(64)` instead of 64 KiB padding.
     /// Held here to keep the backing allocation alive for `Shadow::data`.
     Cpu(#[allow(dead_code)] Box<[u8]>),
+    File(#[allow(dead_code)] FileMirror),
     /// Zero-staging direct VRAM mode for read-only loose windows: no duplicate
     /// CPU copy and no `NON_LOCAL` GPU buffer (`send::take` reads title memory
     /// safely via `copy_mapped`).
     Direct,
+}
+
+// Opt-in, file-backed CPU sides of submission-owned card copies. The file
+// is never imported as a GPU resource. Based on NVIDIA #3824.
+static MIRROR_FOLDER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static FILE_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
+    if !folder.is_absolute() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "CPU mirror folder must be absolute"));
+    }
+    std::fs::create_dir_all(&folder)?;
+    MIRROR_FOLDER.set(folder).map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "CPU mirror folder already configured"))
+}
+
+struct FileMirror {
+    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    _file: std::fs::File,
+    len: usize,
+}
+
+impl FileMirror {
+    fn new(folder: &std::path::Path, len: usize) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+        let file = tempfile::tempfile_in(folder)?;
+        file.set_len(len as u64)?;
+        // SAFETY: the file is live, writable and sized to the view.
+        let at = unsafe {
+            let section = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null());
+            if section.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len);
+            let error = at.Value.is_null().then(std::io::Error::last_os_error);
+            CloseHandle(section);
+            if let Some(error) = error {
+                return Err(error);
+            }
+            at
+        };
+        FILE_MIRROR_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        Ok(Self { at, _file: file, len })
+    }
+}
+
+impl Drop for FileMirror {
+    fn drop(&mut self) {
+        // SAFETY: this value exclusively owns the mapped view.
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at); }
+        FILE_MIRROR_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+    }
+}
+
+fn cpu_backing(len: usize) -> (CardCpu, *mut u8) {
+    if let Some(folder) = MIRROR_FOLDER.get()
+        && len >= 1 << 20
+    {
+        match FileMirror::new(folder, len) {
+            Ok(file) => {
+                let at = file.at.Value.cast::<u8>();
+                return (CardCpu::File(file), at);
+            }
+            Err(error) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!(%error, "file-backed CPU mirror unavailable; using normal CPU heap"));
+            }
+        }
+    }
+    let mut heap = vec![0u8; len].into_boxed_slice();
+    let data = heap.as_mut_ptr();
+    (CardCpu::Cpu(heap), data)
+}
+
+pub(crate) fn file_mirror_bytes() -> u64 {
+    FILE_MIRROR_BYTES.load(Ordering::Relaxed)
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1660,7 +1738,16 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    let kept = if crate::residency::limited_host_ram() { 128 << 20 } else { 512 << 20 };
+    let kept = if crate::host::emergency_pressure() {
+        0
+    } else if crate::residency::limited_host_ram() {
+        128 << 20
+    } else {
+        512 << 20
+    };
+    if v.capacity() > kept || kept == 0 {
+        return;
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -5259,7 +5346,7 @@ impl Shadow {
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let staging = match &card.cpu {
             CardCpu::Gpu(res) => res,
-            CardCpu::Cpu(_) | CardCpu::Direct => &self.buffer,
+            CardCpu::Cpu(_) | CardCpu::File(_) | CardCpu::Direct => &self.buffer,
         };
         Some((staging, before, card.size))
     }
@@ -6075,10 +6162,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 "a buffer's host copy is in the card's memory"
             );
             let alloc_len = (len as usize).max(64).next_multiple_of(64);
-            let mut cpu = vec![0u8; alloc_len].into_boxed_slice();
-            let data = cpu.as_mut_ptr();
+            let (cpu, data) = cpu_backing(alloc_len);
             let card = Card {
-                cpu: CardCpu::Cpu(cpu),
+                cpu,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -6329,9 +6415,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             None => host.shared_buffer(len)?.0,
         };
         let alloc_len = (len as usize).max(64).next_multiple_of(64);
-        let mut heap = vec![0u8; alloc_len].into_boxed_slice();
-        let data = heap.as_mut_ptr();
-        (buffer, data, CardCpu::Cpu(heap))
+        let (cpu, data) = cpu_backing(alloc_len);
+        (buffer, data, cpu)
     } else {
         let (staging, data) = host.shared_buffer(len)?;
         let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
