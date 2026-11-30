@@ -114,7 +114,10 @@ pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool)
     if !no_back() || len == 0 {
         return false;
     }
-    let wc = kind(address) == Kind::WriteCombined && kind(address + len - 1) == Kind::WriteCombined;
+    let wc = address.checked_add(len).is_some_and(|end| {
+        let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+        covered_by_kind(&map, address, end, Kind::WriteCombined)
+    });
     if !wc {
         return false;
     }
@@ -248,6 +251,34 @@ fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind
         }
     }
     map.insert(from, (to, kind));
+}
+
+// Endpoints alone cannot establish ownership of the intervening pages.
+// Do not suppress a readback across an unknown or differently protected gap.
+fn covered_by_kind(map: &BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, expected: Kind) -> bool {
+    if from >= to {
+        return false;
+    }
+    let mut at = from;
+    while at < to {
+        match map.range(..=at).next_back() {
+            Some((_, &(end, kind))) if end > at && kind == expected => at = end,
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn write_combined_endpoints_do_not_hide_a_coherent_or_unknown_gap() {
+    let mut map = BTreeMap::new();
+    insert(&mut map, 0x1000, 0x2000, Kind::WriteCombined);
+    insert(&mut map, 0x3000, 0x4000, Kind::WriteCombined);
+    assert!(!covered_by_kind(&map, 0x1800, 0x3800, Kind::WriteCombined));
+    insert(&mut map, 0x2000, 0x3000, Kind::Cached);
+    assert!(!covered_by_kind(&map, 0x1800, 0x3800, Kind::WriteCombined));
+    insert(&mut map, 0x2000, 0x3000, Kind::WriteCombined);
+    assert!(covered_by_kind(&map, 0x1800, 0x3800, Kind::WriteCombined));
 }
 
 pub(crate) fn kind(address: usize) -> Kind {
