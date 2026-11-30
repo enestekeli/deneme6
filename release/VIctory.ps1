@@ -68,11 +68,14 @@ function Get-Hardware {
 # ---------- settings ----------
 $Defaults = [ordered]@{
     GameDir = ''; Quality = 'Auto'; Resolution = 'Auto'; Console = 'Auto'; FrameRate = 'Locked 30'; RayTracing = 'Off'
-    Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'On'; Extra = ''
+    Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'Smart'; Extra = ''
 }
 function Load-Settings {
     $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
     if (Test-Path $Ini) { Get-Content $Ini | Where-Object { $_ -match '^(\w+)=(.*)$' } | ForEach-Object { $s[$Matches[1]] = $Matches[2] } }
+    # Legacy On meant a full archive warm; migrate normal starts to Smart.
+    if ($s.Precompile -eq 'On') { $s.Precompile = 'Smart' }
+    if ($s.Precompile -notin @('Smart', 'Full', 'Off')) { $s.Precompile = 'Smart' }
     if (-not $s.GameDir) {
         foreach ($d in @((Split-Path $Root), $Root)) { if (Test-Path -LiteralPath (Join-Path $d $GameExeName)) { $s.GameDir = $d; break } }
     }
@@ -315,7 +318,7 @@ function Start-Game($s, $hw) {
     if ($s.Precompile -ne 'Off') {
         if ($f) { $f.Hide() }
         try {
-            Invoke-Preparation $hw ([bool]$BenchmarkCase)
+            Invoke-Preparation $hw ([bool]$BenchmarkCase -or $s.Precompile -eq 'Smart')
         } catch {
             if ($NoGui -or $Warm) { throw }
             Show-Msg $_.Exception.Message 'OK' 'Error' | Out-Null
@@ -536,7 +539,7 @@ if ($BenchmarkCase) {
         $s.FrameGen = 'FSR 3 FG'
     }
     $s.RayTracing = 'Off'; $s.Performance = 'Off'; $s.Overlay = 'On'
-    $s.Window = 'Borderless'; $s.Precompile = 'On'; $s.Extra = ''
+    $s.Window = 'Borderless'; $s.Precompile = 'Smart'; $s.Extra = ''
     $s.Extra = switch ($BenchmarkCase) {
         'recovery-native' { 'VICTORY_THIN_THREADS=4;VICTORY_PIPELINE_WORKERS=2;VICTORY_WINDOW_BUDGET_MB=256' }
         'recovery-profile' { 'VICTORY_THIN_THREADS=4;VICTORY_PIPELINE_WORKERS=2;VICTORY_WINDOW_BUDGET_MB=256;VICTORY_PHASE2_PROFILE=1;VICTORY_DROP_LOG=1' }
@@ -614,7 +617,7 @@ Add-Row 'Window' 'Window' @('Borderless', 'Windowed')
 Add-Row 'F3 overlay at start' 'Overlay' @('Off', 'On')
 Add-Row 'Mouse and keyboard' 'Mouse' @('On', 'Off')
 Add-Row 'Performance mode' 'Performance' @('Off', 'On')
-Add-Row 'Compile shaders first' 'Precompile' @('On', 'Off')
+Add-Row 'Compile shaders first' 'Precompile' @('Smart', 'Full', 'Off')
 
 $gl = New-Object Windows.Forms.Label -Property @{ Text = 'Game folder'; Location = "22,$($y + 3)"; Size = '150,24' }
 $gt = New-Object Windows.Forms.TextBox -Property @{ Text = $s.GameDir; Location = "180,$y"; Size = '230,26'; BackColor = $Panel; ForeColor = $Text; BorderStyle = 'FixedSingle' }
