@@ -40,7 +40,9 @@ $results = foreach ($row in $rows) {
     if ($fatal) { throw "Fatal/OOM marker in $log; inspect before accepting." }
     $start = [double]::Parse($row.StartSeconds,[Globalization.CultureInfo]::InvariantCulture)
     $stats = & (Join-Path $PSScriptRoot 'summarize-frames.ps1') -Path $path -StartSeconds $start -DurationSeconds $DurationSeconds
-    $stats | Add-Member -NotePropertyName Group -NotePropertyValue $row.Group -PassThru
+    $health = & (Join-Path $PSScriptRoot 'summarize-runtime.ps1') -Path $log
+    $stats | Add-Member -NotePropertyName Group -NotePropertyValue $row.Group
+    $stats | Add-Member -NotePropertyName RuntimeHealth -NotePropertyValue $health -PassThru
 }
 function Median($values) {
     $s = @($values | Sort-Object)
@@ -58,6 +60,11 @@ $groups = foreach ($name in @('baseline','candidate')) {
 }
 $results | Format-Table Group,File,AvgFPS,Low1FPS,P99ms,Stalls100ms,MedianDraws -AutoSize
 $groups | Format-Table -AutoSize
+Write-Host 'Whole-session health (not restricted to the measured scene):'
+$results | ForEach-Object {
+    $h = $_.RuntimeHealth
+    [pscustomobject]@{ Group=$_.Group; File=$_.File; PeakSharedPct=$h.PeakSharedPct; MinCommitMiB=$h.MinFreeCommitMiB; Reclaims=$h.ProactiveReclaims; Forced=$h.ForcedReclaims; DepthDrops=$h.DepthDropsLastReport; BuilderSuppressed=$h.BuilderSuppressedLastReport; Unknown=$h.UnknownPipelineCallsLowerBound }
+} | Format-Table -AutoSize
 $b = $groups[0]; $c = $groups[1]
 if ($b.AvgFPS -le 0 -or $b.Low1FPS -le 0 -or $b.P99ms -le 0) { throw 'Invalid baseline metrics.' }
 $drawRatio = if ($b.MedianDraws -gt 0) { $c.MedianDraws / $b.MedianDraws } else { 0 }

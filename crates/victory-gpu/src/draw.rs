@@ -728,6 +728,8 @@ pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Draws refused because a depth-dependent pipeline has an incompatible DSV.
 pub(crate) static DEPTH_TARGET_DROPS: AtomicU64 = AtomicU64::new(0);
+/// Builder dispatches omitted by configuration or by the all-or-none guard.
+pub(crate) static BUILDER_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
@@ -3683,6 +3685,7 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             if crate::pipeline::drop_log_on() {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3795,8 +3798,8 @@ impl State {
         if role == Role::Reflect {
             // (Float RGB: R32G32B32A32, R16G16B16A16, R11G11B10.)
             let float = matches!(of.Format.0, 2 | 10 | 26);
-            once!(format = of.Format.0, width = of.Width, height = of.Height, float, "missed reflection rays' image");
             if !float || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                once!(format = of.Format.0, width = of.Width, height = of.Height, float, "unsupported reflection output view; indirect-light stand-in omitted");
                 return false;
             }
             return crate::ambient::after(list, role, &Views {
@@ -5104,6 +5107,8 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+            #[cfg(not(feature = "diagnostics"))]
+            crate::pipeline::note_drop(self.pipeline as This);
         }
     }
 }
@@ -5226,6 +5231,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         const DRAW: u32 = 0;

@@ -283,9 +283,7 @@ const FUTILE_BACKOFF_MS: u64 = 10_000;
 fn reclaim_cooldown(force: bool, futile: bool, commit: u64) -> u64 {
     if force {
         100
-    } else if commit < FLOOR_COMMIT_BYTES {
-        250
-    } else if futile {
+    } else if futile && commit >= FLOOR_COMMIT_BYTES {
         2_000
     } else {
         250
@@ -11348,11 +11346,12 @@ impl Meter {
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                      GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                     dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                     dropped {dropped:.0} draws/dispatches ({making} pipelines being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth-dependent draws skipped since start: {depth_drops}; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth-dependent draws skipped since start: {depth_drops}; builder dispatches suppressed since start: {builder_suppressed}; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
                     depth_drops = crate::draw::DEPTH_TARGET_DROPS.load(Ordering::Relaxed),
+                    builder_suppressed = crate::draw::BUILDER_SUPPRESSED.load(Ordering::Relaxed),
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
