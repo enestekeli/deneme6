@@ -64,11 +64,21 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        self.write_path(path, &output, false)
+    }
+
+    /// Atomically store an already converted value, replacing an existing entry.
+    /// Unlike a cache hit, a failed replacement is reported to the caller.
+    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<PathBuf> {
+        self.write_path(self.path_for(key), output, true)
+    }
+
+    fn write_path(&self, path: PathBuf, output: &[u8], replace: bool) -> Result<PathBuf> {
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         if let Err(err) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -76,7 +86,7 @@ impl Cache {
         }
         if let Err(err) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
-            if !path.is_file() {
+            if replace || !path.is_file() {
                 return Err(err.into());
             }
         }
