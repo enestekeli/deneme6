@@ -2737,6 +2737,61 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// Translate a title subresource to the same mip, array slice and plane
+/// in a host copy whose largest levels may be absent (NVIDIA #3792).
+#[cfg(any(windows, test))]
+fn held_subresource(sub: u32, levels: u32, base: u32, host_levels: u32, slices_and_planes: u32) -> Option<u32> {
+    let levels = levels.max(1);
+    let host_levels = host_levels.max(1);
+    let slice = sub / levels;
+    let level = (sub % levels).checked_sub(base)?;
+    if slice >= slices_and_planes || level >= host_levels {
+        return None;
+    }
+    slice.checked_mul(host_levels)?.checked_add(level)
+}
+
+/// Map only valid subresources of the actual host copy. Depth/stencil
+/// planes are included using the host's format information rather than
+/// treating the plane index as another mip.
+#[cfg(windows)]
+pub(crate) fn copy_subresource(this: This, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let copy = made_copy(this)?;
+    if copy.texture.as_raw() != texture.as_raw() {
+        return None;
+    }
+    let r = resource(this);
+    // SAFETY: the Arc above retains the texture; feature query writes our structure.
+    let d = unsafe { texture.GetDesc() };
+    let levels = u32::from(r.desc.mip_levels).max(1);
+    let host_levels = u32::from(d.MipLevels).max(1);
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    // Cache-free fast path for single-plane textures. The formats crate
+    // describes the title's planes, including stencil and planar formats.
+    let planes = texture_layout(&r.desc).map_or(1, |t| t.planes.len() as u32);
+    let mapped = held_subresource(sub, levels, copy.base, host_levels, slices.checked_mul(planes)?)?;
+    let side = |v: u64, level: u32| (v >> level.min(63)).max(1);
+    let (title_level, host_level) = (sub % levels, mapped % host_levels);
+    if side(r.desc.width, title_level) != side(d.Width, host_level)
+        || side(u64::from(r.desc.height), title_level) != side(u64::from(d.Height), host_level)
+    {
+        return None;
+    }
+    Some(mapped)
+}
+
+#[cfg(test)]
+#[test]
+fn copy_mip_mapping_preserves_array_and_stencil_plane() {
+    assert_eq!(held_subresource(0, 11, 3, 8, 1), None);
+    assert_eq!(held_subresource(3, 11, 3, 8, 1), Some(0));
+    assert_eq!(held_subresource(26, 11, 3, 8, 4), Some(17));
+    assert_eq!(held_subresource(3, 1, 0, 1, 4), Some(3));
+    assert_eq!(held_subresource(4, 1, 0, 1, 4), None);
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
