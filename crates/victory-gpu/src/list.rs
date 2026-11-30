@@ -1059,6 +1059,15 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+#[cfg(windows)]
+fn note_copy_refused(why: &'static str) {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(count = n, why, "texture copy refused before recording invalid host coordinates");
+    }
+}
+
 /// Copies left out because both sides were one host texture
 /// ([`copy_resource`], [`copy_texture_region`]), since the start.
 #[cfg(windows)]
@@ -1075,6 +1084,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(src),
         ) {
             if unlike(dst, src) {
+                return;
+            }
+            // A whole-resource copy is only legal between identical host
+            // extents and mip counts. Pressure can reduce either copy.
+            // SAFETY: live host textures.
+            let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            if (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count, a.SampleDesc.Quality)
+                != (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count, b.SampleDesc.Quality)
+            {
+                note_copy_refused("whole copy has different host shapes");
                 return;
             }
             // Two title textures over the same memory have one host
@@ -1205,6 +1224,19 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        // Destination is a texture, not a placed buffer footprint.
+        if dst.kind != 0 {
+            note_copy_refused("invalid destination texture copy kind");
+            return;
+        }
+        let Ok(title_sub) = u32::try_from(dst.footprint.offset) else {
+            note_copy_refused("destination subresource index overflow");
+            return;
+        };
+        let Some(dst_sub) = crate::resource::copy_subresource(dst.resource, to, title_sub) else {
+            note_copy_refused("destination mip or plane not held by host");
+            return;
+        };
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
@@ -1248,10 +1280,14 @@ extern "system" fn copy_texture_region(
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            let Some(src_sub) = (src.kind == 0).then(|| u32::try_from(src.footprint.offset).ok())
+                .flatten().and_then(|sub| crate::resource::copy_subresource(src.resource, texture, sub))
+            else {
+                note_copy_refused("source mip or plane not held by host");
+                return;
+            };
+            from.footprint.offset = u64::from(src_sub);
+            same = texture.as_raw() == to.as_raw() && src_sub == dst_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1310,6 +1346,7 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        to_location.footprint.offset = u64::from(dst_sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1384,6 +1421,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let sub = u32::try_from(src.footprint.offset).ok()
+        .and_then(|sub| crate::resource::copy_subresource(src.resource, texture, sub))
+        .ok_or("source readback mip or plane not held")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1394,6 +1434,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
