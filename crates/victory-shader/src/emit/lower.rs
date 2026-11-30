@@ -24,12 +24,18 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+mod trips;
 
 type Why = &'static str;
 
 // Candidate port of NVIDIA #3894. The console's DWORD alignment mode
 // ignores the low two bits; leave the older translator's default intact
 // until its actual SH_MEM_CONFIG and RDNA3 output have been verified.
+fn constant_trips_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CONSTANT_TRIPS").is_some_and(|v| v == "1"))
+}
+
 fn align_dwords() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1"))
@@ -441,6 +447,7 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
 }
@@ -2315,6 +2322,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
         }
     }
@@ -2963,6 +2971,19 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+            }
+        }
+        if !self.counters.is_empty() && constant_trips_enabled() {
+            let defs = trips::defs(p);
+            for &h in self.counters.keys() {
+                let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h].preds.iter().copied()
+                    .filter(|&q| self.block[q].is_some())
+                    .partition(|&q| self.rpo[h] <= self.rpo[q]);
+                if let [latch] = back[..]
+                    && let Some(n) = trips::constant_trip(p, &defs, h, latch, &entries)
+                {
+                    self.trips.insert(h, n);
+                }
             }
         }
         self.cur = self.s.entry;
@@ -13553,10 +13574,11 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        let own = self.trips.get(&to).copied().unwrap_or(0);
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
             named => named,
         };
         let limit = self.s.m.i32(limit);
