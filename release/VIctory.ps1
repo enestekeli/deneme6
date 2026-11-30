@@ -266,6 +266,42 @@ function Copy-OldSaves {
     Copy-Item -LiteralPath (Join-Path $old.FullName $rel) (Join-Path $Root "data\$TitleId") -Recurse
 }
 
+# Best-effort evidence, not an automatic diagnosis. Do not change WER,
+# pagefile, TDR, or administrator settings on the user's computer.
+function Write-BenchmarkCrashEvidence($meta, $stamp) {
+    $from = ([DateTimeOffset]::Parse($meta.StartedUtc)).LocalDateTime.AddSeconds(-5)
+    $to = ([DateTimeOffset]::Parse($meta.EndedUtc)).LocalDateTime.AddSeconds(5)
+    $events = @()
+    $queries = @()
+    foreach ($spec in @(
+        @{ LogName = 'Application'; Id = @(1000,1001,1002); StartTime = $from; EndTime = $to },
+        @{ LogName = 'System'; Id = @(2004,4101); StartTime = $from; EndTime = $to }
+    )) {
+        try {
+            $found = @(Get-WinEvent -FilterHashtable $spec -ErrorAction Stop)
+            foreach ($event in $found) {
+                if ($spec.LogName -eq 'Application' -and $event.Message -notmatch '(?i)victory|RAZDA4A_XEN') { continue }
+                $events += [ordered]@{ Time = $event.TimeCreated; Log = $event.LogName; Id = $event.Id; Provider = $event.ProviderName; Message = $event.Message }
+            }
+            $queries += [ordered]@{ Log = $spec.LogName; Status = 'ok'; Matches = $found.Count }
+        } catch {
+            $queries += [ordered]@{ Log = $spec.LogName; Status = 'unavailable-or-no-events'; Detail = $_.Exception.Message }
+        }
+    }
+    $pagefiles = @()
+    $pagefileError = $null
+    try {
+        $pagefiles = @(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop | Select-Object Name,AllocatedBaseSize,CurrentUsage,PeakUsage)
+    } catch { $pagefileError = $_.Exception.Message }
+    [ordered]@{
+        ExitCode = $meta.ExitCode; ExitHex = $meta.ExitHex; ProcessId = $meta.ProcessId
+        StartedUtc = $meta.StartedUtc; EndedUtc = $meta.EndedUtc
+        EventQueries = $queries; Events = $events
+        Pagefiles = $pagefiles; PagefileQueryError = $pagefileError
+        Note = 'Events are time-correlated, not proof of cause; WER records may appear after collection.'
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $Root "logs\crash-$stamp.json") -Encoding UTF8
+}
+
 function Start-Game($s, $hw) {
     if ($BenchmarkCase -and @(Get-Process -Name victory,RAZDA4A_XEN -ErrorAction SilentlyContinue).Count -gt 0) {
         throw 'Close the existing runtime before starting a benchmark.'
@@ -311,13 +347,22 @@ function Start-Game($s, $hw) {
             IntervalMs = $env:VICTORY_FRAME_INTERVAL_MS; FrameGen = $env:VICTORY_FIDELITYFX_FRAMEGEN
             ExeSHA256 = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
             StartedUtc = [DateTime]::UtcNow.ToString('o'); EndedUtc = $null; ExitCode = $null
+            ProcessId = $null; ExitHex = $null
         }
         $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
-        $p = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs -PassThru -Wait
+        $stdout = Join-Path $Root "logs\run-$stamp.out.log"
+        $stderr = Join-Path $Root "logs\run-$stamp.err.log"
+        $p = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         $meta.EndedUtc = [DateTime]::UtcNow.ToString('o')
         $meta.ExitCode = $p.ExitCode
+        $meta.ProcessId = $p.Id
+        $meta.ExitHex = '0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$p.ExitCode), 0))
         $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
-        if ($p.ExitCode -ne 0) { throw "Runtime exited with code $($p.ExitCode)." }
+        if ($p.ExitCode -ne 0) {
+            try { Write-BenchmarkCrashEvidence $meta $stamp }
+            catch { Write-Warning "Crash evidence collection failed: $($_.Exception.Message)" }
+            throw "Runtime exited with code $($p.ExitCode) ($($meta.ExitHex)). See $stderr and crash-$stamp.json if available."
+        }
         if (-not (Test-Path -LiteralPath $env:VICTORY_FRAME_TIMES_FILE -PathType Leaf)) { throw 'Benchmark produced no frame CSV.' }
     } else { Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs }
 }
