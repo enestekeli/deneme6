@@ -893,14 +893,18 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept > 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    out
+    ranges.truncate(kept);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -910,17 +914,20 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// so a piece that held several ranges was hashed once for each.
 pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
-    let mut out: Vec<CardSpan> = Vec::new();
-    for run in runs {
-        match out.last_mut() {
-            Some(last) if run.first <= last.first + last.pieces => {
-                last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                last.to = last.to.max(run.to);
-            }
-            _ => out.push(run),
+    let mut kept = 0;
+    for i in 0..runs.len() {
+        let run = runs[i];
+        if kept > 0 && run.first <= runs[kept - 1].first + runs[kept - 1].pieces {
+            let last = &mut runs[kept - 1];
+            last.pieces = last.pieces.max(run.first + run.pieces - last.first);
+            last.to = last.to.max(run.to);
+        } else {
+            runs[kept] = run;
+            kept += 1;
         }
     }
-    out
+    runs.truncate(kept);
+    runs
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -967,6 +974,30 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 #[cfg(test)]
 mod card_tests {
     use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+
+    #[test]
+    fn range_compaction_reuses_input_and_matches_reference() {
+        for seed in 0..128usize {
+            let mut ranges: Vec<_> = (0..257).map(|i| {
+                let from = (i * 31 + seed * 17) % 2048;
+                (from, from + (i + seed) % 16 + 1)
+            }).collect();
+            ranges.sort();
+            let mut expected: Vec<(usize, usize)> = Vec::new();
+            for &(a, b) in &ranges {
+                if let Some(last) = expected.last_mut() && a <= last.1 {
+                    last.1 = last.1.max(b);
+                } else {
+                    expected.push((a, b));
+                }
+            }
+            let ptr = ranges.as_ptr();
+            let actual = joined(ranges);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.as_ptr(), ptr);
+        }
+        assert!(joined(Vec::new()).is_empty());
+    }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]

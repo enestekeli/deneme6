@@ -364,14 +364,23 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
-            words.push(s);
-        }
+fn give_back(mut streams: Vec<Vec<u64>>) {
+    if streams.is_empty() {
+        return;
     }
+    // Free oversize allocations before taking the pool lock. Leave excess
+    // eligible streams in the input so their allocations drop after unlock.
+    streams.retain(|s| s.capacity() <= 16 * CHUNK);
+    if streams.is_empty() {
+        return;
+    }
+    let mut words = held(&WORDS);
+    let count = streams.len().min(1024usize.saturating_sub(words.len()));
+    for mut s in streams.drain(..count) {
+        s.clear();
+        words.push(s);
+    }
+    drop(words);
 }
 
 /// A list of ours, closed.

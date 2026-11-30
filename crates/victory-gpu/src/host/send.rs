@@ -359,7 +359,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     };
     if !work.is_empty() {
         let _p2_sp = crate::phase2_prof::span(crate::phase2_prof::t::SEND_PAIRS);
-        crate::land::each_under(work.len(), &one);
+        if work.len() == 1 {
+            one(0);
+        } else {
+            crate::land::each_under(work.len(), &one);
+        }
     }
     let direct_total: u64 = direct_moves.iter().map(|m| m.2 as u64).sum();
     let total_moved = moves.iter().map(|m| m.2 as u64).sum::<u64>() + direct_total;
