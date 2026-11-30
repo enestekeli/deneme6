@@ -147,6 +147,9 @@ fn build() -> [u8; BUILD_LEN] {
         if std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"\0VICTORY_VMEM_ALIGN4=1\0");
         }
+        if std::env::var_os("VICTORY_CONSTANT_TRIPS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"\0VICTORY_CONSTANT_TRIPS=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
