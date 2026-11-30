@@ -1,7 +1,8 @@
 # Screen native benchmark trials. Human checks of scene, rendering and memory remain required.
 param(
     [Parameter(Mandatory)][string]$Manifest,
-    [ValidateRange(30,3600)][double]$DurationSeconds = 180
+    [ValidateRange(30,3600)][double]$DurationSeconds = 180,
+    [switch]$SameSettings
 )
 $ErrorActionPreference = 'Stop'
 $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
@@ -10,6 +11,7 @@ if ($rows.Count -lt 6) { throw 'At least three trials per group are required.' }
 $seen = @{}
 $reference = $null
 $groupIdentity = @{}
+$referenceSettings = $null
 $results = foreach ($row in $rows) {
     if ($row.Group -notin @('baseline','candidate')) { throw 'Group must be baseline or candidate.' }
     $path = if ([IO.Path]::IsPathRooted($row.Path)) { $row.Path } else { Join-Path (Split-Path -Parent $manifestPath) $row.Path }
@@ -24,8 +26,13 @@ $results = foreach ($row in $rows) {
     if ($meta.Schema -ne 2 -or $null -eq $meta.ExitCode -or $meta.ExitCode -ne 0 -or -not $meta.EndedUtc) { throw "Incomplete or failed trial: $path" }
     if ([string]$meta.FrameGen -ne '0') { throw "FG trial excluded from native comparison: $path" }
     if (-not $meta.ExeSHA256 -or -not $meta.GameSHA256 -or -not $meta.Driver -or -not $meta.EffectiveSettings) { throw "Missing binary/driver/settings identity: $path" }
-    if ($meta.Case -in @('profile','fg3','render-diagnostic')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
-    if ($row.Group -eq 'baseline' -and $meta.Case -notin @('baseline','baseline-native')) { throw "Baseline group must use baseline or baseline-native case: $path" }
+    if ($meta.Case -in @('profile','fg3','render-diagnostic','recovery-profile')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
+    if ($row.Group -eq 'baseline' -and $meta.Case -notin @('baseline','baseline-native','recovery-native')) { throw "Baseline group must use baseline, baseline-native or recovery-native case: $path" }
+    if ($SameSettings) {
+        $settings = "$($meta.Case)|$($meta.EffectiveSettings)"
+        if ($null -eq $referenceSettings) { $referenceSettings = $settings }
+        if ($referenceSettings -ne $settings) { throw "Engine-only comparison requires identical case and effective settings: $path" }
+    }
     $identity = @($meta.Cpu,$meta.Threads,$meta.RamGB,$meta.Gpu,$meta.VramGB,$meta.Driver,$meta.OSBuild,$meta.Console,$meta.DisplayMode,$meta.IntervalMs,$meta.GameSHA256) -join '|'
     if ($null -eq $reference) { $reference = $identity }
     if ($reference -ne $identity) { throw "Hardware, driver, console, resolution or cap differs: $path" }
@@ -63,7 +70,7 @@ $groups | Format-Table -AutoSize
 Write-Host 'Whole-session health (not restricted to the measured scene):'
 $results | ForEach-Object {
     $h = $_.RuntimeHealth
-    [pscustomobject]@{ Group=$_.Group; File=$_.File; PeakSharedPct=$h.PeakSharedPct; MinCommitMiB=$h.MinFreeCommitMiB; Reclaims=$h.ProactiveReclaims; Forced=$h.ForcedReclaims; DepthDrops=$h.DepthDropsLastReport; BuilderSuppressed=$h.BuilderSuppressedLastReport; Unknown=$h.UnknownPipelineCallsLowerBound }
+    [pscustomobject]@{ Group=$_.Group; File=$_.File; PeakLocalPct=$h.PeakLocalPct; PeakSharedPct=$h.PeakSharedPct; MinCommitMiB=$h.MinFreeCommitMiB; MinPhysicalMiB=$h.MinFreePhysicalMiB; OverBudget=$h.LocalOverBudgetHeartbeats; Reclaims=$h.ProactiveReclaims; Forced=$h.ForcedReclaims; DepthDrops=$h.DepthDropsLastReport; BuilderSuppressed=$h.BuilderSuppressedLastReport; Unknown=$h.UnknownPipelineCallsLowerBound }
 } | Format-Table -AutoSize
 $b = $groups[0]; $c = $groups[1]
 if ($b.AvgFPS -le 0 -or $b.Low1FPS -le 0 -or $b.P99ms -le 0) { throw 'Invalid baseline metrics.' }
