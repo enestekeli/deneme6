@@ -261,10 +261,17 @@ impl<W: Work> Lane<W> {
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
-        let folded: Vec<W::Ask> =
-            self.lock().items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
-        folded.iter().for_each(W::settle);
         let mut state = self.lock();
+        let folded: Vec<W::Ask> =
+            state.items.iter().filter(|e| e.what.folded()).filter_map(|e| e.what.ask()).collect();
+        // Settling a folded recording may wait on the translating threads,
+        // so release the lane lock only for that slow path. Otherwise keep
+        // the existing guard through the ticket, avoiding a second lock.
+        if !folded.is_empty() {
+            drop(state);
+            folded.iter().for_each(W::settle);
+            state = self.lock();
+        }
         if state.items.is_empty() && state.running.is_none() {
             return;
         }
@@ -391,10 +398,10 @@ impl<W: Work> Lane<W> {
                 if e.number >= limit {
                     break;
                 }
-                has_present |= e.what.shows();
+                let shows = e.what.shows();
+                has_present |= shows;
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     let first = *first_number.get_or_insert(e.number);
-                    let shows = e.what.shows();
                     let mf = e.what.met_fast();
                     let ready_now = match mf {
                         Some(true) => !shows || e.number == first || !forces,
