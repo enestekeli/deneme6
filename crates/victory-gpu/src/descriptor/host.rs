@@ -5127,6 +5127,113 @@ fn constant_twinned(
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
+/// Validate the final (translated, possibly mip-rebased) SRV against the
+/// actual host allocation. The D3D12 create method returns void; malformed
+/// views can remove the device instead of returning an HRESULT.
+fn texture_srv_bounds(d: &D3D12_RESOURCE_DESC, view: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> bool {
+    let (mips, layers) = (u32::from(d.MipLevels), u32::from(d.DepthOrArraySize));
+    let mip = |first: u32, count: u32| first < mips && count != 0 && (count == u32::MAX || count <= mips - first);
+    let array = |first: u32, count: u32| count != 0 && first < layers && count <= layers - first;
+    let plane = |p: u32| crate::resource::host_plane_count(d.Format.0 as u32).is_some_and(|n| p < n);
+    let single = d.SampleDesc.Count == 1;
+    // SAFETY: only the union member selected by ViewDimension is read.
+    unsafe {
+        match view.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let t = view.Anonymous.Texture1D;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && layers == 1 && single && mip(t.MostDetailedMip, t.MipLevels)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let t = view.Anonymous.Texture1DArray;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && single && mip(t.MostDetailedMip, t.MipLevels) && array(t.FirstArraySlice, t.ArraySize)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = view.Anonymous.Texture2D;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && layers == 1 && single && mip(t.MostDetailedMip, t.MipLevels) && plane(t.PlaneSlice)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = view.Anonymous.Texture2DArray;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && single && mip(t.MostDetailedMip, t.MipLevels) && array(t.FirstArraySlice, t.ArraySize) && plane(t.PlaneSlice)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DMS => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && layers == 1 && d.SampleDesc.Count > 1,
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY => {
+                let t = view.Anonymous.Texture2DMSArray;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count > 1 && array(t.FirstArraySlice, t.ArraySize)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let t = view.Anonymous.Texture3D;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && single && mip(t.MostDetailedMip, t.MipLevels)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = view.Anonymous.TextureCube;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && single && layers >= 6 && mip(t.MostDetailedMip, t.MipLevels)
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = view.Anonymous.TextureCubeArray;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && single && mip(t.MostDetailedMip, t.MipLevels)
+                    && t.NumCubes.checked_mul(6).is_some_and(|n| array(t.First2DArrayFace, n))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn texture_uav_bounds(d: &D3D12_RESOURCE_DESC, view: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> bool {
+    let (mips, layers) = (u32::from(d.MipLevels), u32::from(d.DepthOrArraySize));
+    let array = |first: u32, count: u32| count != 0 && first < layers && count <= layers - first;
+    let plane = |p: u32| crate::resource::host_plane_count(d.Format.0 as u32).is_some_and(|n| p < n);
+    if d.SampleDesc.Count != 1 {
+        return false;
+    }
+    // SAFETY: only the union member selected by ViewDimension is read.
+    unsafe {
+        match view.ViewDimension {
+            D3D12_UAV_DIMENSION_TEXTURE1D => d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && layers == 1 && view.Anonymous.Texture1D.MipSlice < mips,
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                let t = view.Anonymous.Texture1DArray;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && t.MipSlice < mips && array(t.FirstArraySlice, t.ArraySize)
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D => {
+                let t = view.Anonymous.Texture2D;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && layers == 1 && t.MipSlice < mips && plane(t.PlaneSlice)
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                let t = view.Anonymous.Texture2DArray;
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && t.MipSlice < mips && array(t.FirstArraySlice, t.ArraySize) && plane(t.PlaneSlice)
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D => {
+                let t = view.Anonymous.Texture3D;
+                let depth = (layers >> t.MipSlice.min(31)).max(1);
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && t.MipSlice < mips && t.FirstWSlice < depth
+                    && t.WSize != 0 && (t.WSize == u32::MAX || t.WSize <= depth - t.FirstWSlice)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn final_texture_view_bounds_reject_invalid_host_mips_and_planes() {
+    let d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 40, Height: 23,
+        DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+    };
+    let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: d.Format, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: 5768,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 }
+        }
+    };
+    assert!(texture_srv_bounds(&d, &v));
+    v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: 1, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
+    assert!(!texture_srv_bounds(&d, &v));
+    v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 1, ResourceMinLODClamp: 0.0 };
+    assert!(!texture_srv_bounds(&d, &v));
+}
+
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
@@ -5243,6 +5350,14 @@ fn make_twinned(
                 {
                     show_prefilled(desc, prefilled);
                 }
+                if let Some(view) = &desc {
+                    // SAFETY: a live texture.
+                    let own = unsafe { texture.GetDesc() };
+                    if !texture_srv_bounds(&own, view) {
+                        once!(format = own.Format.0, dimension = view.ViewDimension.0, mips = own.MipLevels, layers = own.DepthOrArraySize, "invalid texture SRV bounds refused");
+                        return None;
+                    }
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -5303,6 +5418,14 @@ fn make_twinned(
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
+            }
+            if let Some(view) = &desc {
+                // SAFETY: a live texture.
+                let own = unsafe { texture.GetDesc() };
+                if !texture_uav_bounds(&own, view) {
+                    once!(format = own.Format.0, dimension = view.ViewDimension.0, mips = own.MipLevels, layers = own.DepthOrArraySize, "invalid texture UAV bounds refused");
+                    return None;
+                }
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
@@ -5411,6 +5534,26 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, own_mips: u3
         D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
             // SAFETY: the member its dimension says.
             let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+            clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURE1D => {
+            let t = unsafe { &mut desc.Anonymous.Texture1D };
+            clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+            let t = unsafe { &mut desc.Anonymous.Texture1DArray };
+            clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURE3D => {
+            let t = unsafe { &mut desc.Anonymous.Texture3D };
+            clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBE => {
+            let t = unsafe { &mut desc.Anonymous.TextureCube };
+            clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            let t = unsafe { &mut desc.Anonymous.TextureCubeArray };
             clamp_mips(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
         }
         _ => {}
