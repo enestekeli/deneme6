@@ -2,9 +2,12 @@
 param(
     [Parameter(Mandatory)][string]$Manifest,
     [ValidateRange(30,3600)][double]$DurationSeconds = 180,
-    [switch]$SameSettings
+    [switch]$SameSettings,
+    [string[]]$AllowedSettingChanges = @()
 )
 $ErrorActionPreference = 'Stop'
+if ($SameSettings -and $AllowedSettingChanges.Count) { throw 'Choose engine-only SameSettings or an explicit one-variable A/B test.' }
+if ($AllowedSettingChanges.Count -gt 1) { throw 'Change one effective setting per A/B comparison.' }
 $manifestPath = (Resolve-Path -LiteralPath $Manifest).Path
 $rows = @(Import-Csv -LiteralPath $manifestPath)
 if ($rows.Count -lt 6) { throw 'At least three trials per group are required.' }
@@ -23,13 +26,29 @@ $results = foreach ($row in $rows) {
     $stamp = $Matches[1]
     $dir = Split-Path -Parent $path
     $meta = Get-Content -LiteralPath (Join-Path $dir "meta-$stamp.json") -Raw | ConvertFrom-Json
-    if ($meta.Schema -ne 2 -or $null -eq $meta.ExitCode -or $meta.ExitCode -ne 0 -or -not $meta.EndedUtc) { throw "Incomplete or failed trial: $path" }
+    $timer = $meta.Termination -eq 'benchmark-timer' -and [int]$meta.RequestedDurationSeconds -gt 0
+    if ($meta.Schema -ne 2 -or $null -eq $meta.ExitCode -or ($meta.ExitCode -ne 0 -and -not $timer) -or -not $meta.EndedUtc) { throw "Incomplete or failed trial: $path" }
+    if ($timer) {
+        $elapsed = ([datetimeoffset]::Parse($meta.EndedUtc) - [datetimeoffset]::Parse($meta.StartedUtc)).TotalSeconds
+        if ($elapsed -lt ([int]$meta.RequestedDurationSeconds - 1)) { throw "Timer metadata inconsistent: $path" }
+    }
     if ([string]$meta.FrameGen -ne '0') { throw "FG trial excluded from native comparison: $path" }
     if (-not $meta.ExeSHA256 -or -not $meta.GameSHA256 -or -not $meta.Driver -or -not $meta.EffectiveSettings) { throw "Missing binary/driver/settings identity: $path" }
-    if ($meta.Case -in @('profile','fg3','render-diagnostic','recovery-profile','recovery-readback-profile')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
+    if ($meta.Case -in @('profile','fg3','render-diagnostic','recovery-profile','recovery-readback-profile','recovery-serialized-profile','recovery-depth1080','recovery-full-mips','recovery-wc-full')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
     if ($row.Group -eq 'baseline' -and $meta.Case -notin @('baseline','baseline-native','recovery-native')) { throw "Baseline group must use baseline, baseline-native or recovery-native case: $path" }
-    if ($SameSettings) {
-        $settings = "$($meta.Case)|$($meta.EffectiveSettings)"
+    if ($SameSettings -or $AllowedSettingChanges.Count) {
+        $settings = if ($SameSettings) {
+            "$($meta.Case)|$($meta.EffectiveSettings)"
+        } else {
+            # Canonicalize only the setting explicitly named by the caller.
+            # All other effective settings must still match across trials.
+            $effective = $meta.EffectiveSettings | ConvertFrom-Json
+            $normalized = [ordered]@{}
+            foreach ($property in ($effective.PSObject.Properties | Sort-Object Name)) {
+                if ($property.Name -notin $AllowedSettingChanges) { $normalized[$property.Name] = $property.Value }
+            }
+            $normalized | ConvertTo-Json -Compress
+        }
         if ($null -eq $referenceSettings) { $referenceSettings = $settings }
         if ($referenceSettings -ne $settings) { throw "Engine-only comparison requires identical case and effective settings: $path" }
     }
