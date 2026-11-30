@@ -24,8 +24,8 @@ $results = foreach ($row in $rows) {
     if ($meta.Schema -ne 2 -or $null -eq $meta.ExitCode -or $meta.ExitCode -ne 0 -or -not $meta.EndedUtc) { throw "Incomplete or failed trial: $path" }
     if ([string]$meta.FrameGen -ne '0') { throw "FG trial excluded from native comparison: $path" }
     if (-not $meta.ExeSHA256 -or -not $meta.GameSHA256 -or -not $meta.Driver -or -not $meta.EffectiveSettings) { throw "Missing binary/driver/settings identity: $path" }
-    if ($meta.Case -in @('profile','fg3')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
-    if ($row.Group -eq 'baseline' -and $meta.Case -ne 'baseline') { throw "Baseline group must use baseline case: $path" }
+    if ($meta.Case -in @('profile','fg3','render-diagnostic')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
+    if ($row.Group -eq 'baseline' -and $meta.Case -notin @('baseline','baseline-native')) { throw "Baseline group must use baseline or baseline-native case: $path" }
     $identity = @($meta.Cpu,$meta.Threads,$meta.RamGB,$meta.Gpu,$meta.VramGB,$meta.Driver,$meta.OSBuild,$meta.Console,$meta.DisplayMode,$meta.IntervalMs,$meta.GameSHA256) -join '|'
     if ($null -eq $reference) { $reference = $identity }
     if ($reference -ne $identity) { throw "Hardware, driver, console, resolution or cap differs: $path" }

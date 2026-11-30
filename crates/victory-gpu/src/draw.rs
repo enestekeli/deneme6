@@ -726,6 +726,8 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// Draws refused because a depth-dependent pipeline has an incompatible DSV.
+pub(crate) static DEPTH_TARGET_DROPS: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
@@ -1300,6 +1302,38 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Both descriptor bitmaps enumerate unique indices in increasing order.
+/// Merge them linearly instead of sorting the combined list every pass.
+fn merge_heap_slots(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    if a.is_empty() { return b; }
+    if b.is_empty() { return a; }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => { out.push(a[i]); i += 1; }
+            std::cmp::Ordering::Greater => { out.push(b[j]); j += 1; }
+            std::cmp::Ordering::Equal => { out.push(a[i]); i += 1; j += 1; }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+#[test]
+fn heap_slot_merge_matches_sorted_union() {
+    for mask in 0u32..256 {
+        let a: Vec<u32> = (0..8).filter(|i| mask & (1 << i) != 0).collect();
+        let b: Vec<u32> = (0..8).filter(|i| (mask.rotate_left(3) ^ 0xaa) & (1 << i) != 0).collect();
+        let mut expected = a.clone();
+        expected.extend_from_slice(&b);
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(merge_heap_slots(a, b), expected);
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -1336,13 +1370,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         } else if spread {
             let part = (kept.passes % HEAP_ROUND) as u32;
             kept.prune_stale_in_part(part, heap, host);
-            let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-            if !changed.is_empty() {
-                slots.extend(changed);
-                slots.sort_unstable();
-                slots.dedup();
-            }
-            slots
+            merge_heap_slots(host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part), changed)
         } else {
             changed
         };
@@ -1808,7 +1836,7 @@ impl State {
             })
         });
         let dsv = if self.incompatible_depth_target {
-            once!("ignoring a depth target smaller than the color target; depth-dependent draws are skipped");
+            once!(depth_handle = format_args!("{depth:#x}"), depth_size = ?dsv.as_ref().and_then(|(tex, rec)| depth_target_size(tex, rec.depth_desc().as_ref())), color_sizes = ?views.iter().filter_map(|(tex, desc)| tex.and_then(|t| color_target_size(t, desc.as_ref()))).collect::<Vec<_>>(), "ignoring a depth target smaller than the color target; depth-dependent draws are skipped");
             self.depth = 0;
             None
         } else {
@@ -2250,6 +2278,7 @@ impl State {
         let _p2_bind = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_BIND_TOTAL);
         take_writes();
         if !compute && self.incompatible_depth_target && p.requires_depth_target {
+            DEPTH_TARGET_DROPS.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let l = &list.list;

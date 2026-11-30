@@ -179,19 +179,15 @@ struct WorkPermit;
 
 impl WorkPermit {
     fn acquire() -> Self {
-        let mut cap = crate::host::recording_concurrency_cap();
+        let cap = crate::host::recording_concurrency_cap();
         let mut active = held(&ACTIVE_WORKERS);
-        for _ in 0..2 {
-            if *active < cap {
-                break;
-            }
+        if *active >= cap {
+            // A scheduled run may unblock a submission holding other runs'
+            // resources. Never serialize every tiny chunk behind this gate.
             let (guard, _) = WORKER_DONE
-                .wait_timeout(active, std::time::Duration::from_millis(15))
+                .wait_timeout_while(active, std::time::Duration::from_millis(2), |n| *n >= cap)
                 .unwrap_or_else(|e| e.into_inner());
-            drop(guard);
-            // Sampling may call the host; do not hold the worker mutex.
-            cap = crate::host::recording_concurrency_cap();
-            active = held(&ACTIVE_WORKERS);
+            active = guard;
         }
         let escape = *active >= cap;
         *active += 1;
@@ -200,7 +196,7 @@ impl WorkPermit {
         if escape {
             let escapes = PERMIT_ESCAPES.fetch_add(1, Relaxed) + 1;
             if escapes == 1 || escapes.is_multiple_of(1024) {
-                tracing::warn!(active = count, cap, escapes, "thin worker pressure gate timed out; allowing progress");
+                tracing::warn!(active = count, cap, escapes, "thin recording admission above pressure cap; allowing progress");
             }
         }
         WorkPermit
@@ -293,6 +289,9 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        // One permit per nonempty scheduled run, not one per 1024-word
+        // chunk. Keep accounting through subsequent chunks of this run.
+        let mut permit = None;
         loop {
             // A scheduled recording has a single translating worker. Check for
             // work before acquiring a pressure permit, and reuse the existing
@@ -308,7 +307,7 @@ impl Recording {
                 };
                 (chunk, inner.back)
             };
-            let _permit = WorkPermit::acquire();
+            let _ = permit.get_or_insert_with(WorkPermit::acquire);
             let back = if back == 0 {
                 if crate::host::emergency_pressure()
                     && let Some(host) = crate::host::host()

@@ -3596,18 +3596,32 @@ pub(crate) fn let_go_idle() {
         let mut eligible_shared: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
         let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
         let mut gone_keys: Vec<(u64, u64)> = Vec::new();
+        let mut retained_shared = 0u64;
+        let mut retained_ids = std::collections::HashSet::new();
         for (&key, s) in map.iter() {
-            if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
-                continue;
-            }
             let used = s.used.load(Ordering::Relaxed);
             let vram_only = s.card_direct() || s.mapped;
+            let age = if vram_only { vram_idle_ms } else { idle_ms };
+            // Check age and Arc ownership before a COM reference query.
+            let eligible = (!vram_only || !keep_card_windows)
+                && crate::host::long_ago(used, age, IDLE_FRAMES)
+                && Arc::strong_count(s) == 1
+                && crate::host::references(&s.buffer) == 1;
             if vram_only {
-                if !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
+                if eligible {
                     eligible_vram.push((used, key));
                 }
-            } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            } else if s.place.is_some() {
+                // In-place views don't consume an additional shared copy.
+                if eligible {
+                    gone_keys.push(key);
+                }
+            } else if eligible {
                 eligible_shared.push((used, key, Arc::as_ptr(s) as usize, s.len));
+            } else if keep != u64::MAX && retained_ids.insert(Arc::as_ptr(s) as usize) {
+                // Pinned and recently used copies count toward the budget
+                // even though they cannot safely be evicted.
+                retained_shared = retained_shared.saturating_add(s.len);
             }
         }
         if !eligible_vram.is_empty() {
@@ -3624,7 +3638,7 @@ pub(crate) fn let_go_idle() {
                 .iter()
                 .map(|&(used, _, id, len)| (used, len, id))
                 .collect();
-            window_victims(&entries, keep)
+            window_victims(&entries, keep.saturating_sub(retained_shared))
         };
         for i in victims {
             gone_keys.push(eligible_shared[i].1);
@@ -6614,6 +6628,14 @@ mod window_tests {
         assert_eq!(window_victims(&entries, 50 * M), vec![0]);
         // A tighter cap takes the newest as well.
         assert_eq!(window_victims(&entries, 20 * M), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn pinned_windows_consume_the_idle_copy_budget() {
+        let entries = [(1u64, 10u64, 1usize), (2, 20, 2)];
+        let keep = 40u64;
+        assert_eq!(window_victims(&entries, keep.saturating_sub(20)), vec![0]);
+        assert_eq!(window_victims(&entries, keep.saturating_sub(60)), vec![0, 1]);
     }
 
     #[test]

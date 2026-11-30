@@ -277,6 +277,20 @@ const FUTILE_RECLAIM_BYTES: u64 = 128 << 20;
 /// to nothing every 250 ms, got ~5-50 MB back each time and recorded lists
 /// on one thread: minutes at 8 fps instead of 30.
 const FUTILE_BACKOFF_MS: u64 = 10_000;
+
+/// Back off repeated, unproductive proactive sweeps without disabling
+/// actual allocation-failure recovery or the critical commit floor.
+fn reclaim_cooldown(force: bool, futile: bool, commit: u64) -> u64 {
+    if force {
+        100
+    } else if commit < FLOOR_COMMIT_BYTES {
+        250
+    } else if futile {
+        2_000
+    } else {
+        250
+    }
+}
 static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
@@ -5077,6 +5091,7 @@ impl Host {
     /// (deadlock-free via `try_lock`) and immediately buries retired objects.
     pub(crate) fn emergency_reclaim(&self, force_settle: bool, reason: &str) {
         static EMERGENCY_LOCK: Mutex<[Option<u64>; 2]> = Mutex::new([None, None]);
+        static PROACTIVE_FUTILE: AtomicBool = AtomicBool::new(false);
         struct FlagGuard;
         impl Drop for FlagGuard {
             fn drop(&mut self) {
@@ -5102,14 +5117,16 @@ impl Host {
         // Proactive sweeps must not consume the cooldown of the first
         // actual failed allocation. A first call at epoch zero is valid.
         let slot = &mut last[usize::from(force_settle)];
-        let cooldown = if force_settle { 100 } else { 250 };
+        let (commit, _) = sample_pressure(false);
+        let cooldown = reclaim_cooldown(force_settle, PROACTIVE_FUTILE.load(Ordering::Relaxed), commit);
         if slot.is_some_and(|at| now.saturating_sub(at) < cooldown) {
             return;
         }
         *slot = Some(now);
         IN_EMERGENCY.store(true, Ordering::Release);
         let _guard = FlagGuard;
-        let commit_before_mb = available_commit_bytes().map_or(0, |b| b >> 20);
+        let (commit_before, shared_before_pct) = sample_pressure(true);
+        let commit_before_mb = if commit_before == u64::MAX { 0 } else { commit_before >> 20 };
         let drained = crate::list::drain_idle();
         crate::list::thin::trim_backs(0);
         trim_preludes_to(0);
@@ -5145,9 +5162,20 @@ impl Host {
                 tracing::info!(commit_after_mb, "commit reclaim gave nothing back: low commit alone is no emergency for 10 s");
             }
         }
+        if !force_settle {
+            // Shared memory can be the only trigger. Credit real relief in
+            // either domain, rather than repeatedly emptying reusable pools.
+            let futile = commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20
+                && shared_before_pct.saturating_sub(shared_pct) < 2;
+            PROACTIVE_FUTILE.store(futile, Ordering::Relaxed);
+        }
+        // Cooldown starts at completion: a slow sweep must not immediately
+        // trigger another one.
+        *slot = Some(now_ms());
         tracing::warn!(
             reason,
             force_settle,
+            shared_before_pct,
             drained_idle_lists = drained,
             commit_before_mb,
             commit_after_mb,
@@ -11323,7 +11351,8 @@ impl Meter {
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth-dependent draws skipped since start: {depth_drops}; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                    depth_drops = crate::draw::DEPTH_TARGET_DROPS.load(Ordering::Relaxed),
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -13430,6 +13459,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn reclaim_backoff_preserves_oom_and_commit_floor() {
+        let gib = 1 << 30;
+        assert_eq!(super::reclaim_cooldown(false, true, 2 * gib), 2_000);
+        assert_eq!(super::reclaim_cooldown(false, false, 2 * gib), 250);
+        assert_eq!(super::reclaim_cooldown(false, true, gib / 2), 250);
+        assert_eq!(super::reclaim_cooldown(true, true, gib / 2), 100);
     }
 
     #[test]
