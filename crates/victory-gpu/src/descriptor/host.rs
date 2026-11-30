@@ -4018,6 +4018,15 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_record(index, handle, for_draw, None)
+    }
+
+    /// A texture upload may only publish the descriptor it actually read.
+    pub(crate) fn mirror_expected(&self, index: u32, handle: u64, expected: u64) -> Option<View> {
+        self.mirror_record(index, handle, true, Some(expected))
+    }
+
+    fn mirror_record(&self, index: u32, handle: u64, for_draw: bool, expected: Option<u64>) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -4036,6 +4045,9 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        if expected.is_some_and(|e| e != if tag == VIEW_TAG { key } else { 0 }) {
+            return None;
+        }
         // Made from this record, and nothing has changed it: most of the
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
@@ -4048,6 +4060,9 @@ impl HostHeap {
             return Some(view);
         }
         let held = self.made.lock(index);
+        if expected.is_some_and(|e| record_key(handle) != e) {
+            return None;
+        }
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
