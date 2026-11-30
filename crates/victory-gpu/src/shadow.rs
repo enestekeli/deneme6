@@ -129,10 +129,88 @@ enum CardCpu {
     /// sized to exact `len.next_multiple_of(64)` instead of 64 KiB padding.
     /// Held here to keep the backing allocation alive for `Shadow::data`.
     Cpu(#[allow(dead_code)] Box<[u8]>),
+    File(#[allow(dead_code)] FileMirror),
     /// Zero-staging direct VRAM mode for read-only loose windows: no duplicate
     /// CPU copy and no `NON_LOCAL` GPU buffer (`send::take` reads title memory
     /// safely via `copy_mapped`).
     Direct,
+}
+
+// Opt-in, file-backed CPU sides of submission-owned card copies. The file
+// is never imported as a GPU resource. Based on NVIDIA #3824.
+static MIRROR_FOLDER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static FILE_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
+    if !folder.is_absolute() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "CPU mirror folder must be absolute"));
+    }
+    std::fs::create_dir_all(&folder)?;
+    MIRROR_FOLDER.set(folder).map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "CPU mirror folder already configured"))
+}
+
+struct FileMirror {
+    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    _file: std::fs::File,
+    len: usize,
+}
+
+impl FileMirror {
+    fn new(folder: &std::path::Path, len: usize) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+        let file = tempfile::tempfile_in(folder)?;
+        file.set_len(len as u64)?;
+        // SAFETY: the file is live, writable and sized to the view.
+        let at = unsafe {
+            let section = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READWRITE, 0, 0, std::ptr::null());
+            if section.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len);
+            let error = at.Value.is_null().then(std::io::Error::last_os_error);
+            CloseHandle(section);
+            if let Some(error) = error {
+                return Err(error);
+            }
+            at
+        };
+        FILE_MIRROR_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        Ok(Self { at, _file: file, len })
+    }
+}
+
+impl Drop for FileMirror {
+    fn drop(&mut self) {
+        // SAFETY: this value exclusively owns the mapped view.
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at); }
+        FILE_MIRROR_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+    }
+}
+
+fn cpu_backing(len: usize) -> (CardCpu, *mut u8) {
+    if let Some(folder) = MIRROR_FOLDER.get()
+        && len >= 1 << 20
+    {
+        match FileMirror::new(folder, len) {
+            Ok(file) => {
+                let at = file.at.Value.cast::<u8>();
+                return (CardCpu::File(file), at);
+            }
+            Err(error) => {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| tracing::warn!(%error, "file-backed CPU mirror unavailable; using normal CPU heap"));
+            }
+        }
+    }
+    let mut heap = vec![0u8; len].into_boxed_slice();
+    let data = heap.as_mut_ptr();
+    (CardCpu::Cpu(heap), data)
+}
+
+pub(crate) fn file_mirror_bytes() -> u64 {
+    FILE_MIRROR_BYTES.load(Ordering::Relaxed)
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -855,7 +933,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+        copy_parallel(copies);
         return;
     }
     for (src, dst, len) in copies {
@@ -893,14 +971,18 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept > 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    out
+    ranges.truncate(kept);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -910,17 +992,20 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// so a piece that held several ranges was hashed once for each.
 pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
-    let mut out: Vec<CardSpan> = Vec::new();
-    for run in runs {
-        match out.last_mut() {
-            Some(last) if run.first <= last.first + last.pieces => {
-                last.pieces = last.pieces.max(run.first + run.pieces - last.first);
-                last.to = last.to.max(run.to);
-            }
-            _ => out.push(run),
+    let mut kept = 0;
+    for i in 0..runs.len() {
+        let run = runs[i];
+        if kept > 0 && run.first <= runs[kept - 1].first + runs[kept - 1].pieces {
+            let last = &mut runs[kept - 1];
+            last.pieces = last.pieces.max(run.first + run.pieces - last.first);
+            last.to = last.to.max(run.to);
+        } else {
+            runs[kept] = run;
+            kept += 1;
         }
     }
-    out
+    runs.truncate(kept);
+    runs
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -967,6 +1052,30 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 #[cfg(test)]
 mod card_tests {
     use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+
+    #[test]
+    fn range_compaction_reuses_input_and_matches_reference() {
+        for seed in 0..128usize {
+            let mut ranges: Vec<_> = (0..257).map(|i| {
+                let from = (i * 31 + seed * 17) % 2048;
+                (from, from + (i + seed) % 16 + 1)
+            }).collect();
+            ranges.sort();
+            let mut expected: Vec<(usize, usize)> = Vec::new();
+            for &(a, b) in &ranges {
+                if let Some(last) = expected.last_mut() && a <= last.1 {
+                    last.1 = last.1.max(b);
+                } else {
+                    expected.push((a, b));
+                }
+            }
+            let ptr = ranges.as_ptr();
+            let actual = joined(ranges);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.as_ptr(), ptr);
+        }
+        assert!(joined(Vec::new()).is_empty());
+    }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -1629,7 +1738,16 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    let kept = if crate::residency::limited_host_ram() { 128 << 20 } else { 512 << 20 };
+    let kept = if crate::host::emergency_pressure() {
+        0
+    } else if crate::residency::limited_host_ram() {
+        128 << 20
+    } else {
+        512 << 20
+    };
+    if v.capacity() > kept || kept == 0 {
+        return;
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
@@ -2032,27 +2150,17 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    copy_parallel(snaps);
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
-fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+type CopySpan = (usize, usize, usize);
+
+fn copy_groups(copies: Vec<CopySpan>) -> Vec<Vec<CopySpan>> {
+    let mut groups = Vec::new();
+    let mut group = Vec::new();
     let mut bytes = 0;
-    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if !group.is_empty() {
-            jobs.push(Box::new(move || {
-                for (src, dst, len) in group {
-                    // SAFETY: the caller's ranges: a host copy's mapping and
-                    // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-                }
-            }));
-        }
-    };
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
@@ -2061,13 +2169,49 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
             at += n;
             bytes += n;
             if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+                groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    jobs
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    groups
+}
+
+// Each group is exclusively assigned by EachPool's atomic work index.
+// Borrow the immutable copy plan rather than allocating boxed closures and
+// per-job mutexes. All copies finish before the caller can release the ranges.
+fn copy_parallel(copies: Vec<CopySpan>) {
+    let groups = copy_groups(copies);
+    if groups.is_empty() {
+        return;
+    }
+    let run = |i: usize| {
+        for &(src, dst, len) in &groups[i] {
+            // SAFETY: the caller supplies disjoint source/destination ranges;
+            // splitting a range into groups does not change that contract.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    };
+    if groups.len() == 1 {
+        run(0);
+    } else {
+        each_pool().each(groups.len(), &run);
+    }
+}
+
+#[cfg(test)]
+fn copy_jobs(copies: Vec<CopySpan>) -> Vec<Job> {
+    copy_groups(copies).into_iter().map(|group| -> Job {
+        Box::new(move || {
+            for (src, dst, len) in group {
+                // SAFETY: the caller's non-overlapping ranges.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        })
+    }).collect()
 }
 
 /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
@@ -2231,6 +2375,18 @@ mod wide_tests {
 
     /// Copies cut into jobs copy every byte once: long ones, short ones
     /// and empty ones.
+    #[test]
+    fn indexed_copy_plan_preserves_every_byte() {
+        let len = 3 * WIDE_JOB + 123;
+        let src: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut dst = vec![0u8; len];
+        super::copy_parallel(vec![
+            (src.as_ptr() as usize, dst.as_mut_ptr() as usize, 0),
+            (src.as_ptr() as usize, dst.as_mut_ptr() as usize, len),
+        ]);
+        assert_eq!(src, dst);
+    }
+
     #[test]
     fn copies_cut_into_jobs_copy_the_same_bytes() {
         let len = 3 * WIDE_JOB + 12345;
@@ -3565,18 +3721,32 @@ pub(crate) fn let_go_idle() {
         let mut eligible_shared: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
         let mut eligible_vram: Vec<(u64, (u64, u64))> = Vec::new();
         let mut gone_keys: Vec<(u64, u64)> = Vec::new();
+        let mut retained_shared = 0u64;
+        let mut retained_ids = std::collections::HashSet::new();
         for (&key, s) in map.iter() {
-            if Arc::strong_count(s) != 1 || crate::host::references(&s.buffer) != 1 {
-                continue;
-            }
             let used = s.used.load(Ordering::Relaxed);
             let vram_only = s.card_direct() || s.mapped;
+            let age = if vram_only { vram_idle_ms } else { idle_ms };
+            // Check age and Arc ownership before a COM reference query.
+            let eligible = (!vram_only || !keep_card_windows)
+                && crate::host::long_ago(used, age, IDLE_FRAMES)
+                && Arc::strong_count(s) == 1
+                && crate::host::references(&s.buffer) == 1;
             if vram_only {
-                if !keep_card_windows && crate::host::long_ago(used, vram_idle_ms, IDLE_FRAMES) {
+                if eligible {
                     eligible_vram.push((used, key));
                 }
-            } else if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            } else if s.place.is_some() {
+                // In-place views don't consume an additional shared copy.
+                if eligible {
+                    gone_keys.push(key);
+                }
+            } else if eligible {
                 eligible_shared.push((used, key, Arc::as_ptr(s) as usize, s.len));
+            } else if keep != u64::MAX && retained_ids.insert(Arc::as_ptr(s) as usize) {
+                // Pinned and recently used copies count toward the budget
+                // even though they cannot safely be evicted.
+                retained_shared = retained_shared.saturating_add(s.len);
             }
         }
         if !eligible_vram.is_empty() {
@@ -3593,7 +3763,7 @@ pub(crate) fn let_go_idle() {
                 .iter()
                 .map(|&(used, _, id, len)| (used, len, id))
                 .collect();
-            window_victims(&entries, keep)
+            window_victims(&entries, keep.saturating_sub(retained_shared))
         };
         for i in victims {
             gone_keys.push(eligible_shared[i].1);
@@ -5176,7 +5346,7 @@ impl Shadow {
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let staging = match &card.cpu {
             CardCpu::Gpu(res) => res,
-            CardCpu::Cpu(_) | CardCpu::Direct => &self.buffer,
+            CardCpu::Cpu(_) | CardCpu::File(_) | CardCpu::Direct => &self.buffer,
         };
         Some((staging, before, card.size))
     }
@@ -5433,16 +5603,18 @@ impl Shadow {
     pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = std::mem::take(&mut *dirty);
+        // Match `card_dirty`: parallel refresh work may append ranges in an
+        // order where merging only with the last entry leaves touching runs.
+        let ranges = joined(std::mem::take(&mut *dirty));
         let mut sent = card.sent.lock().unwrap();
         sent.forget(merged);
-        sent.note(number, ranges.clone());
+        sent.note_joined(number, ranges.clone());
         ranges
     }
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
     }
 }
 
@@ -5992,10 +6164,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 "a buffer's host copy is in the card's memory"
             );
             let alloc_len = (len as usize).max(64).next_multiple_of(64);
-            let mut cpu = vec![0u8; alloc_len].into_boxed_slice();
-            let data = cpu.as_mut_ptr();
+            let (cpu, data) = cpu_backing(alloc_len);
             let card = Card {
-                cpu: CardCpu::Cpu(cpu),
+                cpu,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -6246,9 +6417,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             None => host.shared_buffer(len)?.0,
         };
         let alloc_len = (len as usize).max(64).next_multiple_of(64);
-        let mut heap = vec![0u8; alloc_len].into_boxed_slice();
-        let data = heap.as_mut_ptr();
-        (buffer, data, CardCpu::Cpu(heap))
+        let (cpu, data) = cpu_backing(alloc_len);
+        (buffer, data, cpu)
     } else {
         let (staging, data) = host.shared_buffer(len)?;
         let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
@@ -6583,6 +6753,14 @@ mod window_tests {
         assert_eq!(window_victims(&entries, 50 * M), vec![0]);
         // A tighter cap takes the newest as well.
         assert_eq!(window_victims(&entries, 20 * M), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn pinned_windows_consume_the_idle_copy_budget() {
+        let entries = [(1u64, 10u64, 1usize), (2, 20, 2)];
+        let keep = 40u64;
+        assert_eq!(window_victims(&entries, keep.saturating_sub(20)), vec![0]);
+        assert_eq!(window_victims(&entries, keep.saturating_sub(60)), vec![0, 1]);
     }
 
     #[test]

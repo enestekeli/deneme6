@@ -13,11 +13,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Hash the same concatenated byte stream without allocating a joined input.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -57,11 +64,21 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        self.write_path(path, &output, false)
+    }
+
+    /// Atomically store an already converted value, replacing an existing entry.
+    /// Unlike a cache hit, a failed replacement is reported to the caller.
+    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<PathBuf> {
+        self.write_path(self.path_for(key), output, true)
+    }
+
+    fn write_path(&self, path: PathBuf, output: &[u8], replace: bool) -> Result<PathBuf> {
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         if let Err(err) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -69,7 +86,7 @@ impl Cache {
         }
         if let Err(err) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
-            if !path.is_file() {
+            if replace || !path.is_file() {
                 return Err(err.into());
             }
         }
@@ -112,6 +129,17 @@ mod tests {
     struct Upper {
         version: u32,
         runs: AtomicUsize,
+    }
+
+    #[test]
+    fn split_cache_keys_match_existing_contiguous_keys() {
+        let converter = Upper { version: 7, runs: AtomicUsize::new(0) };
+        let input: Vec<u8> = (0..8193).map(|n| (n % 251) as u8).collect();
+        for split in [0, 1, 32, 63, 64, 1023, 1024, 4096, input.len()] {
+            let (a, b) = input.split_at(split);
+            assert_eq!(CacheKey::from_parts(&converter, &[a, b]), CacheKey::new(&converter, &input));
+        }
+        assert_eq!(CacheKey::from_parts(&converter, &[]), CacheKey::new(&converter, &[]));
     }
 
     impl Converter for Upper {

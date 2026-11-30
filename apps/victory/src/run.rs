@@ -173,6 +173,11 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    #[cfg(windows)]
+    if execute && std::env::var_os("VICTORY_CARD_CPU_FILE").is_some_and(|v| v == "1") {
+        let folder = cfg.cache_subdir("cpu-mirrors")?.canonicalize()?;
+        victory_hle::cpu_mirror_files(folder)?;
+    }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;

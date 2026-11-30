@@ -485,6 +485,8 @@ pub(crate) struct State {
     depth_handle: u64,
     targets_set: bool,
     incompatible_depth_target: bool,
+    /// An RTV is missing or its CPU descriptor could not be allocated.
+    target_binding_failed: bool,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
@@ -726,6 +728,12 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// Draws refused because a depth-dependent pipeline has an incompatible DSV.
+pub(crate) static DEPTH_TARGET_DROPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TARGET_BIND_DROPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXTURE_HOST_RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Builder dispatches omitted by configuration or by the all-or-none guard.
+pub(crate) static BUILDER_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
 /// the spans and refreshes of their copies, the texture side.
 #[cfg(feature = "diagnostics")]
@@ -893,12 +901,23 @@ impl BufferSweep {
     fn prune_stale_in_part(
         &mut self,
         part: u32,
+        scheduled: &[u32],
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
     ) {
         let step = HEAP_ROUND as usize;
         let mut idx = part as usize;
+        let mut scheduled = scheduled.iter().copied().peekable();
         while idx < self.slot_info.len() {
+            // Slots in this pass are validated below by the normal retain/look
+            // path. Only orphaned cached entries need a separate liveness probe.
+            while scheduled.peek().is_some_and(|&s| (s as usize) < idx) {
+                scheduled.next();
+            }
+            if scheduled.peek().is_some_and(|&s| s as usize == idx) {
+                idx += step;
+                continue;
+            }
             if let Some((old_key, _, _)) = self.slot_info[idx] {
                 let expected = self.slot_meta.get(idx).map_or(0, |m| m.0);
                 let still_valid = expected != 0
@@ -1162,6 +1181,13 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Preserve the existing frame intervals at 30 FPS or faster; do not let
+/// those intervals turn into minute-long stale textures at single-digit FPS.
+/// This is based on the recent frame-time estimate, not a deadline.
+fn recheck_wait_frames(wait: u64, recent_frame_ms: u64) -> u64 {
+    (wait.saturating_mul(33) / recent_frame_ms.max(33)).max(1)
+}
+
 fn next_texture_recheck(unchanged_looks: u8, changed_in_place: bool) -> Option<(u8, u64)> {
     let next = usize::from(unchanged_looks) + 1;
     if let Some(&wait) = RECHECK_FRAMES.get(next) {
@@ -1300,6 +1326,48 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Both descriptor bitmaps enumerate unique indices in increasing order.
+/// Merge them linearly instead of sorting the combined list every pass.
+fn merge_heap_slots(mut a: Vec<u32>, mut b: Vec<u32>) -> Vec<u32> {
+    if a.is_empty() { return b; }
+    if b.is_empty() { return a; }
+    if a.last() < b.first() {
+        a.append(&mut b);
+        return a;
+    }
+    if b.last() < a.first() {
+        b.append(&mut a);
+        return b;
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => { out.push(a[i]); i += 1; }
+            std::cmp::Ordering::Greater => { out.push(b[j]); j += 1; }
+            std::cmp::Ordering::Equal => { out.push(a[i]); i += 1; j += 1; }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+#[test]
+fn heap_slot_merge_matches_sorted_union() {
+    assert_eq!(merge_heap_slots(vec![1, 2], vec![4, 9]), vec![1, 2, 4, 9]);
+    assert_eq!(merge_heap_slots(vec![4, 9], vec![1, 2]), vec![1, 2, 4, 9]);
+    for mask in 0u32..256 {
+        let a: Vec<u32> = (0..8).filter(|i| mask & (1 << i) != 0).collect();
+        let b: Vec<u32> = (0..8).filter(|i| (mask.rotate_left(3) ^ 0xaa) & (1 << i) != 0).collect();
+        let mut expected = a.clone();
+        expected.extend_from_slice(&b);
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(merge_heap_slots(a, b), expected);
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -1335,13 +1403,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             host.buffer_slots()
         } else if spread {
             let part = (kept.passes % HEAP_ROUND) as u32;
-            kept.prune_stale_in_part(part, heap, host);
-            let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-            if !changed.is_empty() {
-                slots.extend(changed);
-                slots.sort_unstable();
-                slots.dedup();
-            }
+            let round = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+            let slots = merge_heap_slots(round, changed);
+            kept.prune_stale_in_part(part, &slots, heap, host);
             slots
         } else {
             changed
@@ -1751,6 +1815,7 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
+        self.target_binding_failed = false;
         let mut views: Few<(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>), 8> =
             Few::default();
         let mut keys: Few<TargetKey, 8> = Few::default();
@@ -1760,6 +1825,7 @@ impl State {
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
                 );
+                self.target_binding_failed = true;
                 continue;
             };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
@@ -1775,6 +1841,13 @@ impl State {
                 if let Some(desc) = null {
                     views.push((None, Some(desc)));
                     keys.push((0, record.key()));
+                } else {
+                    self.target_binding_failed = true;
+                }
+                // An explicitly null RTV is fine; a missing live target is
+                // not. Do not render into the other MRTs in its absence.
+                if !record.resource.is_null() {
+                    self.target_binding_failed = true;
                 }
                 continue;
             };
@@ -1797,7 +1870,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        self.incompatible_depth_target = dsv.as_ref().is_some_and(|(depth, record)| {
+        self.incompatible_depth_target = (depth != 0 && dsv.is_none()) || dsv.as_ref().is_some_and(|(depth, record)| {
             let Some(depth_size) = depth_target_size(depth, record.depth_desc().as_ref()) else {
                 return false;
             };
@@ -1808,7 +1881,7 @@ impl State {
             })
         });
         let dsv = if self.incompatible_depth_target {
-            once!("ignoring a depth target smaller than the color target; depth-dependent draws are skipped");
+            once!(depth_handle = format_args!("{depth:#x}"), depth_size = ?dsv.as_ref().and_then(|(tex, rec)| depth_target_size(tex, rec.depth_desc().as_ref())), color_sizes = ?views.iter().filter_map(|(tex, desc)| tex.and_then(|t| color_target_size(t, desc.as_ref()))).collect::<Vec<_>>(), "ignoring an unavailable or smaller depth target; depth-dependent draws are skipped");
             self.depth = 0;
             None
         } else {
@@ -1816,7 +1889,8 @@ impl State {
         };
         let dsv_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
+        if !self.target_binding_failed && !self.incompatible_depth_target
+            && *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self
                 .host_targets
                 .as_ref()
@@ -1824,20 +1898,29 @@ impl State {
         {
             return;
         }
-        self.host_targets = Some((keys.to_vec(), dsv_key));
+        self.host_targets = None;
+        if self.target_binding_failed {
+            return;
+        }
         const MAX_TARGETS: usize = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize;
         let mut rtv_views = [const { None }; MAX_TARGETS];
         let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); MAX_TARGETS];
         let mut count = 0;
         for &(texture, ref desc) in views.iter().take(MAX_TARGETS) {
             let Some(view) = host.rtv(texture, desc.as_ref()) else {
-                continue;
+                self.target_binding_failed = true;
+                // Do not shift the following MRTs to lower output indices.
+                return;
             };
             rtvs[count] = view.handle;
             rtv_views[count] = Some(view);
             count += 1;
         }
         let dsv = dsv.and_then(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        if dsv_key.is_some() && dsv.is_none() {
+            self.incompatible_depth_target = true;
+            self.depth = 0;
+        }
         // SAFETY: an open list; the views were just made and stay held across the call.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -1849,6 +1932,9 @@ impl State {
         };
         drop(rtv_views);
         drop(dsv);
+        if !self.incompatible_depth_target {
+            self.host_targets = Some((keys.to_vec(), dsv_key));
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -2249,7 +2335,12 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _p2_bind = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_BIND_TOTAL);
         take_writes();
+        if !compute && self.target_binding_failed {
+            TARGET_BIND_DROPS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if !compute && self.incompatible_depth_target && p.requires_depth_target {
+            DEPTH_TARGET_DROPS.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let l = &list.list;
@@ -3126,8 +3217,9 @@ impl State {
         // (`took` is since the last pass, of any heap and list: several a
         // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
         // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
+        let recent_frame_ms = frame_ms(frame, now);
         let most = match look_ms() {
-            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
+            Some(ms) => (ms / recent_frame_ms).clamp(1, 256),
             None => (4000 / took).clamp(16, 256),
         };
         // What a table entry of a texture a shader samples says.
@@ -3226,7 +3318,7 @@ impl State {
                     match next_texture_recheck(unchanged_looks, checked.changed_in_place) {
                         Some((looks, wait)) => {
                             checked.unchanged_looks = looks;
-                            host.texture_slot_recheck(index, write, frame + wait, checked);
+                            host.texture_slot_recheck(index, write, frame + recheck_wait_frames(wait, recent_frame_ms), checked);
                         }
                         None => host.texture_slot_done(index, write, None),
                     }
@@ -3269,7 +3361,7 @@ impl State {
                 host.texture_slot_recheck(
                     index,
                     write,
-                    frame + wait,
+                    frame + recheck_wait_frames(wait, recent_frame_ms),
                     TextureRecheck {
                         address,
                         bytes,
@@ -3339,7 +3431,7 @@ impl State {
                 // (`HostHeap::texture_slot_swaps`), 32 MiB a frame at most.
                 let swaps = !has_its_texture && swap_when_full() && {
                     static SWAPPED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
-                    let bytes = there.map_or(0, |b| b as u64).max(1);
+                    let bytes = there.unwrap_or(0).max(1);
                     let mut s = SWAPPED.lock().unwrap_or_else(|e| e.into_inner());
                     if s.0 != frame {
                         *s = (frame, 0);
@@ -3363,7 +3455,7 @@ impl State {
                             if levels > 0 && resource[0] != 1 && desc[1] == TEXTURE_2D_VIEW && crate::resource::held_only() =>
                         {
                             static REDUCED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
-                            let bytes = (there.map_or(0, |b| b as u64) >> (2 * levels)).max(1);
+                            let bytes = (there.unwrap_or(0) >> (2 * levels)).max(1);
                             let mut s = REDUCED.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
@@ -3424,8 +3516,16 @@ impl State {
                 && !baking
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            let mut upload_key = 0;
             let view = heap.handle(index).and_then(|handle| {
-                if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+                if shows_other || late {
+                    host.prepare_texture_slot(index, handle).map(|(view, key)| {
+                        upload_key = key;
+                        view
+                    })
+                } else {
+                    host.mirror(index, handle, true)
+                }
             });
             let at_once = || {
                 if late && let Some(handle) = heap.handle(index) {
@@ -3442,6 +3542,16 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            if texture.is_none() && crate::resource::host_retryable(resource) {
+                // A transient allocation failure is not an uploaded texture.
+                // Keep this generation queued instead of losing the view until
+                // the title happens to rewrite the descriptor again.
+                TEXTURE_HOST_RETRIES.fetch_add(1, Ordering::Relaxed);
+                // This failure can occur even while the card reports room.
+                // Do not let the room notification make it due immediately.
+                host.texture_slot_retry(index, write, frame + most);
+                continue;
+            }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();
@@ -3467,7 +3577,7 @@ impl State {
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                        host.texture_slot_show_after(list, index, handle, upload_key);
                     }
                 } else {
                     at_once();
@@ -3491,7 +3601,7 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                    host.texture_slot_show_ahead(job, index, handle, upload_key);
                 }
                 if let Taken::New(job) = ahead {
                     crate::texture::ahead::send(job);
@@ -3522,10 +3632,10 @@ impl State {
                 note(Kind::Noticed, away);
             }
             if shows_other && let Some(handle) = heap.handle(index) {
-                host.texture_slot_flip(list, index, handle);
+                host.texture_slot_flip(list, index, handle, upload_key);
             }
             if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+                host.texture_slot_show_after(list, index, handle, upload_key);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -3654,6 +3764,7 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             if crate::pipeline::drop_log_on() {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3766,8 +3877,8 @@ impl State {
         if role == Role::Reflect {
             // (Float RGB: R32G32B32A32, R16G16B16A16, R11G11B10.)
             let float = matches!(of.Format.0, 2 | 10 | 26);
-            once!(format = of.Format.0, width = of.Width, height = of.Height, float, "missed reflection rays' image");
             if !float || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+                once!(format = of.Format.0, width = of.Width, height = of.Height, float, "unsupported reflection output view; indirect-light stand-in omitted");
                 return false;
             }
             return crate::ambient::after(list, role, &Views {
@@ -5075,6 +5186,8 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+            #[cfg(not(feature = "diagnostics"))]
+            crate::pipeline::note_drop(self.pipeline as This);
         }
     }
 }
@@ -5197,6 +5310,7 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         const DRAW: u32 = 0;
@@ -6015,7 +6129,16 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_texture_recheck, staging_budget_per_frame};
+    use super::{next_texture_recheck, recheck_wait_frames, staging_budget_per_frame};
+
+    #[test]
+    fn texture_rechecks_do_not_stretch_with_slow_frames() {
+        assert_eq!(recheck_wait_frames(400, 33), 400);
+        assert_eq!(recheck_wait_frames(400, 16), 400);
+        assert_eq!(recheck_wait_frames(400, 200), 66);
+        assert_eq!(recheck_wait_frames(4, 200), 1);
+        assert_eq!(recheck_wait_frames(1, 2_000), 1);
+    }
 
     #[test]
     fn only_previously_changed_textures_keep_the_final_recheck_interval() {

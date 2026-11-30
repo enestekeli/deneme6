@@ -277,11 +277,25 @@ const FUTILE_RECLAIM_BYTES: u64 = 128 << 20;
 /// to nothing every 250 ms, got ~5-50 MB back each time and recorded lists
 /// on one thread: minutes at 8 fps instead of 30.
 const FUTILE_BACKOFF_MS: u64 = 10_000;
+
+/// Back off repeated, unproductive proactive sweeps without disabling
+/// actual allocation-failure recovery or the critical commit floor.
+fn reclaim_cooldown(force: bool, futile: bool, commit: u64) -> u64 {
+    if force {
+        100
+    } else if futile && commit >= FLOOR_COMMIT_BYTES {
+        2_000
+    } else {
+        250
+    }
+}
 static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static CACHED_SHARED_PCT: AtomicU32 = AtomicU32::new(0);
+static CACHED_LOCAL_PCT: AtomicU32 = AtomicU32::new(0);
+static CACHED_PHYSICAL_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_PRESSURE_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) -> u8 {
@@ -299,6 +313,22 @@ fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) ->
     }
 }
 
+// Separate physical exhaustion and local over-budget from commit-only
+// pressure: a futile commit sweep must not hide these conditions.
+fn other_memory_pressure(physical: u64, commit: u64, local_pct: u32) -> u8 {
+    if local_pct >= 110 || (physical <= 256 << 20 && commit < ELEVATED_COMMIT_BYTES) {
+        2
+    } else if local_pct >= 95 || physical <= 512 << 20 {
+        1
+    } else {
+        0
+    }
+}
+
+fn memory_percent(budget: u64, used: u64) -> Option<u32> {
+    (budget != 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(u128::from(u32::MAX)) as u32)
+}
+
 fn sample_pressure(force: bool) -> (u64, u32) {
     let now = now_ms();
     let last = LAST_PRESSURE_SAMPLE_MS.load(Ordering::Relaxed);
@@ -311,11 +341,16 @@ fn sample_pressure(force: bool) -> (u64, u32) {
         if let Some(commit) = available_commit_bytes() {
             CACHED_COMMIT_BYTES.store(commit, Ordering::Relaxed);
         }
-        if let Some([_, _, s_budget, s_used]) = host().and_then(|h| h.video_memory())
-            && s_budget > 0
-        {
-            let pct = ((u128::from(s_used) * 100) / u128::from(s_budget)) as u32;
-            CACHED_SHARED_PCT.store(pct, Ordering::Relaxed);
+        if let Some(physical) = available_physical_ram() {
+            CACHED_PHYSICAL_BYTES.store(physical, Ordering::Relaxed);
+        }
+        if let Some([v_budget, v_used, s_budget, s_used]) = host().and_then(|h| h.video_memory()) {
+            if let Some(pct) = memory_percent(s_budget, s_used) {
+                CACHED_SHARED_PCT.store(pct, Ordering::Relaxed);
+            }
+            if let Some(pct) = memory_percent(v_budget, v_used) {
+                CACHED_LOCAL_PCT.store(pct, Ordering::Relaxed);
+            }
         }
     }
     (
@@ -330,7 +365,8 @@ pub(crate) fn current_pressure_level() -> u8 {
     }
     let (commit, shared_pct) = sample_pressure(false);
     let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
-    soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile)
+    let base = soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile);
+    base.max(other_memory_pressure(CACHED_PHYSICAL_BYTES.load(Ordering::Relaxed), commit, CACHED_LOCAL_PCT.load(Ordering::Relaxed)))
 }
 
 /// `level` lowered to elevated when only commit (not shared GPU memory, not
@@ -897,9 +933,12 @@ fn sweep() {
             vram_budget_mb = v_budget >> 20,
             shared_mb = s_used >> 20,
             shared_budget_mb = s_budget >> 20,
+            available_commit_mib = ?available_commit_bytes().map(|b| b >> 20),
+            available_physical_mib = ?available_physical_ram().map(|b| b >> 20),
             pool_tex_mb = tex_mb,
             pool_staging_mb = stg_mb,
             shadow_live_mb = crate::shadow::live_span_bytes() >> 20,
+            file_mirror_mb = crate::shadow::file_mirror_bytes() >> 20,
             shared_copies_mb = ?crate::shadow::shared_census(),
             "gpu memory heartbeat"
         );
@@ -3664,16 +3703,36 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let old_len = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    if ranges.len() == old_len {
+        return; // the existing union is already normalized
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut out = 0usize;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if out != 0 && from <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(to);
+        } else {
+            ranges[out] = (from, to);
+            out += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(out);
+}
+
+#[test]
+fn submission_range_union_reuses_storage_and_preserves_coverage() {
+    let mut ranges = Vec::with_capacity(32);
+    ranges.extend([(5, 10), (20, 30)]);
+    let storage = ranges.as_ptr();
+    join_ranges(&mut ranges, [(8, 22), (35, 36), (50, 50), (80, 70)]);
+    assert_eq!(ranges, vec![(5, 30), (35, 36)]);
+    assert_eq!(storage, ranges.as_ptr());
+    join_ranges(&mut ranges, std::iter::empty());
+    assert_eq!(ranges, vec![(5, 30), (35, 36)]);
+    assert_eq!(storage, ranges.as_ptr());
 }
 
 /// Whether anything is in the air.
@@ -4852,21 +4911,32 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
     let lists: Vec<&HostList> = lists.collect();
     let deferred: Vec<_> = lists.iter().map(|l| l.deferred()).collect();
-    let mut last: std::collections::HashMap<(usize, usize), &crate::texback::Back> = std::collections::HashMap::new();
-    for d in &deferred {
-        for back in &d.texture_backs {
-            last.insert(back.range(), back);
-        }
-    }
-    // One after another on this thread: the kept threads' pool takes one
-    // batch at a time, and the submitting thread's refreshes would wait.
-    for back in last.into_values() {
+    let last = last_readbacks_in_order(deferred.iter().flat_map(|d| d.texture_backs.iter()), |back| back.range());
+    // One after another on this thread: distinct, overlapping title
+    // allocations must land in submission order, not HashMap order.
+    for back in last {
         crate::texback::land(back);
     }
     drop(deferred);
     for list in lists {
         read_backs(list, false);
     }
+}
+
+/// Keep the final occurrence of each exact range in original list order.
+fn last_readbacks_in_order<T, K: Eq + std::hash::Hash>(
+    items: impl DoubleEndedIterator<Item = T>, key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept: Vec<T> = items.rev().filter(|item| seen.insert(key(item))).collect();
+    kept.reverse();
+    kept
+}
+
+#[test]
+fn last_readbacks_keep_the_order_of_overlapping_ranges() {
+    let entries = [((0, 10), 1), ((5, 15), 2), ((0, 10), 3), ((3, 12), 4), ((5, 15), 5)];
+    assert_eq!(last_readbacks_in_order(entries.into_iter(), |entry| entry.0), vec![entries[2], entries[3], entries[4]]);
 }
 
 fn read_backs(list: &HostList, textures: bool) {
@@ -5074,23 +5144,43 @@ impl Host {
     /// after an `E_OUTOFMEMORY`. `force_settle` also waits for in-flight work
     /// (deadlock-free via `try_lock`) and immediately buries retired objects.
     pub(crate) fn emergency_reclaim(&self, force_settle: bool, reason: &str) {
-        static EMERGENCY_LOCK: Mutex<u64> = Mutex::new(0);
+        static EMERGENCY_LOCK: Mutex<[Option<u64>; 2]> = Mutex::new([None, None]);
+        static PROACTIVE_FUTILE: AtomicBool = AtomicBool::new(false);
         struct FlagGuard;
         impl Drop for FlagGuard {
             fn drop(&mut self) {
                 IN_EMERGENCY.store(false, Ordering::Release);
             }
         }
-        let mut last = EMERGENCY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let now = now_ms();
-        let cooldown = if force_settle { 100 } else { 250 };
-        if now.saturating_sub(*last) < cooldown {
+        // A proactive reclaim is best effort: a second recording thread must
+        // not queue behind a sweep that is already freeing the same pools.
+        // Allocation-failure recovery retains the blocking path.
+        let mut last = if force_settle {
+            EMERGENCY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match EMERGENCY_LOCK.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        };
+        if !force_settle && current_pressure_level() < 2 {
             return;
         }
-        *last = now;
+        let now = now_ms();
+        // Proactive sweeps must not consume the cooldown of the first
+        // actual failed allocation. A first call at epoch zero is valid.
+        let slot = &mut last[usize::from(force_settle)];
+        let (commit, _) = sample_pressure(false);
+        let cooldown = reclaim_cooldown(force_settle, PROACTIVE_FUTILE.load(Ordering::Relaxed), commit);
+        if slot.is_some_and(|at| now.saturating_sub(at) < cooldown) {
+            return;
+        }
+        *slot = Some(now);
         IN_EMERGENCY.store(true, Ordering::Release);
         let _guard = FlagGuard;
-        let commit_before_mb = available_commit_bytes().map_or(0, |b| b >> 20);
+        let (commit_before, shared_before_pct) = sample_pressure(true);
+        let commit_before_mb = if commit_before == u64::MAX { 0 } else { commit_before >> 20 };
         let drained = crate::list::drain_idle();
         crate::list::thin::trim_backs(0);
         trim_preludes_to(0);
@@ -5126,9 +5216,20 @@ impl Host {
                 tracing::info!(commit_after_mb, "commit reclaim gave nothing back: low commit alone is no emergency for 10 s");
             }
         }
+        if !force_settle {
+            // Shared memory can be the only trigger. Credit real relief in
+            // either domain, rather than repeatedly emptying reusable pools.
+            let futile = commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20
+                && shared_before_pct.saturating_sub(shared_pct) < 2;
+            PROACTIVE_FUTILE.store(futile, Ordering::Relaxed);
+        }
+        // Cooldown starts at completion: a slow sweep must not immediately
+        // trigger another one.
+        *slot = Some(now_ms());
         tracing::warn!(
             reason,
             force_settle,
+            shared_before_pct,
             drained_idle_lists = drained,
             commit_before_mb,
             commit_after_mb,
@@ -10210,8 +10311,11 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
-        crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+        // The workers finish before wide_each returns. Reuse the original
+        // staging vector allocation for the next flush.
+        let due = &self.due;
+        crate::shadow::wide_each(due.len(), |i| due[i].refresh());
+        self.due.clear();
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
@@ -10274,26 +10378,20 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-            if light {
-                // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
-            } else {
-                let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                    .refreshes
-                    .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
-                    .collect();
-                crate::shadow::wide_run(jobs);
-            }
+            // One indexed pass for both watch modes. Preserve the
+            // existing no-op test and completion barrier, but keep the
+            // allocation and avoid per-copy closures on the non-light path.
+            let refreshes = &self.refreshes;
+            crate::shadow::wide_each(refreshes.len(), |i| {
+                let (shadow, from, to) = &refreshes[i];
+                if light && (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Self::update(shadow, *from, *to);
+            });
+            self.refreshes.clear();
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
@@ -10890,6 +10988,7 @@ struct FramePacing {
     started: std::time::Instant,
     since: std::time::Instant,
     last: Option<std::time::Instant>,
+    last_presented: bool,
     last_drawn: u64,
     samples: Vec<f32>,
     csv: Option<std::io::BufWriter<std::fs::File>>,
@@ -10903,21 +11002,24 @@ impl FramePacing {
             .and_then(|path| {
                 let mut file = std::fs::File::create(path).ok()?;
                 use std::io::Write;
-                let _ = writeln!(file, "elapsed_s,dt_ms,draws");
+                let _ = writeln!(file, "elapsed_s,dt_ms,draws,presented");
                 Some(std::io::BufWriter::with_capacity(16 * 1024, file))
             });
         Self {
             started: now,
             since: now,
             last: None,
+            last_presented: false,
             last_drawn: crate::draw::drawn(),
             samples: Vec::with_capacity(512),
             csv,
         }
     }
 
-    fn record(&mut self) {
+    fn record(&mut self, presented: bool) {
         let now = std::time::Instant::now();
+        let previous_presented = std::mem::replace(&mut self.last_presented, presented);
+        let continuous = presented && previous_presented;
         let drawn = crate::draw::drawn();
         let draws = drawn.saturating_sub(self.last_drawn);
         self.last_drawn = drawn;
@@ -10928,7 +11030,7 @@ impl FramePacing {
             if let Some(csv) = self.csv.as_mut() {
                 use std::io::Write;
                 let elapsed_s = (now - self.started).as_secs_f64();
-                let _ = writeln!(csv, "{elapsed_s:.3},{dt_ms:.3},{draws}");
+                let _ = writeln!(csv, "{elapsed_s:.3},{dt_ms:.3},{draws},{}", u8::from(continuous));
             }
         }
         if self.since.elapsed() >= std::time::Duration::from_secs(5) && !self.samples.is_empty() {
@@ -10997,7 +11099,7 @@ impl Meter {
     /// per-frame pacing and periodic telemetry stay alive even when the display
     /// is asleep or occluded (without changing `record_present` semantics).
     fn record_occluded(&mut self, hwnd: HWND) {
-        self.pacing.record();
+        self.pacing.record(false);
         self.occluded_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -11022,9 +11124,14 @@ impl Meter {
         }
         self.last_present = status;
         if status != S_OK {
+            // The caller records occlusion separately. Keep other failed
+            // presents in the CSV too so a measurement cannot hide them.
+            if status != windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
+                self.pacing.record(false);
+            }
             return false;
         }
-        self.pacing.record();
+        self.pacing.record(true);
         self.frame(hwnd);
         true
     }
@@ -11292,10 +11399,14 @@ impl Meter {
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                      GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                     dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                     dropped {dropped:.0} draws/dispatches ({making} pipelines being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth-dependent draws skipped since start: {depth_drops}; incomplete render target bindings skipped: {target_drops}; transient texture host retries: {tex_retries}; builder dispatches suppressed since start: {builder_suppressed}; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                    depth_drops = crate::draw::DEPTH_TARGET_DROPS.load(Ordering::Relaxed),
+                    target_drops = crate::draw::TARGET_BIND_DROPS.load(Ordering::Relaxed),
+                    tex_retries = crate::draw::TEXTURE_HOST_RETRIES.load(Ordering::Relaxed),
+                    builder_suppressed = crate::draw::BUILDER_SUPPRESSED.load(Ordering::Relaxed),
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                     picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -13405,6 +13516,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     #[test]
+    fn reclaim_backoff_preserves_oom_and_commit_floor() {
+        let gib = 1 << 30;
+        assert_eq!(super::reclaim_cooldown(false, true, 2 * gib), 2_000);
+        assert_eq!(super::reclaim_cooldown(false, false, 2 * gib), 250);
+        assert_eq!(super::reclaim_cooldown(false, true, gib / 2), 250);
+        assert_eq!(super::reclaim_cooldown(true, true, gib / 2), 100);
+    }
+
+    #[test]
     fn pressure_classification_and_concurrency_caps() {
         let gib = 1024 * 1024 * 1024;
         assert_eq!(super::classify_pressure(8 * gib, 8 * gib, 4 * gib), 0);
@@ -13418,6 +13538,19 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::soften_futile(2, gib / 2, 30, true), 2);
         assert_eq!(super::soften_futile(2, 2 * gib, 90, true), 2);
         assert_eq!(super::soften_futile(0, 8 * gib, 0, true), 0);
+    }
+
+    #[test]
+    fn local_and_physical_pressure_survive_commit_backoff() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::other_memory_pressure(gib, 8 * gib, 94), 0);
+        assert_eq!(super::other_memory_pressure(gib, 8 * gib, 95), 1);
+        assert_eq!(super::other_memory_pressure(gib, 8 * gib, 110), 2);
+        assert_eq!(super::other_memory_pressure(101 << 20, 2 * gib, 70), 2);
+        assert_eq!(super::other_memory_pressure(101 << 20, 8 * gib, 70), 1);
+        assert_eq!(super::other_memory_pressure(u64::MAX, u64::MAX, 0), 0);
+        assert_eq!(super::memory_percent(4894, 8207), Some(167));
+        assert_eq!(super::memory_percent(0, 8207), None);
     }
 
     #[test]

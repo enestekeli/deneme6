@@ -55,7 +55,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     let residency = crate::residency::on();
     let keep_textures = crate::host::keep_freed() && !(residency && host_pressure);
     let policy = crate::residency::vram_policy();
-    let limit = spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept);
+    let critical = residency && crate::residency::critical_commit();
+    let limit = pressure_spares(
+        spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept),
+        memory,
+        host_pressure,
+        critical,
+    );
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if (residency || (reclaim_on() && limit < policy.pool_spare_kept))
@@ -64,8 +70,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = staging_spares(limit, host_pressure, crate::residency::critical_commit());
+        let staging_limit = staging_spares(limit, host_pressure, critical);
         pool.reclaim(tick, staging_limit, true);
+    }
+}
+
+// Empty, fully rested blocks only: never release a live or resting piece.
+// A sudden DXGI budget contraction must not preserve idle texture heaps.
+fn pressure_spares(limit: usize, memory: Option<[u64; 4]>, host_pressure: bool, critical_commit: bool) -> usize {
+    let over = memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget);
+    if critical_commit || (host_pressure && over) {
+        0
+    } else {
+        limit
     }
 }
 
@@ -953,6 +970,14 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn pressure_spares_drop_only_empty_blocks_at_critical_pressure() {
+        assert_eq!(super::pressure_spares(2, Some([4894, 8207, 7485, 4631]), true, false), 0);
+        assert_eq!(super::pressure_spares(2, Some([4894, 8207, 7485, 4631]), false, false), 2);
+        assert_eq!(super::pressure_spares(2, None, false, true), 0);
+        assert_eq!(super::pressure_spares(2, Some([100, 80, 100, 50]), true, false), 2);
     }
 
     #[test]

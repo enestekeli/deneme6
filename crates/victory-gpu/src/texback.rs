@@ -116,6 +116,14 @@ impl Target {
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
+        if !layout.addressable() {
+            static SAID: OnceLock<Mutex<std::collections::HashSet<u32>>> = OnceLock::new();
+            let mode = layout.desc.swizzle.0;
+            if SAID.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(mode) {
+                tracing::warn!(swizzle = mode, layout = ?layout.desc, "texture readback requires an unsupported console swizzle; no GPU copy scheduled");
+            }
+            return None;
+        }
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, ticket })
@@ -150,6 +158,18 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
     let mips = u32::from(desc.MipLevels.max(1));
+    // The current readback path addresses one plane of a 2D texture. Never
+    // tile a reduced host mip chain back over the title's full-resolution one.
+    let expected = &target.layout.desc;
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Width != u64::from(expected.width) || desc.Height != expected.height
+        || u32::from(desc.DepthOrArraySize) != expected.depth
+        || mips != expected.mips || desc.SampleDesc.Count != 1
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(host_width = desc.Width, host_height = desc.Height, host_mips = mips, title_layout = ?expected, "texture readback rejected: host and title shapes differ"));
+        return None;
+    }
     let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
     let n = subresources as usize;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];

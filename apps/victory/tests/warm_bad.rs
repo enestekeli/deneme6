@@ -80,6 +80,8 @@ fn warm_bad_fingerprint_override_again_and_help() {
     )
     .unwrap();
 
+    // A completion journal from the old implementation may contain refusals.
+    fs::write(pipelines.join("warm-done.txt"), format!("{fp_base} {k_fresh}\n")).unwrap();
     let out_default = run_warm(root.path(), &cache, &[], &[]);
     assert!(
         out_default.contains(&format!("4 pipelines known, 0 made before ({fp_base}), 2 bad; 2 to make")),
@@ -88,19 +90,19 @@ fn warm_bad_fingerprint_override_again_and_help() {
 
     let out_repeat = run_warm(root.path(), &cache, &[], &[]);
     assert!(
-        out_repeat.contains(&format!("4 pipelines known, 2 made before ({fp_base}), 2 bad; 0 to make")),
+        out_repeat.contains(&format!("4 pipelines known, 0 made before ({fp_base}), 4 bad; 0 to make")),
         "{out_repeat}"
     );
 
     let out_override = run_warm(root.path(), &cache, &[("VICTORY_WARM_BAD", "0")], &[]);
     assert!(
-        out_override.contains(&format!("4 pipelines known, 2 made before ({fp_base}), 0 bad; 2 to make")),
+        out_override.contains(&format!("4 pipelines known, 0 made before ({fp_base}), 0 bad; 4 to make")),
         "{out_override}"
     );
 
     let out_again = run_warm(root.path(), &cache, &[], &["--again", "--used"]);
     assert!(
-        out_again.contains(&format!("4 pipelines known, 4 made before ({fp_base}), 2 bad; 2 to make")),
+        out_again.contains(&format!("4 pipelines known, 0 made before ({fp_base}), 4 bad; 2 to make")),
         "{out_again}"
     );
 
@@ -113,15 +115,12 @@ fn warm_bad_fingerprint_override_again_and_help() {
         "{out_new_fp}"
     );
 
-    let done = fs::read_to_string(pipelines.join("warm-done.txt")).unwrap();
-    let new_fp_keys: Vec<_> = done
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(fp, _)| *fp == fp_new)
-        .map(|(_, key)| key)
-        .collect();
-    assert_eq!(
-        new_fp_keys,
-        [k_fp_bad.as_str(), k_fresh.as_str(), k_other.as_str()]
-    );
+    // The synthetic book cannot compile any pipeline. No false completions,
+    // and every attempted refusal is recorded for the new fingerprint.
+    let done = fs::read_to_string(pipelines.join("warm-done-v2.txt")).unwrap();
+    assert!(done.is_empty(), "{done}");
+    let bad = fs::read_to_string(pipelines.join("warm-bad.txt")).unwrap();
+    for key in [&k_fp_bad, &k_fresh, &k_other] {
+        assert!(bad.lines().any(|line| line.starts_with(key.as_str()) && line.contains(&format!("fp={fp_new}")) && line.contains("no host pipeline")), "{bad}");
+    }
 }

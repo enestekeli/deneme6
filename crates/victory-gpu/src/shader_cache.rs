@@ -29,7 +29,7 @@ const FORMAT: u32 = 2;
 /// The build fingerprint ([`build`]) that opens every cache key, in bytes.
 const BUILD_LEN: usize = 32;
 
-use victory_pipeline::{Cache, Converter};
+use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -143,6 +143,10 @@ fn build() -> [u8; BUILD_LEN] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Keep default translations cached; opt-in alignment gets a distinct key.
+        if std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"\0VICTORY_VMEM_ALIGN4=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -185,12 +189,11 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 }
 
 /// The cache entry's converter: the build and the container in, the
-/// encoded translation out. `ran` tells a miss from a hit.
+/// encoded translation out.
 struct Translate<'a, F> {
     translate: F,
     /// The build of the translator, written into the entry.
     source: &'a str,
-    ran: AtomicBool,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
@@ -202,7 +205,6 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
         // The build fingerprint [`build`] wrote; an entry that does not
         // start with a whole one is not one of ours.
         let container = input.get(BUILD_LEN..).ok_or_else(|| {
@@ -237,54 +239,48 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         source,
-        ran: AtomicBool::new(false),
     };
-    let mut old: Option<HostShader> = None;
-    for _ in 0..3 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
-            let ran = converter.ran.load(Ordering::Relaxed);
-            if !ran && made_by != source.as_bytes() {
-                STALE.fetch_add(1, Ordering::Relaxed);
-                if refresh && old.is_none() {
-                    // Translated again in its place; what came out before
-                    // is what the new one is compared with.
-                    tracing::debug!(path = %path.display(), "shader cache entry of an earlier translator; translating again");
-                    old = Some(shader);
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
+    let key = CacheKey::from_parts(&converter, &[&build[..], container]);
+    let path = cache.path_for(&key);
+    let mut old = std::fs::read(&path).ok().and_then(|b| decode(&b));
+    if let Some((shader, made_by)) = old.take() {
+        if made_by != source.as_bytes() {
+            STALE.fetch_add(1, Ordering::Relaxed);
+            if !refresh {
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     tracing::info!("shader translations of an earlier build of the translator (same version) are served; `victory shaders` translates them again");
                 }
             }
-            if let Some(old) = old.take() {
-                REFRESHED.fetch_add(1, Ordering::Relaxed);
-                if old != shader {
-                    CHANGED.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            let (counter, what) = if ran {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(path = %path.display(), "shader {what}");
+        }
+        if !refresh || made_by == source.as_bytes() {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(path = %path.display(), "shader from the cache");
             return Ok(shader);
         }
-        tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
-        let _ = std::fs::remove_file(&path);
+        old = Some((shader, made_by));
     }
+    // Cache persistence is optional. Translate once and retain the result
+    // in memory even if the cache is unwritable. Never delete the old
+    // entry before a replacement is successfully translated and written.
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    let shader = (converter.translate)(container)?;
+    if let Some((old, _)) = old {
+        REFRESHED.fetch_add(1, Ordering::Relaxed);
+        if old != shader {
+            CHANGED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if let Err(error) = cache.store(&key, &encode(&shader, source)) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(%error, path = %path.display(), "shader cache could not be written; using in-memory translation");
+        }
+    }
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
@@ -554,10 +550,36 @@ mod tests {
         let converter = Translate {
             translate,
             source: "build",
-            ran: AtomicBool::new(false),
-        };
+            };
         let error = converter.convert(b"short").unwrap_err();
         assert!(error.to_string().contains("shorter"), "{error}");
+    }
+
+    #[test]
+    fn unwritable_cache_does_not_discard_a_successful_translation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"not a directory").unwrap();
+        let runs = AtomicU64::new(0);
+        let result = cached(&cache, &[7; 32], b"shader", |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        }, false);
+        assert_eq!(result, Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_refresh_preserves_the_previous_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [5; 32];
+        let container = b"refresh failure";
+        assert_eq!(cached_by(&cache, &build, "old", container, |_| Ok(shader()), false), Ok(shader()));
+        assert!(cached_by(&cache, &build, "new", container, |_| Err("unsupported".to_owned()), true).is_err());
+        assert_eq!(cached_by(&cache, &build, "old", container, |_| panic!("old cache was lost"), false), Ok(shader()));
     }
 
     #[test]

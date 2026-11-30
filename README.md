@@ -37,7 +37,7 @@ The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks se
 | Window | Borderless, Windowed | |
 | F3 overlay at start | Off, On | F3 toggles it in game either way |
 | Mouse and keyboard | On, Off | |
-| Advanced switches | `VICTORY_NAME=value` or `MIMALLOC_NAME=value` pairs | `;` separated (values may contain spaces); for testing only |
+| Advanced switches | `KEY=value` pairs (keys starting with `VICTORY_` or `MIMALLOC_`) | `;` separated (values may contain spaces); for testing only |
 
 | Button | What it does |
 |---|---|

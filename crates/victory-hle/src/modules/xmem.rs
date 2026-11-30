@@ -1859,7 +1859,16 @@ impl Op {
 /// the pages goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
-fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
+    static GATHER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if ops.len() > 1 && *GATHER.get_or_init(|| std::env::var_os("VICTORY_MAP_ONCE").is_some_and(|v| v == "1")) {
+        victory_gpu::title_memory_notes_gathered(|| change_inner(physical, ops))
+    } else {
+        change_inner(physical, ops)
+    }
+}
+
+fn change_inner(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     // A page asked to show what it shows already (same section, same page
     // of it, a view of that page alone): nothing to unmap or map. Mapping
     // it again would also make it read-write, losing the write guards on

@@ -1661,6 +1661,15 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// A failed host allocation is retryable unless creation definitively
+/// refused the resource. Independent of lazy creation and of a concurrent
+/// successful allocation between the failed call and this check.
+#[cfg(windows)]
+pub(crate) fn host_retryable(this: This) -> bool {
+    !this.is_null() && resource(this).desc.dimension != BUFFER
+        && !resource(this).host.refused.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
@@ -1827,6 +1836,14 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+// Applies to speculative bindless texture copies only, not required render
+// targets. Even an explicit cache limit or unconditional floor must not
+// admit more copies when the current local budget is already exhausted.
+#[cfg(any(windows, test))]
+fn local_budget_exhausted(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget)
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1885,6 +1902,9 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    if local_budget_exhausted(memory) && crate::residency::on() {
+        return false;
+    }
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -2294,9 +2314,15 @@ pub(crate) fn let_go_idle() {
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
+                // Never collect more candidates than the eviction loop can
+                // inspect. Resume just after the last scanned address.
+                if by_age.len() == PRESSURE_MAX_LOCK_CHECKS {
+                    break;
+                }
             }
         }
-        PRESSURE_FROM.store(if pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
+        let bounded = pressure_scanned == PRESSURE_SWEEP_WINDOW || by_age.len() == PRESSURE_MAX_LOCK_CHECKS;
+        PRESSURE_FROM.store(if bounded { last_at.saturating_add(1) } else { 0 }, Relaxed);
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
@@ -4867,6 +4893,15 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn speculative_texture_floor_cannot_override_exhausted_local_budget() {
+        assert!(super::local_budget_exhausted(Some([4894, 8207, 7485, 4631])));
+        assert!(super::local_budget_exhausted(Some([100, 100, 100, 0])));
+        assert!(!super::local_budget_exhausted(Some([100, 99, 100, 0])));
+        assert!(!super::local_budget_exhausted(Some([0, 100, 100, 0])));
+        assert!(!super::local_budget_exhausted(None));
     }
 
     #[test]
