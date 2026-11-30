@@ -238,7 +238,7 @@ function Copy-OldSaves {
 }
 
 function Start-Game($s, $hw) {
-    if ($BenchmarkCase -and @(Get-Process victory -ErrorAction SilentlyContinue).Count -gt 0) {
+    if ($BenchmarkCase -and @(Get-Process -Name victory,RAZDA4A_XEN -ErrorAction SilentlyContinue).Count -gt 0) {
         throw 'Close the existing runtime before starting a benchmark.'
     }
     if (-not (Test-Ready $s)) { if ($BenchmarkCase) { throw 'Benchmark prerequisites not met.' }; return }
@@ -250,9 +250,24 @@ function Start-Game($s, $hw) {
     # driver change it takes minutes. Closing its window skips the rest; the game starts either way.
     # (A brand-new install has no pipelines recorded: the first session records them, later launches compile.)
     if ($s.Precompile -ne 'Off') {
-        if ($f) { $f.Hide() }
-        Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -Wait
-        if ($f) { $f.Show() }
+        if ($BenchmarkCase) {
+            # Fail closed for measurements; a failed warm run must not be called a warm-cache test.
+            $jobs = [math]::Max(2, [math]::Min(4, [int]($hw.Threads / 2)))
+            Push-Location $Root
+            try {
+                & $Exe shaders (Join-Path $s.GameDir 'shaders.rpf') (Join-Path $s.GameDir $GameExeName)
+                if ($LASTEXITCODE -ne 0) { throw "Shader translation exited with $LASTEXITCODE." }
+                & $Exe warm --used --jobs $jobs
+                if ($LASTEXITCODE -ne 0) { throw "Pipeline warm-up exited with $LASTEXITCODE." }
+            } finally { Pop-Location }
+            if (@(Get-Process -Name victory,RAZDA4A_XEN -ErrorAction SilentlyContinue).Count -gt 0) {
+                throw 'Another runtime is active after shader preparation.'
+            }
+        } else {
+            if ($f) { $f.Hide() }
+            Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -Wait
+            if ($f) { $f.Show() }
+        }
     }
     New-Item -ItemType Directory -Force "$Root\logs" | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
@@ -457,6 +472,10 @@ $f.Location = New-Object Drawing.Point(($work.X + [math]::Max(0, ($work.Width - 
 [void]$f.ShowDialog()
 [Environment]::Exit(0)   # also ends the -NoExit console the .cmd opened
 } catch {
+    if ($BenchmarkCase) {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
+    }
     [void][Windows.Forms.MessageBox]::Show("The launcher hit an error:`n`n$($_.Exception.Message)`n`n$($_.InvocationInfo.PositionMessage)", 'VIctory', 'OK', 'Error')
     [Environment]::Exit(1)
 }
