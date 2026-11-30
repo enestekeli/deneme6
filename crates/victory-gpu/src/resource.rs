@@ -1921,12 +1921,54 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
             // While the PC's memory is short, windows of title memory come
             // first: textures stop three points earlier, so the card keeps
             // room for them (`crate::shadow::ram_tight`).
-            let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * percent
+            queue_counted_use(used) < queue_room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Both admission and optional idle eviction use the identical DXGI
+/// accounting: free texture pool bytes are already reusable, while not-yet
+/// allocated buffer/target reserves are counted as used.
+#[cfg(windows)]
+fn queue_counted_use(used: u64) -> u64 {
+    used.saturating_sub(crate::pool::texture_room())
+        .saturating_add(crate::shadow::card_room_kept())
+        .saturating_add(targets_room_kept())
+}
+
+#[cfg(windows)]
+fn queue_room_line(budget: u64) -> u64 {
+    let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
+    budget / 100 * percent
+}
+
+/// Optional queue-aligned sweep: trigger above the exact admission line,
+/// then ask for a bounded amount below it. Only idle, unreferenced
+/// textures may be released by the existing sweep; no live slot is nulled.
+#[cfg(any(windows, test))]
+fn queue_eviction_target(budget: u64, counted: u64, line: u64) -> u64 {
+    if budget == 0 || line == 0 || counted < line {
+        return 0;
+    }
+    let low = line.saturating_sub(budget / 100 * 6);
+    counted.saturating_sub(low).min(256 << 20)
+}
+
+#[cfg(windows)]
+fn queue_eviction_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_QUEUE_EVICT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+#[test]
+fn queue_eviction_uses_exact_refusal_line_and_bounded_headroom() {
+    let budget = 10u64 << 30;
+    let line = 7u64 << 30;
+    assert_eq!(queue_eviction_target(budget, line - 1, line), 0);
+    assert_eq!(queue_eviction_target(budget, line, line), 256 << 20);
+    assert_eq!(queue_eviction_target(0, line, line), 0);
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2263,10 +2305,18 @@ pub(crate) fn let_go_idle() {
     } else {
         match memory {
             Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
-                crate::residency::vram_keep(budget, used)
+                let used = queue_counted_use(used);
+                let (idle, limit) = crate::residency::vram_keep(budget, used);
+                let target = if queue_eviction_on() {
+                    queue_eviction_target(budget, used, queue_room_line(budget))
+                } else { 0 };
+                if target != 0 && limit == u64::MAX {
+                    (idle.min(3_000), target)
+                } else if target != 0 {
+                    (idle.min(3_000), limit.max(target))
+                } else {
+                    (idle, limit)
+                }
             }
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
         }
