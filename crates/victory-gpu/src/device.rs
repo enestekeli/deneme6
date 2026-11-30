@@ -387,10 +387,10 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             .as_ref()
             .and_then(|w| words(w[0] as usize));
         #[cfg(windows)]
-        if SLOT == 0x218 && loose_compute_inspection() {
-            if let Some(words) = &description {
-                inspect_serialized_compute(words);
-            }
+        if SLOT == 0x218 && loose_compute_inspection()
+            && let Some(words) = &description
+        {
+            inspect_serialized_compute(words);
         }
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
