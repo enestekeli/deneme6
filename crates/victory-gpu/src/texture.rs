@@ -176,10 +176,55 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    written: AliasShape,
+    read: AliasShape,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+// The source at an aliased title address can change format, extent or
+// held mip count. A cached footprint is valid only for its original shape.
+// Adapted from VIctory-NVIDIA #3776, preserving our buffered-only copy path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AliasShape {
+    dimension: i32,
+    width: u64,
+    height: u32,
+    layers: u16,
+    levels: u16,
+    format: i32,
+    samples: u32,
+    quality: u32,
+    layout: i32,
+}
+
+impl AliasShape {
+    fn of(d: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: d.Dimension.0,
+            width: d.Width,
+            height: d.Height,
+            layers: d.DepthOrArraySize,
+            levels: d.MipLevels,
+            format: d.Format.0,
+            samples: d.SampleDesc.Count,
+            quality: d.SampleDesc.Quality,
+            layout: d.Layout.0,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alias_shape_invalidates_old_footprints() {
+    let d = D3D12_RESOURCE_DESC { Width: 256, Height: 256, MipLevels: 4, ..Default::default() };
+    let saved = AliasShape::of(&d);
+    assert!(saved == AliasShape::of(&d));
+    assert!(saved != AliasShape::of(&D3D12_RESOURCE_DESC { MipLevels: 2, ..d }));
+    assert!(saved != AliasShape::of(&D3D12_RESOURCE_DESC { Width: 128, ..d }));
+    assert!(saved != AliasShape::of(&D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT, ..d }));
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -216,14 +261,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let (written, read) = (AliasShape::of(&of_from), AliasShape::of(&of_to));
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
+        if map.get(&(placed as usize)).is_some_and(|t| t.written != written || t.read != read) {
+            // Recorded lists keep their own COM reference to the old buffer.
+            map.remove(&(placed as usize));
+            static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(times = n, ?placed, ?source, "alias footprints rebuilt for changed host textures");
+            }
+        }
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -270,7 +325,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
@@ -295,6 +350,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    written,
+                    read,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
