@@ -5076,7 +5076,7 @@ impl Host {
     /// after an `E_OUTOFMEMORY`. `force_settle` also waits for in-flight work
     /// (deadlock-free via `try_lock`) and immediately buries retired objects.
     pub(crate) fn emergency_reclaim(&self, force_settle: bool, reason: &str) {
-        static EMERGENCY_LOCK: Mutex<u64> = Mutex::new(0);
+        static EMERGENCY_LOCK: Mutex<[Option<u64>; 2]> = Mutex::new([None, None]);
         struct FlagGuard;
         impl Drop for FlagGuard {
             fn drop(&mut self) {
@@ -5099,11 +5099,14 @@ impl Host {
             return;
         }
         let now = now_ms();
+        // Proactive sweeps must not consume the cooldown of the first
+        // actual failed allocation. A first call at epoch zero is valid.
+        let slot = &mut last[usize::from(force_settle)];
         let cooldown = if force_settle { 100 } else { 250 };
-        if now.saturating_sub(*last) < cooldown {
+        if slot.is_some_and(|at| now.saturating_sub(at) < cooldown) {
             return;
         }
-        *last = now;
+        *slot = Some(now);
         IN_EMERGENCY.store(true, Ordering::Release);
         let _guard = FlagGuard;
         let commit_before_mb = available_commit_bytes().map_or(0, |b| b >> 20);

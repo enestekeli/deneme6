@@ -168,44 +168,51 @@ static WORK: Condvar = Condvar::new();
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 const BACKS_MOST: usize = 512;
 
-/// Active worker count translating thin recordings; unbounded during normal
-/// operation, throttled during low commit or Shared GPU spikes so 4+ command
-/// allocators never expand simultaneously into `E_OUTOFMEMORY`.
+/// Track every translating worker, even one admitted before pressure rose.
+/// The bounded escape is intentional: a translation may depend on work
+/// queued behind another translation, so this is not a hard semaphore.
 static ACTIVE_WORKERS: Mutex<usize> = Mutex::new(0);
 static WORKER_DONE: Condvar = Condvar::new();
+static PERMIT_ESCAPES: AtomicU64 = AtomicU64::new(0);
 
-struct WorkPermit(bool);
+struct WorkPermit;
 
 impl WorkPermit {
     fn acquire() -> Self {
-        let cap = crate::host::recording_concurrency_cap();
-        if cap == usize::MAX {
-            return WorkPermit(false);
-        }
-        let mut active = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut spins = 0u32;
-        while *active >= cap && spins < 2 {
-            spins += 1;
+        let mut cap = crate::host::recording_concurrency_cap();
+        let mut active = held(&ACTIVE_WORKERS);
+        for _ in 0..2 {
+            if *active < cap {
+                break;
+            }
             let (guard, _) = WORKER_DONE
                 .wait_timeout(active, std::time::Duration::from_millis(15))
                 .unwrap_or_else(|e| e.into_inner());
-            active = guard;
-            if *active < crate::host::recording_concurrency_cap() {
-                break;
+            drop(guard);
+            // Sampling may call the host; do not hold the worker mutex.
+            cap = crate::host::recording_concurrency_cap();
+            active = held(&ACTIVE_WORKERS);
+        }
+        let escape = *active >= cap;
+        *active += 1;
+        let count = *active;
+        drop(active);
+        if escape {
+            let escapes = PERMIT_ESCAPES.fetch_add(1, Relaxed) + 1;
+            if escapes == 1 || escapes.is_multiple_of(1024) {
+                tracing::warn!(active = count, cap, escapes, "thin worker pressure gate timed out; allowing progress");
             }
         }
-        *active += 1;
-        WorkPermit(true)
+        WorkPermit
     }
 }
 
 impl Drop for WorkPermit {
     fn drop(&mut self) {
-        if self.0 {
-            let mut active = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-            *active = active.saturating_sub(1);
-            WORKER_DONE.notify_all();
-        }
+        let mut active = held(&ACTIVE_WORKERS);
+        *active -= 1;
+        drop(active);
+        WORKER_DONE.notify_all();
     }
 }
 

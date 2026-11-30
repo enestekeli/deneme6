@@ -2294,9 +2294,15 @@ pub(crate) fn let_go_idle() {
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
+                // Never collect more candidates than the eviction loop can
+                // inspect. Resume just after the last scanned address.
+                if by_age.len() == PRESSURE_MAX_LOCK_CHECKS {
+                    break;
+                }
             }
         }
-        PRESSURE_FROM.store(if pressure_scanned == PRESSURE_SWEEP_WINDOW { last_at + 1 } else { 0 }, Relaxed);
+        let bounded = pressure_scanned == PRESSURE_SWEEP_WINDOW || by_age.len() == PRESSURE_MAX_LOCK_CHECKS;
+        PRESSURE_FROM.store(if bounded { last_at.saturating_add(1) } else { 0 }, Relaxed);
         by_age.sort_unstable();
     }
     // Without one, while textures are kept for minutes, a part of them at
