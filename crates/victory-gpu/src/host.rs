@@ -5081,7 +5081,21 @@ impl Host {
                 IN_EMERGENCY.store(false, Ordering::Release);
             }
         }
-        let mut last = EMERGENCY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A proactive reclaim is best effort: a second recording thread must
+        // not queue behind a sweep that is already freeing the same pools.
+        // Allocation-failure recovery retains the blocking path.
+        let mut last = if force_settle {
+            EMERGENCY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match EMERGENCY_LOCK.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+        };
+        if !force_settle && current_pressure_level() < 2 {
+            return;
+        }
         let now = now_ms();
         let cooldown = if force_settle { 100 } else { 250 };
         if now.saturating_sub(*last) < cooldown {

@@ -2,7 +2,7 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','profile')][string]$BenchmarkCase,
+    [ValidateSet('baseline','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
     [string]$RuntimeRoot,
     [string]$GameDirectory
@@ -396,6 +396,9 @@ if ($BenchmarkCase) {
         'land2'      { 'VICTORY_LAND_THREADS=2' }
         'helper'     { 'VICTORY_HELPER_PRIORITY=1' }
         'submit2'    { 'VICTORY_SUBMIT_FRAMES=2' }
+        'ram-cache64' { 'VICTORY_STAGING_MAX_MB=64' }
+        'vram-keep68' { 'VICTORY_TEXTURE_KEEP_PERCENT=68' }
+        'vram-room80' { 'VICTORY_TEXTURE_ROOM_PERCENT=80' }
         'profile'    { 'VICTORY_PHASE2_PROFILE=1' }
         default      { '' }
     }

@@ -30,6 +30,9 @@ Use a reproducible save and route; run three baseline trials and three trials of
 | pipeline24 | Shorter graphics pipeline wait budget |
 | heap | Disable heap recheck (verify animated surfaces and textures) |
 | texture512 | Lower texture resolution ceiling (verify picture quality) |
+| ram-cache64 | Reduce the staging allocation ceiling from 96 to 64 MiB (may slow streaming) |
+| vram-keep68 | Keep idle textures until 68% rather than 60% of local budget (may increase commit) |
+| vram-room80 | Admit textures to 80% rather than 75% of local budget (watch shared GPU memory) |
 | profile | Detailed CPU/lock/OS profiler |
 
 Change only the case argument. Compare 180-second intervals using the CSV elapsed time of the identical scene; record scene start separately for each run.
@@ -47,3 +50,7 @@ Accept changes only after repeatable native FPS or tail-latency improvement, no 
 The thin-list mutex change is a separate source commit and requires a Windows MSVC release build. Use a separate copy of the runtime directory; replace its executable with the candidate build only in that copy. Reuse the same save and matching warmed caches, keeping baseline binaries intact. Record the executable SHA-256 for both trials. No measured performance gain is claimed until the A/B is complete.
 
 Do not merge into main until Windows CI and real hardware validation are complete.
+
+## RAM and VRAM candidates
+
+Use the engine candidate with the same baseline settings first. The proactive reclaim path no longer waits for another reclaim, and the low-commit texture keep watermark never rises above an explicit low setting. Forced allocation-failure recovery still waits as before. Run the three memory cases individually, not combined; keep texture quality and the route identical. Measure local/shared GPU memory and commit alongside frame times; reject higher texture retention if it increases paging, missing textures or stalls. These settings are experiments, not new production defaults.
