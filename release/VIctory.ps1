@@ -1,6 +1,12 @@
 # VIctory launcher: detects the PC, picks settings for a steady 30 fps, runs the game.
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
-param([switch]$NoGui, [switch]$Warm)
+param(
+    [switch]$NoGui, [switch]$Warm,
+    [ValidateSet('baseline','thin4','lane','pipeline24','heap','texture512','workers2','join12','profile')][string]$BenchmarkCase,
+    [switch]$BenchmarkUncapped
+)
+if ($BenchmarkCase -and (-not $NoGui -or $Warm)) { throw 'BenchmarkCase requires -NoGui and cannot be combined with -Warm.' }
+if ($BenchmarkUncapped -and -not $BenchmarkCase) { throw 'BenchmarkUncapped requires BenchmarkCase.' }
 $ErrorActionPreference = 'Stop'
 # The .cmd starts PowerShell in a visible console with -NoExit, so that if anything fails before the
 # window opens the error stays on screen. Once this script runs, hide that console.
@@ -232,7 +238,10 @@ function Copy-OldSaves {
 }
 
 function Start-Game($s, $hw) {
-    if (-not (Test-Ready $s)) { return }
+    if ($BenchmarkCase -and @(Get-Process victory -ErrorAction SilentlyContinue).Count -gt 0) {
+        throw 'Close the existing runtime before starting a benchmark.'
+    }
+    if (-not (Test-Ready $s)) { if ($BenchmarkCase) { throw 'Benchmark prerequisites not met.' }; return }
     if (-not $NoGui) { Copy-OldSaves }
     $tier = Get-Tier $hw $s
     Set-GameEnv $s $tier
@@ -246,13 +255,20 @@ function Start-Game($s, $hw) {
         if ($f) { $f.Show() }
     }
     New-Item -ItemType Directory -Force "$Root\logs" | Out-Null
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    if ($BenchmarkCase) { $stamp = "bench-$BenchmarkCase-$stamp" }
     $env:VICTORY_LOG_FILE = "$Root\logs\run-$stamp.log"
     $env:VICTORY_FRAME_TIMES_FILE = "$Root\logs\frames-$stamp.csv"
     @("$($hw.Cpu) | $($hw.Threads) threads | $($hw.RamGB) GB RAM | $($hw.Gpu) $($hw.Gen) $($hw.VramGB) GB", $tier.Summary, "console=$($tier.Console)") +
         (Get-ChildItem env: | Where-Object Name -match '^(VICTORY|MIMALLOC)_' | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) |
         Set-Content "$Root\logs\settings-$stamp.txt"
-    Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList @('run', '--console', $tier.Console, "`"$(Join-Path $s.GameDir $GameExeName)`"", '--execute')
+    $runArgs = @('run', '--console', $tier.Console, "`"$(Join-Path $s.GameDir $GameExeName)`"", '--execute')
+    if ($BenchmarkCase) {
+        Write-Host "Benchmark $BenchmarkCase : $($tier.Summary)"
+        Write-Host "Frame times: $env:VICTORY_FRAME_TIMES_FILE"
+        $p = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs -PassThru -Wait
+        if ($p.ExitCode -ne 0) { throw "Runtime exited with code $($p.ExitCode)." }
+    } else { Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs }
 }
 
 # Temp batch file: translate all shaders (shaders.rpf + the game exe), then compile every recorded pipeline.
@@ -342,6 +358,25 @@ function Check-Update {
 try {
 $hw = Get-Hardware
 $s = Load-Settings
+if ($BenchmarkCase) {
+    # In-memory only; do not overwrite the user's INI or use inherited extra switches.
+    $s.Quality = 'Medium'; $s.Resolution = '1080p'; $s.Console = 'Series S'
+    $s.FrameRate = if ($BenchmarkUncapped) { 'Uncapped (unstable)' } else { 'Locked 30' }
+    $s.Upscaler = 'FSR 3'; $s.UpscaleQuality = 'Performance'; $s.FrameGen = 'Off'
+    $s.RayTracing = 'Off'; $s.Performance = 'Off'; $s.Overlay = 'On'
+    $s.Window = 'Borderless'; $s.Precompile = 'On'; $s.Extra = ''
+    $s.Extra = switch ($BenchmarkCase) {
+        'thin4'      { 'VICTORY_THIN_THREADS=4' }
+        'lane'       { 'VICTORY_LANE_CORE=1' }
+        'pipeline24' { 'VICTORY_PIPELINE_WAIT_MS=24' }
+        'heap'       { 'VICTORY_HEAP_RECHECK=0' }
+        'texture512' { 'VICTORY_TEXTURE_MAX=512' }
+        'workers2'   { 'VICTORY_PIPELINE_WORKERS=2' }
+        'join12'     { 'VICTORY_JOIN_PARTS=12' }
+        'profile'    { 'VICTORY_PHASE2_PROFILE=1' }
+        default      { '' }
+    }
+}
 if ($NoGui) { Start-Game $s $hw; exit }
 if ($Warm) {
     if (-not (Test-Ready $s)) { exit 1 }
