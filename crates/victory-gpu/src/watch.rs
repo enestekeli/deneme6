@@ -1138,6 +1138,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
+    #[cfg(test)]
+    test_ask_once_begin();
     // Both parts under one hold of everything: a second hold waited for the
     // other threads' askings again (0.5 ms a time, run fills-ab3), and no
     // other asking comes between the two parts.
@@ -1278,6 +1280,10 @@ pub(crate) fn alone_line(frames: f64) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    #[cfg(test)]
+    let _test_gate = test_ask_once_end_gate();
+    #[cfg(test)]
+    let _test_release = TestAskOnceRelease;
     // Renderer port #7: none standing is seen shared.
     if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
@@ -1287,6 +1293,39 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+    }
+}
+
+// The runtime has one submitting lane, hence only one standing submission
+// asking. Unit tests run several synthetic submissions in parallel unless we
+// preserve that process-wide invariant here.
+#[cfg(test)]
+static TEST_ASK_ONCE: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ASK_ONCE_HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_ask_once_begin() {
+    let held = TEST_ASK_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    TEST_ASK_ONCE_HELD.with_borrow_mut(|slot| *slot = Some(held));
+}
+
+#[cfg(test)]
+fn test_ask_once_end_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
+    let owns_gate = TEST_ASK_ONCE_HELD.with_borrow(Option::is_some);
+    (!owns_gate).then(|| TEST_ASK_ONCE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+struct TestAskOnceRelease;
+
+#[cfg(test)]
+impl Drop for TestAskOnceRelease {
+    fn drop(&mut self) {
+        TEST_ASK_ONCE_HELD.with_borrow_mut(Option::take);
     }
 }
 
@@ -4349,6 +4388,9 @@ mod tests {
             MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
         };
         assert_ne!(view, 0);
+        // Parallel tests may have just released a view at this address. Drop
+        // their stale guard bookkeeping before protecting the fresh mapping.
+        title_memory_unmapping(view, 2 * BLOCK);
         assert!(guard(view, view + 2 * BLOCK).is_some()); // now read-only
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"from the disk").unwrap();
