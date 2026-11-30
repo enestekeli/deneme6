@@ -27,6 +27,14 @@ pub(super) mod intersect;
 
 type Why = &'static str;
 
+// Candidate port of NVIDIA #3894. The console's DWORD alignment mode
+// ignores the low two bits; leave the older translator's default intact
+// until its actual SH_MEM_CONFIG and RDNA3 output have been verified.
+fn align_dwords() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -4095,7 +4103,11 @@ impl<'a> Lower<'a> {
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            let (mut lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            if align_dwords() {
+                let mask = self.s.m.i32(!3u32);
+                lo = self.s.m.bin(self.cur, Bin::And, lo, mask);
+            }
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -6941,6 +6953,10 @@ impl<'a> Lower<'a> {
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        if align_dwords() {
+            let mask = self.s.m.i32(!3u32);
+            addr = self.s.m.bin(c, Bin::And, addr, mask);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
@@ -12886,6 +12902,16 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), r, None);
             }
             return Ok(());
+        }
+        if align_dwords() && !typed && format.is_none() && narrow.is_none() && atomic.is_none() {
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            let mask = self.s.m.i32(!3u32);
+            off = self.s.m.bin(self.cur, Bin::And, off, mask);
         }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
