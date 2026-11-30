@@ -855,7 +855,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+        copy_parallel(copies);
         return;
     }
     for (src, dst, len) in copies {
@@ -2063,27 +2063,17 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    copy_parallel(snaps);
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
-fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
-    let mut jobs: Vec<Job> = Vec::new();
-    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+type CopySpan = (usize, usize, usize);
+
+fn copy_groups(copies: Vec<CopySpan>) -> Vec<Vec<CopySpan>> {
+    let mut groups = Vec::new();
+    let mut group = Vec::new();
     let mut bytes = 0;
-    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
-        let group = std::mem::take(group);
-        if !group.is_empty() {
-            jobs.push(Box::new(move || {
-                for (src, dst, len) in group {
-                    // SAFETY: the caller's ranges: a host copy's mapping and
-                    // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-                }
-            }));
-        }
-    };
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
@@ -2092,13 +2082,49 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
             at += n;
             bytes += n;
             if bytes >= WIDE_JOB {
-                flush(&mut group, &mut jobs);
+                groups.push(std::mem::take(&mut group));
                 bytes = 0;
             }
         }
     }
-    flush(&mut group, &mut jobs);
-    jobs
+    if !group.is_empty() {
+        groups.push(group);
+    }
+    groups
+}
+
+// Each group is exclusively assigned by EachPool's atomic work index.
+// Borrow the immutable copy plan rather than allocating boxed closures and
+// per-job mutexes. All copies finish before the caller can release the ranges.
+fn copy_parallel(copies: Vec<CopySpan>) {
+    let groups = copy_groups(copies);
+    if groups.is_empty() {
+        return;
+    }
+    let run = |i: usize| {
+        for &(src, dst, len) in &groups[i] {
+            // SAFETY: the caller supplies disjoint source/destination ranges;
+            // splitting a range into groups does not change that contract.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    };
+    if groups.len() == 1 {
+        run(0);
+    } else {
+        each_pool().each(groups.len(), &run);
+    }
+}
+
+#[cfg(test)]
+fn copy_jobs(copies: Vec<CopySpan>) -> Vec<Job> {
+    copy_groups(copies).into_iter().map(|group| -> Job {
+        Box::new(move || {
+            for (src, dst, len) in group {
+                // SAFETY: the caller's non-overlapping ranges.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        })
+    }).collect()
 }
 
 /// With [`wide_back`]: for each of `work` (a copy not in the card's memory
@@ -2262,6 +2288,18 @@ mod wide_tests {
 
     /// Copies cut into jobs copy every byte once: long ones, short ones
     /// and empty ones.
+    #[test]
+    fn indexed_copy_plan_preserves_every_byte() {
+        let len = 3 * WIDE_JOB + 123;
+        let src: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut dst = vec![0u8; len];
+        super::copy_parallel(vec![
+            (src.as_ptr() as usize, dst.as_mut_ptr() as usize, 0),
+            (src.as_ptr() as usize, dst.as_mut_ptr() as usize, len),
+        ]);
+        assert_eq!(src, dst);
+    }
+
     #[test]
     fn copies_cut_into_jobs_copy_the_same_bytes() {
         let len = 3 * WIDE_JOB + 12345;
