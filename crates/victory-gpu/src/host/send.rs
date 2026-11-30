@@ -310,7 +310,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
-    pass(host)?;
+    if !work.is_empty() {
+        pass(host)?;
+    }
     let memory = {
         let _p2_sm = crate::phase2_prof::span(crate::phase2_prof::t::SEND_MEM);
         memory(host, at)?
@@ -475,8 +477,8 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+            if self.copies.iter().any(|c| c.pairs.1 > 0)
+                && let Some(pass) = pass(host)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);

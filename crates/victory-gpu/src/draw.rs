@@ -485,6 +485,8 @@ pub(crate) struct State {
     depth_handle: u64,
     targets_set: bool,
     incompatible_depth_target: bool,
+    /// An RTV is missing or its CPU descriptor could not be allocated.
+    target_binding_failed: bool,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
     /// a null view) and what its descriptor says.
@@ -728,6 +730,8 @@ pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Draws refused because a depth-dependent pipeline has an incompatible DSV.
 pub(crate) static DEPTH_TARGET_DROPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TARGET_BIND_DROPS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXTURE_HOST_RETRIES: AtomicU64 = AtomicU64::new(0);
 /// Builder dispatches omitted by configuration or by the all-or-none guard.
 pub(crate) static BUILDER_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 /// Of the passes, nanoseconds since the last frame line: looking at slots,
@@ -1788,6 +1792,7 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
+        self.target_binding_failed = false;
         let mut views: Few<(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>), 8> =
             Few::default();
         let mut keys: Few<TargetKey, 8> = Few::default();
@@ -1797,6 +1802,7 @@ impl State {
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
                 );
+                self.target_binding_failed = true;
                 continue;
             };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
@@ -1812,6 +1818,13 @@ impl State {
                 if let Some(desc) = null {
                     views.push((None, Some(desc)));
                     keys.push((0, record.key()));
+                } else {
+                    self.target_binding_failed = true;
+                }
+                // An explicitly null RTV is fine; a missing live target is
+                // not. Do not render into the other MRTs in its absence.
+                if !record.resource.is_null() {
+                    self.target_binding_failed = true;
                 }
                 continue;
             };
@@ -1834,7 +1847,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
-        self.incompatible_depth_target = dsv.as_ref().is_some_and(|(depth, record)| {
+        self.incompatible_depth_target = (depth != 0 && dsv.is_none()) || dsv.as_ref().is_some_and(|(depth, record)| {
             let Some(depth_size) = depth_target_size(depth, record.depth_desc().as_ref()) else {
                 return false;
             };
@@ -1845,7 +1858,7 @@ impl State {
             })
         });
         let dsv = if self.incompatible_depth_target {
-            once!(depth_handle = format_args!("{depth:#x}"), depth_size = ?dsv.as_ref().and_then(|(tex, rec)| depth_target_size(tex, rec.depth_desc().as_ref())), color_sizes = ?views.iter().filter_map(|(tex, desc)| tex.and_then(|t| color_target_size(t, desc.as_ref()))).collect::<Vec<_>>(), "ignoring a depth target smaller than the color target; depth-dependent draws are skipped");
+            once!(depth_handle = format_args!("{depth:#x}"), depth_size = ?dsv.as_ref().and_then(|(tex, rec)| depth_target_size(tex, rec.depth_desc().as_ref())), color_sizes = ?views.iter().filter_map(|(tex, desc)| tex.and_then(|t| color_target_size(t, desc.as_ref()))).collect::<Vec<_>>(), "ignoring an unavailable or smaller depth target; depth-dependent draws are skipped");
             self.depth = 0;
             None
         } else {
@@ -1853,7 +1866,8 @@ impl State {
         };
         let dsv_key = dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key()));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
+        if !self.target_binding_failed && !self.incompatible_depth_target
+            && *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self
                 .host_targets
                 .as_ref()
@@ -1861,20 +1875,29 @@ impl State {
         {
             return;
         }
-        self.host_targets = Some((keys.to_vec(), dsv_key));
+        self.host_targets = None;
+        if self.target_binding_failed {
+            return;
+        }
         const MAX_TARGETS: usize = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize;
         let mut rtv_views = [const { None }; MAX_TARGETS];
         let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); MAX_TARGETS];
         let mut count = 0;
         for &(texture, ref desc) in views.iter().take(MAX_TARGETS) {
             let Some(view) = host.rtv(texture, desc.as_ref()) else {
-                continue;
+                self.target_binding_failed = true;
+                // Do not shift the following MRTs to lower output indices.
+                return;
             };
             rtvs[count] = view.handle;
             rtv_views[count] = Some(view);
             count += 1;
         }
         let dsv = dsv.and_then(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        if dsv_key.is_some() && dsv.is_none() {
+            self.incompatible_depth_target = true;
+            self.depth = 0;
+        }
         // SAFETY: an open list; the views were just made and stay held across the call.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -1886,6 +1909,9 @@ impl State {
         };
         drop(rtv_views);
         drop(dsv);
+        if !self.incompatible_depth_target {
+            self.host_targets = Some((keys.to_vec(), dsv_key));
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -2286,6 +2312,10 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _p2_bind = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_BIND_TOTAL);
         take_writes();
+        if !compute && self.target_binding_failed {
+            TARGET_BIND_DROPS.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if !compute && self.incompatible_depth_target && p.requires_depth_target {
             DEPTH_TARGET_DROPS.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -3481,6 +3511,14 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            if texture.is_none() && crate::resource::host_waits(resource) {
+                // A transient allocation failure is not an uploaded texture.
+                // Keep this generation queued instead of losing the view until
+                // the title happens to rewrite the descriptor again.
+                TEXTURE_HOST_RETRIES.fetch_add(1, Ordering::Relaxed);
+                host.texture_slot_held(index, write, frame + most);
+                continue;
+            }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();

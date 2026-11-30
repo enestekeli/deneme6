@@ -181,7 +181,10 @@ impl WorkPermit {
     fn acquire() -> Self {
         let cap = crate::host::recording_concurrency_cap();
         let mut active = held(&ACTIVE_WORKERS);
-        if *active >= cap {
+        if *active >= cap && cap == 1 {
+            // Elevated pressure already trims residency and pools. Waiting
+            // at cap two delayed every new group even when the GPU was idle.
+            // Preserve bounded admission delay only during an emergency.
             // A scheduled run may unblock a submission holding other runs'
             // resources. Never serialize every tiny chunk behind this gate.
             let (guard, _) = WORKER_DONE
@@ -208,7 +211,7 @@ impl Drop for WorkPermit {
         let mut active = held(&ACTIVE_WORKERS);
         *active -= 1;
         drop(active);
-        WORKER_DONE.notify_all();
+        WORKER_DONE.notify_one();
     }
 }
 

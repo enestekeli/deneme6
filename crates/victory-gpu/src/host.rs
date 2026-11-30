@@ -11349,8 +11349,10 @@ impl Meter {
                      dropped {dropped:.0} draws/dispatches ({making} pipelines being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth-dependent draws skipped since start: {depth_drops}; builder dispatches suppressed since start: {builder_suppressed}; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth-dependent draws skipped since start: {depth_drops}; incomplete render target bindings skipped: {target_drops}; transient texture host retries: {tex_retries}; builder dispatches suppressed since start: {builder_suppressed}; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
                     depth_drops = crate::draw::DEPTH_TARGET_DROPS.load(Ordering::Relaxed),
+                    target_drops = crate::draw::TARGET_BIND_DROPS.load(Ordering::Relaxed),
+                    tex_retries = crate::draw::TEXTURE_HOST_RETRIES.load(Ordering::Relaxed),
                     builder_suppressed = crate::draw::BUILDER_SUPPRESSED.load(Ordering::Relaxed),
                     picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                     picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,

@@ -1232,12 +1232,15 @@ type Due = [Vec<(u64, u32, u64)>; 2];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
+        // Replacing a generation invalidates any old full-card hold.
+        self.held.remove(&index);
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
     }
 
     fn take_out(&mut self, index: u32) -> bool {
+        self.held.remove(&index);
         let was = self.slots.remove(&index).is_some();
         if was {
             self.queued.set(index, false);
