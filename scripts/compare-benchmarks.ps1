@@ -26,7 +26,7 @@ $results = foreach ($row in $rows) {
     if ($meta.Schema -ne 2 -or $null -eq $meta.ExitCode -or $meta.ExitCode -ne 0 -or -not $meta.EndedUtc) { throw "Incomplete or failed trial: $path" }
     if ([string]$meta.FrameGen -ne '0') { throw "FG trial excluded from native comparison: $path" }
     if (-not $meta.ExeSHA256 -or -not $meta.GameSHA256 -or -not $meta.Driver -or -not $meta.EffectiveSettings) { throw "Missing binary/driver/settings identity: $path" }
-    if ($meta.Case -in @('profile','fg3','render-diagnostic','recovery-profile')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
+    if ($meta.Case -in @('profile','fg3','render-diagnostic','recovery-profile','recovery-readback-profile')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
     if ($row.Group -eq 'baseline' -and $meta.Case -notin @('baseline','baseline-native','recovery-native')) { throw "Baseline group must use baseline, baseline-native or recovery-native case: $path" }
     if ($SameSettings) {
         $settings = "$($meta.Case)|$($meta.EffectiveSettings)"
