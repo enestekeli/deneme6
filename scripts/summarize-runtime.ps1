@@ -4,14 +4,18 @@ $ErrorActionPreference = 'Stop'
 $file = (Resolve-Path -LiteralPath $Path).Path
 $heartbeats = 0; $local = $null; $shared = $null; $commit = $null; $physical = $null
 $proactive = 0; $forced = 0; $noCommitGain = 0
+$overBudgetSamples = 0; $minReclaimCommit = $null; $lastHeartbeat = $null; $lastLogTime = $null
 $depthDrops = $null; $builder = $null; $unknown = @{}; $admissions = $null
 $targetDrops = $null; $textureRetries = $null; $unsupportedSwizzle = 0
 foreach ($line in [IO.File]::ReadLines($file)) {
+    if ($line -match '^(\d{4}-\d{2}-\d{2}T\S+)') { $lastLogTime = $Matches[1] }
     if ($line -match 'gpu memory heartbeat') {
+        $lastHeartbeat = $lastLogTime
         $heartbeats++
         if ($line -match 'vram_mb=(\d+) vram_budget_mb=(\d+)' -and [double]$Matches[2] -gt 0) {
             $p = 100.0 * [double]$Matches[1] / [double]$Matches[2]
             if ($null -eq $local -or $p -gt $local) { $local = $p }
+            if ($p -ge 100) { $overBudgetSamples++ }
         }
         if ($line -match 'shared_mb=(\d+) shared_budget_mb=(\d+)' -and [double]$Matches[2] -gt 0) {
             $p = 100.0 * [double]$Matches[1] / [double]$Matches[2]
@@ -27,6 +31,10 @@ foreach ($line in [IO.File]::ReadLines($file)) {
         }
     }
     if ($line -match 'emergency GPU/commit reclaim finished') {
+        if ($line -match 'commit_before_mb=(\d+) commit_after_mb=(\d+)') {
+            $n = [math]::Min([long]$Matches[1], [long]$Matches[2])
+            if ($null -eq $minReclaimCommit -or $n -lt $minReclaimCommit) { $minReclaimCommit = $n }
+        }
         if ($line -match 'force_settle=true') { $forced++ }
         elseif ($line -match 'force_settle=false') {
             $proactive++
@@ -54,6 +62,8 @@ foreach ($line in [IO.File]::ReadLines($file)) {
     PeakLocalPct = if ($null -ne $local) { [math]::Round($local,1) }
     PeakSharedPct = if ($null -ne $shared) { [math]::Round($shared,1) }
     MinFreeCommitMiB = $commit; MinFreePhysicalMiB = $physical
+    LocalOverBudgetHeartbeats = $overBudgetSamples; MinReclaimCommitMiB = $minReclaimCommit
+    LastHeartbeatUtc = $lastHeartbeat; LastRuntimeLogUtc = $lastLogTime
     ProactiveReclaims = $proactive; ForcedReclaims = $forced
     ProactiveWithoutCommitGain = $noCommitGain
     DepthDropsLastReport = $depthDrops; BuilderSuppressedLastReport = $builder
