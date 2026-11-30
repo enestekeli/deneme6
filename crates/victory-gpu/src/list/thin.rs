@@ -177,29 +177,39 @@ static PERMIT_ESCAPES: AtomicU64 = AtomicU64::new(0);
 
 struct WorkPermit;
 
+// Bounded admission only for work that must allocate another back list.
+// Existing recordings may be required by the submitter to release memory.
+fn admission_wait_ms(cap: usize, needs_back: bool) -> u64 {
+    if !needs_back {
+        0
+    } else {
+        match cap {
+            1 => 16,
+            2 => 4,
+            _ => 0,
+        }
+    }
+}
+
 impl WorkPermit {
-    fn acquire() -> Self {
+    fn acquire(needs_back: bool) -> Self {
         let cap = crate::host::recording_concurrency_cap();
+        let wait_ms = admission_wait_ms(cap, needs_back);
         let mut active = held(&ACTIVE_WORKERS);
-        if *active >= cap && cap == 1 {
-            // Elevated pressure already trims residency and pools. Waiting
-            // at cap two delayed every new group even when the GPU was idle.
-            // Preserve bounded admission delay only during an emergency.
-            // A scheduled run may unblock a submission holding other runs'
-            // resources. Never serialize every tiny chunk behind this gate.
+        if *active >= cap && wait_ms != 0 {
             let (guard, _) = WORKER_DONE
-                .wait_timeout_while(active, std::time::Duration::from_millis(2), |n| *n >= cap)
+                .wait_timeout_while(active, std::time::Duration::from_millis(wait_ms), |n| *n >= cap)
                 .unwrap_or_else(|e| e.into_inner());
             active = guard;
         }
-        let escape = *active >= cap;
+        let escape = needs_back && *active >= cap;
         *active += 1;
         let count = *active;
         drop(active);
         if escape {
             let escapes = PERMIT_ESCAPES.fetch_add(1, Relaxed) + 1;
             if escapes == 1 || escapes.is_multiple_of(1024) {
-                tracing::warn!(active = count, cap, escapes, "thin recording admission above pressure cap; allowing progress");
+                tracing::warn!(active = count, cap, escapes, wait_ms, "thin recording admission above pressure cap; allowing progress");
             }
         }
         WorkPermit
@@ -310,7 +320,7 @@ impl Recording {
                 };
                 (chunk, inner.back)
             };
-            let _ = permit.get_or_insert_with(WorkPermit::acquire);
+            let _ = permit.get_or_insert_with(|| WorkPermit::acquire(back == 0));
             let back = if back == 0 {
                 if crate::host::emergency_pressure()
                     && let Some(host) = crate::host::host()
@@ -981,6 +991,15 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_admission_delays_only_new_back_lists() {
+        assert_eq!(super::admission_wait_ms(usize::MAX, true), 0);
+        assert_eq!(super::admission_wait_ms(2, true), 4);
+        assert_eq!(super::admission_wait_ms(1, true), 16);
+        assert_eq!(super::admission_wait_ms(1, false), 0);
+        assert_eq!(super::admission_wait_ms(2, false), 0);
+    }
 
     #[test]
     fn an_empty_scheduled_recording_releases_the_worker_without_creating_a_back_list() {
