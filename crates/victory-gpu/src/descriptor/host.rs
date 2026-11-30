@@ -1296,12 +1296,30 @@ impl TextureQueue {
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
+    #[cfg(test)]
     fn all_due(&self, frame: u64) -> Due {
+        self.due_and_census(frame, true).0
+    }
+
+    // Traverse the potentially large backlog only once under the queue lock.
+    fn due_and_census(&self, frame: u64, collect: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                c[3] += 1;
+            } else if w.looks > 0 {
+                c[2] += 1;
+            }
+            if w.due <= frame {
+                c[1] += 1;
+                c[4] = c[4].max(frame.saturating_sub(w.written));
+                if collect {
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                }
+            }
         }
-        due
+        (due, c)
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
@@ -1492,19 +1510,7 @@ impl TextureQueue {
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
+        self.due_and_census(frame, false).1
     }
 }
 
@@ -2232,7 +2238,7 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            textures.due_and_census(frame, max != 0)
         };
         (TextureQueue::in_order(due, max), census)
     }
@@ -2765,10 +2771,9 @@ impl HostHeap {
                 return 0;
             }
             let own = std::ptr::from_ref(self) as usize;
-            let (ready, wait): (Vec<Flip>, Vec<Flip>) =
-                flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
-            *flips = wait;
-            ready
+            // Keep the pending allocation and avoid moving every unfinished
+            // entry to a fresh vector on each heap pass.
+            flips.extract_if(.., |f| f.after <= finished && f.heap == own).collect()
         };
         {
             let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -5924,6 +5929,20 @@ mod tests {
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
+    #[test]
+    fn due_collection_and_census_share_the_same_snapshot() {
+        let mut q = TextureQueue::default();
+        q.written(4, 1, 2, false);
+        q.written(9, 3, 8, false);
+        let (due, census) = q.due_and_census(5, true);
+        assert_eq!(census, [2, 1, 0, 0, 4]);
+        assert_eq!(due[1].len(), 1);
+        assert_eq!(due[1][0].1, 4);
+        let (none, counts) = q.due_and_census(5, false);
+        assert!(none.iter().all(Vec::is_empty));
+        assert_eq!(counts, census);
+    }
+
     #[test]
     fn due_partition_matches_the_full_service_order() {
         for a in [0u32, 1, 2, 7, 31, 100] {
