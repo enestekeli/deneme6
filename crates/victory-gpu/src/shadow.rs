@@ -6167,6 +6167,39 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+/// A second host copy of a small WC-written range can read stale title
+/// memory if the write never comes back. Bounded inspection, fail closed
+/// on uncertainty. Only called for qualified WC skips in opt-in mode.
+pub(crate) fn may_alias_small(owner: &Shadow, address: usize, len: usize) -> bool {
+    if owner.len >= 1 << 20 || len == 0 {
+        return false;
+    }
+    let a = address as u64;
+    let Some(b) = a.checked_add(len as u64) else { return true };
+    const SCAN: usize = 128;
+    {
+        let map = buffers_read();
+        for (i, (_, entry)) in map.range(..(b, 0)).rev().enumerate() {
+            if i >= SCAN {
+                return true;
+            }
+            if entry.end > a && entry.shadow.as_ref().is_some_and(|s| !std::ptr::eq(Arc::as_ptr(s), owner)) {
+                return true;
+            }
+        }
+    }
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    for (i, (&(start, size), s)) in map.range(..(b, 0)).rev().enumerate() {
+        if i >= SCAN {
+            return true;
+        }
+        if start.saturating_add(size) > a && !std::ptr::eq(Arc::as_ptr(s), owner) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
