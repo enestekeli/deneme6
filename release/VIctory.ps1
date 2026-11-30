@@ -2,7 +2,7 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','profile')][string]$BenchmarkCase,
+    [ValidateSet('baseline','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
     [string]$RuntimeRoot,
     [string]$GameDirectory
@@ -383,6 +383,11 @@ if ($BenchmarkCase) {
     $s.Quality = 'Medium'; $s.Resolution = '1080p'; $s.Console = 'Series S'
     $s.FrameRate = if ($BenchmarkUncapped) { 'Uncapped (unstable)' } else { 'Locked 30' }
     $s.Upscaler = 'FSR 3'; $s.UpscaleQuality = 'Performance'; $s.FrameGen = 'Off'
+    if ($BenchmarkCase -eq 'fsr-off') { $s.Upscaler = 'Off' }
+    if ($BenchmarkCase -eq 'fg3') {
+        if ($BenchmarkUncapped) { throw 'FG3 benchmark requires the 30 FPS cap.' }
+        $s.FrameGen = 'FSR 3 FG'
+    }
     $s.RayTracing = 'Off'; $s.Performance = 'Off'; $s.Overlay = 'On'
     $s.Window = 'Borderless'; $s.Precompile = 'On'; $s.Extra = ''
     $s.Extra = switch ($BenchmarkCase) {
@@ -401,6 +406,8 @@ if ($BenchmarkCase) {
         'ram-cache64' { 'VICTORY_STAGING_MAX_MB=64' }
         'vram-keep68' { 'VICTORY_TEXTURE_KEEP_PERCENT=68' }
         'vram-room80' { 'VICTORY_TEXTURE_ROOM_PERCENT=80' }
+        'send-spare64' { 'VICTORY_SEND_SPARE_MB=64' }
+        'send-spare128' { 'VICTORY_SEND_SPARE_MB=128' }
         'profile'    { 'VICTORY_PHASE2_PROFILE=1' }
         default      { '' }
     }

@@ -186,33 +186,47 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     })
 }
 
+/// Evict the largest buffers first, as before, but calculate the total
+/// only once and avoid sorting at all while the pool is under budget.
+/// Return the evicted objects so their driver releases happen outside the lock.
+fn trim_to<T>(spare: &mut Vec<T>, limit: u64, size: impl Fn(&T) -> u64) -> Vec<T> {
+    let mut total: u64 = spare.iter().map(&size).sum();
+    if total <= limit {
+        return Vec::new();
+    }
+    spare.sort_by_key(|m| std::cmp::Reverse(size(m)));
+    let mut count = 0;
+    while total > limit {
+        total -= size(&spare[count]);
+        count += 1;
+    }
+    spare.drain(..count).collect()
+}
+
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    let limit = kept();
+    let dropped = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        trim_to(&mut spare, limit, |m| m.size)
+    };
+    drop(dropped);
 }
 
 pub(super) fn trim() {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if crate::residency::critical_commit() {
-        let dropped = std::mem::take(&mut *spare);
-        drop(dropped);
-        return;
-    }
-    // Under moderate host pressure, keep up to 128 MiB of warm upload ring
-    // buffers so active frames do not thrash `CreateCommittedResource` across
-    // in-flight submissions.
-    const WARM_CAP: u64 = 128 << 20;
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    let mut dropped = Vec::new();
-    while spare.iter().map(|m| m.size).sum::<u64>() > WARM_CAP {
-        dropped.push(spare.remove(0));
-    }
-    drop(spare);
+    let critical = crate::residency::critical_commit();
+    // Under moderate host pressure, retain warm upload buffers to avoid
+    // per-frame allocation, but never exceed the configured pool ceiling.
+    let limit = kept().min(128 << 20);
+    let dropped = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if critical {
+            std::mem::take(&mut *spare)
+        } else {
+            trim_to(&mut spare, limit, |m| m.size)
+        }
+    };
     drop(dropped);
 }
 
@@ -283,7 +297,6 @@ fn plan_copy<'a>(
 /// memory for zero-staging direct VRAM windows).
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let mut at = 0u64;
@@ -297,6 +310,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
+    pass(host)?;
     let memory = {
         let _p2_sm = crate::phase2_prof::span(crate::phase2_prof::t::SEND_MEM);
         memory(host, at)?
@@ -347,7 +361,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         let _p2_sp = crate::phase2_prof::span(crate::phase2_prof::t::SEND_PAIRS);
         crate::land::each_under(work.len(), &one);
     }
-    let total_moved: u64 = moves.iter().chain(&direct_moves).map(|m| m.2 as u64).sum();
+    let direct_total: u64 = direct_moves.iter().map(|m| m.2 as u64).sum();
+    let total_moved = moves.iter().map(|m| m.2 as u64).sum::<u64>() + direct_total;
     STATS[0].fetch_add(total_moved, Ordering::Relaxed);
     STATS[1].fetch_add((moves.len() + direct_moves.len()) as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
@@ -355,7 +370,6 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         let _p2_ca = crate::phase2_prof::span(crate::phase2_prof::t::CB_SEND_COPY_ALL);
         crate::shadow::copy_all(moves);
     }
-    let direct_total: u64 = direct_moves.iter().map(|m| m.2 as u64).sum();
     if !direct_moves.is_empty() {
         let _p2_sd = crate::phase2_prof::span(crate::phase2_prof::t::SEND_DIRECT);
         const CHUNK: usize = 64 << 10;
@@ -507,6 +521,24 @@ mod tests {
         for card in [false, true] {
             assert_eq!(kept_for(Some(64), card), 64 << 20);
             assert_eq!(kept_for(Some(0), card), 0);
+        }
+    }
+
+    #[test]
+    fn spare_pool_eviction_preserves_largest_first_policy() {
+        for limit in 0..=80 {
+            let initial = vec![4u64, 16, 2, 8, 32, 4, 1];
+            let mut expected = initial.clone();
+            expected.sort_by_key(|n| std::cmp::Reverse(*n));
+            while expected.iter().sum::<u64>() > limit {
+                expected.remove(0);
+            }
+            expected.sort_unstable();
+            let mut actual = initial.clone();
+            let dropped = trim_to(&mut actual, limit, |n| *n);
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "limit={limit}");
+            assert_eq!(actual.iter().sum::<u64>() + dropped.iter().sum::<u64>(), initial.iter().sum::<u64>());
         }
     }
 

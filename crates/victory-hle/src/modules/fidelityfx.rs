@@ -693,7 +693,10 @@ fn record_dispatch(
     #[cfg(windows)]
     let title = *dispatch;
     // Alive for the call (the list holds them too).
-    let mut textures = Vec::new();
+    // At most seven resources; keep their COM references alive without a
+    // heap allocation for every temporal upscale.
+    let mut textures = [const { None }; 7];
+    let mut formats = [None; 7];
     let mut backing_extents = [None; 7];
     for (index, r) in dispatch.resources.iter_mut().enumerate() {
         if r.resource.is_null() {
@@ -741,12 +744,10 @@ fn record_dispatch(
             return PARAMETER;
         }
         r.resource = texture.as_raw();
-        textures.push(texture);
+        textures[index] = Some(texture);
+        formats[index] = Some(desc.Format.0);
     }
-    once!(info, formats = ?textures.iter().map(|t| {
-        // SAFETY: a live texture.
-        unsafe { t.GetDesc() }.Format.0
-    }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+    once!(info, formats = ?formats.into_iter().flatten().collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
@@ -806,6 +807,7 @@ fn record_dispatch(
             "FidelityFX 4 provider rejected the title dispatch"
         );
     }
+    drop(textures);
     code
 }
 

@@ -67,3 +67,9 @@ From a Windows MSVC checkout, with the runtime closed and a shared target direct
 ```
 
 The script uses the normal Cargo target directory and copies each executable to a separate profile filename within it, recording its SHA-256. It does not install into a game directory or alter global Cargo settings. Use only the Zen 3 executable on a compatible CPU; test it against the portable build of the same source commit, with identical settings, matching warm caches and the same route. CPU-specific code generation is experimental, not a measured performance gain.
+
+## Transfer and upscaling candidates
+
+The send pool now avoids re-sorting within its budget and releases evicted COM buffers outside its mutex. The pressure trim respects the configured ceiling. Empty sends do not initialize the scatter pipeline. FSR keeps its seven resource references on the stack and reuses the resource descriptions for first-dispatch logging; the dispatch dimensions, motion inputs and resource states are unchanged.
+
+Compare `send-spare64` and `send-spare128` individually against the 24 MiB baseline. Larger idle upload pools may reduce allocation churn but cost shared-memory headroom. Reject either if commit or stalls increase. `fsr-off` compares the game's own upscaler with host FSR 3 at the same output and console profile; verify the provider and actual render/output dimensions in runtime telemetry rather than assuming an internal render ratio. `fg3` is a separate capped-30 experiment, not a native throughput result. Report displayed FPS from the frame generation/present telemetry separately from the native frame-time CSV; do not infer a 2x gain from the setting alone.
