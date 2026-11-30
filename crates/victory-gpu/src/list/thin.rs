@@ -287,14 +287,9 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let _permit = WorkPermit::acquire();
-            let need_list = held(&self.inner).back == 0;
-            if need_list
-                && crate::host::emergency_pressure()
-                && let Some(host) = crate::host::host()
-            {
-                host.maybe_emergency_reclaim("thin recording back_list pressure");
-            }
+            // A scheduled recording has a single translating worker. Check for
+            // work before acquiring a pressure permit, and reuse the existing
+            // back pointer without taking the recording mutex twice per chunk.
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
@@ -304,11 +299,21 @@ impl Recording {
                     }
                     return;
                 };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+                (chunk, inner.back)
             };
+            let _permit = WorkPermit::acquire();
+            let back = if back == 0 {
+                if crate::host::emergency_pressure()
+                    && let Some(host) = crate::host::host()
+                {
+                    host.maybe_emergency_reclaim("thin recording back_list pressure");
+                }
+                let mut inner = held(&self.inner);
+                inner.back = back_list(self.kind) as usize;
+                inner.back
+            } else {
+                back
+            } as This;
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
