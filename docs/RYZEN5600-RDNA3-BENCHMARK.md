@@ -140,3 +140,77 @@ The third hardware run showed high host-side render preparation/copy/heap cost a
 - 66–70 (submission): compact overlapping/touching pending readback ranges in place; avoid sorting an already normalized union when no new valid ranges arrive. Preserve submission ordering and fence/relay semantics. This does not remove CPU/GPU synchronization dependencies.
 
 Use `recovery-native` for normal measurement, on both the previous executable and the candidate. `recovery-profile` adds phase2 and drop logging to the *same* recovery settings; use it separately to measure CPU preparation, heap, transfer, lock and wait time, not for native FPS comparisons. For completed scene-aligned trials use `scripts/compare-benchmarks.ps1 -Manifest <manifest> -DurationSeconds 180 -SameSettings`; baseline and candidate must have identical case and effective settings, with three valid trials in each group. Failed and diagnostic runs remain excluded; retain all failed-run evidence separately. The first priority is crash-free rendering with comparable screenshots, not merely a higher frame count. Keep the previous executable and shader cache. Missing 0x1c8/0x218 ABI and XOR swizzle correctness, actual draw completeness, host-memory stability and end-to-end speed are still open until verified.
+
+
+## Phase 101–140 port candidate (2026-11-30)
+
+Preserve the locally validated 7dda003 baseline. Its benchmark ended on
+operator-controlled termination (not a demonstrated crash); the last
+report was 12.3 fps, 28.8 ms preparation, 5062 draws and 282 dropped
+draws/dispatches. This is not a controlled same-scene comparison.
+The same report showed 36565 waiting texture slots, 23625 waiting for
+memory, 21226 first uploads missing largest mips, zero restored, and
+1061183 cumulative room refusals. It also logged a 1280x720 depth target
+against 1920x1080 color and a 256x256, 4-byte, swizzle-27 readback.
+
+The next branch incorporates the exact three Windows validation fixes
+from 7dda003 (dependency, joined test dirty ranges and watch test isolation).
+It retains the previously added range memo, bounded serial mapping batches
+and serialized compute format inspection. Native/default modes retain
+existing shader and readback decisions unless noted.
+
+| Workstream | Implemented candidate | Still open |
+| --- | --- | --- |
+| 101–105 | Bounded range memo and serial remap locking, opt-in | Actual timing, cross-thread mapping work |
+| 106–110 | Byte-level WC floor and conservative small-shadow alias retention, opt-in | Full memory-class/partial-piece readback and alias lifetime proof |
+| 111–115 | Pin immediate descriptor publication, common queue accounting and optional bounded idle eviction | Fence-safe eviction of slots holding resident copies; mip restoration |
+| 116–120 | Proven constant-trip loop analysis, opt-in and separate shader cache identity | Folded/local wave architecture and real RDNA3 shader validation |
+| 121–125 | Aligned R32 water SW_64KB_R_X for both consoles, native 1080 depth diagnosis | General XOR, depth/RT dimension reconciliation, stencil/lighting correctness |
+| 126–130 | Guarded FSPX inspection while retaining fallback | Real 0x1c8/0x218 implementation and missing shader instructions |
+| 131–135 | Queue starvation/CPU/GPU metrics, optional timer shutdown metadata, A/B screen | Gameplay streaming and pressure validation |
+| 136–140 | Isolated one-variable native profiles and synthetic telemetry tests | Full Windows build, test gates and actual RDNA3 A/B trials |
+
+Reference ports: VIctory-NVIDIA #3818 (range memo), #3850 (mapping),
+#3838 (readback), #3840 (descriptor generation), #3844 (constant trips),
+a231183 (water XOR, XCL golden vectors). The narrow water equations were
+checked independently in Python: both Series S/X map 65536 distinct aligned
+texels and match upstream FNV-1a digests c0e94c4e1b16af25 and 49527ce701b6e325.
+This does not validate the Rust/Windows implementation.
+
+### Isolated profiles
+
+Run the existing recovery-native case first on the new build with all
+experimental switches off. For each later case, compare only the indicated
+variable against the same binary and same route. All retain external
+upscaler and frame generation off. Do not infer that internal resolution
+or rendering is identical from the window dimensions.
+
+- recovery-range: VICTORY_RANGE_MEMO=1
+- recovery-map: VICTORY_MAP_ONCE=1
+- recovery-wc-alias: VICTORY_WC_ALIAS_GUARD=1
+- recovery-queue-evict: VICTORY_TEXTURE_QUEUE_EVICT=1
+- recovery-trips: VICTORY_CONSTANT_TRIPS=1 (separate translation key)
+- recovery-file / recovery-align: existing experiments
+- recovery-wc-full: diagnostic with WC skipping disabled; monitor RAM and stalls
+- recovery-depth1080: diagnostic with requested 1080p and unit render/FFX scales;
+  the Series S scale path is experimental. Never count it as an engine-only FPS gain.
+- recovery-full-mips: diagnostic with pressure mip reduction disabled; may
+  expose waiting black textures instead of blurry textures. No quality reduction
+  is introduced by this candidate.
+- recovery-serialized-profile: guarded FSPX inspection; no fake pipeline success.
+
+Use the launcher optional -BenchmarkDurationSeconds only when automatic
+termination after the chosen process lifetime is desired (allow enough time
+for loading plus gameplay). It records the actual process exit code and
+benchmark-timer termination only when the launcher itself stops its child.
+External stops and unexpected exits remain separate; don't retroactively
+reclassify old metadata. compare-benchmarks.ps1 -SameSettings screens identical
+settings; -AllowedSettingChanges VICTORY_RANGE_MEMO (for example) allows one
+named setting difference only. Diagnostic profiles are excluded from native
+FPS comparisons. Capture screenshots, route start time, memory headroom,
+CSV and logs in each run. No test skipping, no cache wipe and no merge to main.
+
+The new branch is not compiled or hardware-tested here. It is a candidate,
+not a completed phase-140 acceptance. Use Windows cargo check, both Clippy
+gates, normal and all-features tests, PowerShell tools, and release build
+before real gameplay.
