@@ -1,0 +1,49 @@
+# Ryzen 5 5600 / RX 7700 XT benchmark handoff
+
+Target: Ryzen 5 5600 (6C/12T), RX 7700 XT (12 GiB), 16 GiB DDR4-3200, Windows 11, 1080p, NVMe. The existing release directory must contain victory.exe, its dependencies, and the user's own assets outside the source repository. Do not run concurrent warm, build, or game processes.
+
+## Baseline (existing runtime, without rebuilding)
+
+From the source checkout, in Windows PowerShell:
+
+```powershell
+$runtime = Read-Host 'Full path to extracted VIctory release folder'
+$game = Read-Host 'Full path to your game folder'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\release\VIctory.ps1 -NoGui -BenchmarkCase baseline -RuntimeRoot "$runtime" -GameDirectory "$game"
+```
+
+The launcher waits for successful shader translation and recorded-pipeline warm-up, then waits for game exit. The original INI is not saved. Each run writes a uniquely named settings, runtime log, and frame CSV in the runtime's logs folder. Keep the runtime, driver, save, resolution, cap, and measurement scene unchanged. Do not collect gameplay samples while shaders are still compiling.
+
+Use a reproducible save and route; run three baseline trials and three trials of each candidate (interleave baseline and candidate). Start with 30 FPS cap and frame generation off; repeat the leading candidates with -BenchmarkUncapped (the existing launcher sets a 16.667 ms interval, not a truly unlimited rate). Do not compare different caps. Profile is a separate diagnostic run, not an FPS verdict.
+
+## CPU experiment order
+
+| Case | Changed setting compared with baseline |
+|---|---|
+| thin4 / thin8 | 4 or 8 translation workers, compared with 6 |
+| land2 | 2 landing workers instead of 3 |
+| workers2 | 2 runtime pipeline workers instead of 3 |
+| helper | Above-normal helper priority |
+| lane | Reserve one physical core for submit |
+| submit2 | Two queued frames instead of one |
+| join8 / join12 | Smaller submission join sizes instead of 16 |
+| pipeline24 | Shorter graphics pipeline wait budget |
+| heap | Disable heap recheck (verify animated surfaces and textures) |
+| texture512 | Lower texture resolution ceiling (verify picture quality) |
+| profile | Detailed CPU/lock/OS profiler |
+
+Change only the case argument. Compare 180-second intervals using the CSV elapsed time of the identical scene; record scene start separately for each run.
+
+```powershell
+$csv = Get-ChildItem -LiteralPath (Join-Path $runtime 'logs') -Filter 'frames-bench-baseline-*.csv' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$start = [double](Read-Host 'Scene start in elapsed CSV seconds')
+.\scripts\summarize-frames.ps1 -Path $csv.FullName -StartSeconds $start -DurationSeconds 180 | Format-List
+```
+
+Accept changes only after repeatable native FPS or tail-latency improvement, no new rendering regressions, no device removal/OOM, and a 30-minute streaming run without growing commit pressure. A profiler or capped run can hide throughput gains; evaluate uncapped-mode runs separately. Record GPU utilization, local/shared VRAM, system commit and the exact settings log.
+
+## Engine candidate
+
+The thin-list mutex change is a separate source commit and requires a Windows MSVC release build. Use a separate copy of the runtime directory; replace its executable with the candidate build only in that copy. Reuse the same save and matching warmed caches, keeping baseline binaries intact. Record the executable SHA-256 for both trials. No measured performance gain is claimed until the A/B is complete.
+
+Do not merge into main until Windows CI and real hardware validation are complete.
