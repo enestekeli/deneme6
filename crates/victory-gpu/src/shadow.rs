@@ -24,6 +24,89 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Bounded memo of previously refreshed ranges. All access remains under
+/// the existing copied -> ranged lock order, unlike the newer upstream
+/// seqlock implementation. A hash collision forgets a note, never proves
+/// that another range is current (NVIDIA #3818).
+struct RangeMemo {
+    recent: [(usize, usize, u64); 2],
+    slots: Box<[(usize, usize, u64)]>,
+}
+
+impl RangeMemo {
+    fn new(enabled: bool, len: u64) -> Self {
+        let count = if enabled && len >= 64 << 10 { 64 } else { 0 };
+        Self { recent: [(0, 0, 0); 2], slots: vec![(0, 0, 0); count].into_boxed_slice() }
+    }
+
+    fn slot(&self, from: usize, to: usize) -> usize {
+        let hash = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        ((hash ^ (hash >> 29)) as usize) & self.slots.len().saturating_sub(1)
+    }
+
+    fn lookup(&self, from: usize, to: usize) -> u64 {
+        let held = |&(a, b, stamp): &(usize, usize, u64)| {
+            if a <= from && to <= b { stamp } else { 0 }
+        };
+        let recent = self.recent.iter().map(held).max().unwrap_or(0);
+        recent.max(self.slots.get(self.slot(from, to)).map_or(0, held))
+    }
+
+    fn remember(&mut self, from: usize, to: usize, now: u64) {
+        self.recent[0] = (from, to, now);
+        if to - from >= self.recent[1].1 - self.recent[1].0 {
+            self.recent[1] = (from, to, now);
+        }
+        let index = self.slot(from, to);
+        if let Some(slot) = self.slots.get_mut(index) {
+            *slot = (from, to, now);
+        }
+    }
+}
+
+fn range_memo_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_RANGE_MEMO").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod range_memo_tests {
+    use super::RangeMemo;
+
+    #[test]
+    fn remembers_repeated_partial_ranges_without_proving_unrelated_bytes() {
+        let mut memo = RangeMemo::new(true, 1 << 20);
+        let mut old = RangeMemo::new(false, 1 << 20);
+        let first = (4096, 8192);
+        let second = (0..64).map(|i| (16384 + i * 512, 16896 + i * 512))
+            .find(|&(a, b)| memo.slot(a, b) != memo.slot(first.0, first.1)).unwrap();
+        for m in [&mut memo, &mut old] {
+            m.remember(0, 16384, 1);
+            m.remember(first.0, first.1, 5);
+            m.remember(second.0, second.1, 6);
+        }
+        assert_eq!(old.lookup(first.0, first.1), 1);
+        assert_eq!(memo.lookup(first.0, first.1), 5);
+        assert_eq!(memo.lookup(1 << 19, (1 << 19) + 4), 0);
+    }
+
+    #[test]
+    fn collision_only_forgets_and_disabled_keeps_two_slots() {
+        let mut memo = RangeMemo::new(true, 1 << 20);
+        let first = (4096, 8192);
+        let other = (0..4096).map(|i| (32768 + i * 32, 32800 + i * 32))
+            .find(|&(a, b)| memo.slot(a, b) == memo.slot(first.0, first.1)).unwrap();
+        memo.remember(0, 16384, 1);
+        memo.remember(first.0, first.1, 5);
+        memo.remember(other.0, other.1, 6);
+        assert_eq!(memo.lookup(first.0, first.1), 1);
+        assert_eq!(memo.lookup(other.0, other.1), 6);
+        assert!(RangeMemo::new(false, 1 << 20).slots.is_empty());
+        assert!(RangeMemo::new(true, 4096).slots.is_empty());
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -47,7 +130,7 @@ pub(crate) struct Shadow {
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    ranged: Mutex<RangeMemo>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3921,7 +4004,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            ranged: Mutex::new(RangeMemo::new(range_memo_enabled(), len)),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_count: std::sync::atomic::AtomicUsize::new(0),
@@ -4844,7 +4927,7 @@ impl Shadow {
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        ranged.lookup(from, to)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4993,10 +5076,7 @@ impl Shadow {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            ranged.remember(from, to, now);
         }
         bytes
     }
