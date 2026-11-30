@@ -33,12 +33,13 @@ try {
         'gpu memory heartbeat vram_mb=8000 vram_budget_mb=10000 shared_mb=6000 shared_budget_mb=8000 available_commit_mib=Some(1200) available_physical_mib=Some(300)',
         'emergency GPU/commit reclaim finished force_settle=false commit_before_mb=900 commit_after_mb=900 shared_pct=87',
         'emergency GPU/commit reclaim finished force_settle=true commit_before_mb=900 commit_after_mb=1000 shared_pct=80',
-        'depth-dependent draws skipped since start: 12; builder dispatches suppressed since start: 400;',
+        'depth-dependent draws skipped since start: 12; incomplete render target bindings skipped: 3; transient texture host retries: 19; builder dispatches suppressed since start: 400;',
+        'texture readback requires an unsupported console swizzle',
         'a pipeline creation method that is not implemented slot=0x1c8 calls=8',
         'a pipeline creation method that is not implemented slot=0x1c8 calls=4',
         'thin recording admission above pressure cap; allowing progress active=3 cap=1 escapes=1024'
     ) | Set-Content -LiteralPath $log -Encoding ASCII
     $health = & (Join-Path $PSScriptRoot 'summarize-runtime.ps1') -Path $log
-    if ($health.Heartbeats -ne 2 -or $health.PeakSharedPct -ne 87.5 -or $health.MinFreeCommitMiB -ne 900 -or $health.ProactiveReclaims -ne 1 -or $health.ForcedReclaims -ne 1 -or $health.ProactiveWithoutCommitGain -ne 1 -or $health.DepthDropsLastReport -ne 12 -or $health.BuilderSuppressedLastReport -ne 400 -or $health.AboveCapAdmissionsLowerBound -ne 1024 -or $health.UnknownPipelineCallsLowerBound -ne '0x1c8=8') { throw 'Synthetic runtime health mismatch.' }
+    if ($health.Heartbeats -ne 2 -or $health.PeakSharedPct -ne 87.5 -or $health.MinFreeCommitMiB -ne 900 -or $health.ProactiveReclaims -ne 1 -or $health.ForcedReclaims -ne 1 -or $health.ProactiveWithoutCommitGain -ne 1 -or $health.DepthDropsLastReport -ne 12 -or $health.TargetBindingDropsLastReport -ne 3 -or $health.TextureHostRetriesLastReport -ne 19 -or $health.UnsupportedReadbackSwizzleWarnings -ne 1 -or $health.BuilderSuppressedLastReport -ne 400 -or $health.AboveCapAdmissionsLowerBound -ne 1024 -or $health.UnknownPipelineCallsLowerBound -ne '0x1c8=8') { throw 'Synthetic runtime health mismatch.' }
     Write-Host 'PowerShell parsing, synthetic frame and runtime health checks passed.'
 } finally { Remove-Item -LiteralPath $tmp -Recurse -Force }

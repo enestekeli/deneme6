@@ -3511,12 +3511,14 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
-            if texture.is_none() && crate::resource::host_waits(resource) {
+            if texture.is_none() && crate::resource::host_retryable(resource) {
                 // A transient allocation failure is not an uploaded texture.
                 // Keep this generation queued instead of losing the view until
                 // the title happens to rewrite the descriptor again.
                 TEXTURE_HOST_RETRIES.fetch_add(1, Ordering::Relaxed);
-                host.texture_slot_held(index, write, frame + most);
+                // This failure can occur even while the card reports room.
+                // Do not let the room notification make it due immediately.
+                host.texture_slot_retry(index, write, frame + most);
                 continue;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);

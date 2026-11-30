@@ -1661,6 +1661,15 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// A failed host allocation is retryable unless creation definitively
+/// refused the resource. Independent of lazy creation and of a concurrent
+/// successful allocation between the failed call and this check.
+#[cfg(windows)]
+pub(crate) fn host_retryable(this: This) -> bool {
+    !this.is_null() && resource(this).desc.dimension != BUFFER
+        && !resource(this).host.refused.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]

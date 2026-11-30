@@ -4866,21 +4866,32 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
     let lists: Vec<&HostList> = lists.collect();
     let deferred: Vec<_> = lists.iter().map(|l| l.deferred()).collect();
-    let mut last: std::collections::HashMap<(usize, usize), &crate::texback::Back> = std::collections::HashMap::new();
-    for d in &deferred {
-        for back in &d.texture_backs {
-            last.insert(back.range(), back);
-        }
-    }
-    // One after another on this thread: the kept threads' pool takes one
-    // batch at a time, and the submitting thread's refreshes would wait.
-    for back in last.into_values() {
+    let last = last_readbacks_in_order(deferred.iter().flat_map(|d| d.texture_backs.iter()), |back| back.range());
+    // One after another on this thread: distinct, overlapping title
+    // allocations must land in submission order, not HashMap order.
+    for back in last {
         crate::texback::land(back);
     }
     drop(deferred);
     for list in lists {
         read_backs(list, false);
     }
+}
+
+/// Keep the final occurrence of each exact range in original list order.
+fn last_readbacks_in_order<T, K: Eq + std::hash::Hash>(
+    items: impl DoubleEndedIterator<Item = T>, key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept: Vec<T> = items.rev().filter(|item| seen.insert(key(item))).collect();
+    kept.reverse();
+    kept
+}
+
+#[test]
+fn last_readbacks_keep_the_order_of_overlapping_ranges() {
+    let entries = [((0, 10), 1), ((5, 15), 2), ((0, 10), 3), ((3, 12), 4), ((5, 15), 5)];
+    assert_eq!(last_readbacks_in_order(entries.into_iter(), |entry| entry.0), vec![entries[2], entries[3], entries[4]]);
 }
 
 fn read_backs(list: &HostList, textures: bool) {

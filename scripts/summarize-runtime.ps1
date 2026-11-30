@@ -5,6 +5,7 @@ $file = (Resolve-Path -LiteralPath $Path).Path
 $heartbeats = 0; $local = $null; $shared = $null; $commit = $null; $physical = $null
 $proactive = 0; $forced = 0; $noCommitGain = 0
 $depthDrops = $null; $builder = $null; $unknown = @{}; $admissions = $null
+$targetDrops = $null; $textureRetries = $null; $unsupportedSwizzle = 0
 foreach ($line in [IO.File]::ReadLines($file)) {
     if ($line -match 'gpu memory heartbeat') {
         $heartbeats++
@@ -35,6 +36,9 @@ foreach ($line in [IO.File]::ReadLines($file)) {
         }
     }
     if ($line -match 'depth-dependent draws skipped since start: (\d+)') { $depthDrops = [long]$Matches[1] }
+    if ($line -match 'incomplete render target bindings skipped: (\d+)') { $targetDrops = [long]$Matches[1] }
+    if ($line -match 'transient texture host retries: (\d+)') { $textureRetries = [long]$Matches[1] }
+    if ($line -match 'texture readback requires an unsupported console swizzle') { $unsupportedSwizzle++ }
     if ($line -match 'builder dispatches suppressed since start: (\d+)') { $builder = [long]$Matches[1] }
     if ($line -match 'pipeline creation method that is not implemented.*slot=(0x[0-9a-f]+) calls=(\d+)') {
         $key = $Matches[1]; $n = [long]$Matches[2]
@@ -53,6 +57,8 @@ foreach ($line in [IO.File]::ReadLines($file)) {
     ProactiveReclaims = $proactive; ForcedReclaims = $forced
     ProactiveWithoutCommitGain = $noCommitGain
     DepthDropsLastReport = $depthDrops; BuilderSuppressedLastReport = $builder
+    TargetBindingDropsLastReport = $targetDrops; TextureHostRetriesLastReport = $textureRetries
+    UnsupportedReadbackSwizzleWarnings = $unsupportedSwizzle
     AboveCapAdmissionsLowerBound = $admissions
     UnknownPipelineCallsLowerBound = (($unknown.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '; ')
 }

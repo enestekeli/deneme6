@@ -1419,6 +1419,15 @@ impl TextureQueue {
         }
     }
 
+    /// Retry a failed host allocation after a bounded delay without
+    /// labeling it unmapped or waking it on every room notification.
+    fn retry(&mut self, index: u32, write: u64, due: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.due = w.due.max(due);
+            self.held.remove(&index);
+        }
+    }
+
     /// The card has room again at `frame`: the slots held back for lack of
     /// it are due now, as if they had never been held. Returns how many.
     fn room(&mut self, frame: u64) -> usize {
@@ -1438,6 +1447,7 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            self.held.remove(&index);
         }
     }
 
@@ -1447,6 +1457,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = checked;
+            self.held.remove(&index);
         }
     }
 
@@ -2289,6 +2300,10 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+    }
+
+    pub(crate) fn texture_slot_retry(&self, index: u32, write: u64, due: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).retry(index, write, due);
     }
 
     /// See [`TextureQueue::room`].
@@ -6630,6 +6645,30 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    #[test]
+    fn failed_host_copy_retries_without_stale_holds_or_generation_changes() {
+        let mut q = TextureQueue::default();
+        q.written(20, 1, 1, false);
+        let write = q.due(1, 1)[0].1;
+        q.hold(20, write, 4);
+        q.retry(20, write, 8);
+        assert!(q.held.is_empty());
+        assert_eq!(q.room(3), 0);
+        assert!(q.due(7, 1).is_empty());
+        assert_eq!(q.due(8, 1), vec![(20, write)]);
+        q.hold(20, write, 10);
+        q.written(20, 9, 9, false);
+        assert!(q.held.is_empty());
+        let new = q.due(9, 1)[0].1;
+        assert_ne!(write, new);
+        q.retry(20, write, 100);
+        assert_eq!(q.due(9, 1), vec![(20, new)]);
+        q.hold(20, new, 10);
+        q.done(20, new);
+        assert!(q.held.is_empty());
+        assert!(q.slots.is_empty());
     }
 
     /// Textures of which only the smallest levels are held, packed into
