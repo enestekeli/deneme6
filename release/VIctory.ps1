@@ -2,18 +2,20 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','thin4','lane','pipeline24','heap','texture512','workers2','join12','profile')][string]$BenchmarkCase,
-    [switch]$BenchmarkUncapped
+    [ValidateSet('baseline','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','profile')][string]$BenchmarkCase,
+    [switch]$BenchmarkUncapped,
+    [string]$RuntimeRoot,
+    [string]$GameDirectory
 )
 if ($BenchmarkCase -and (-not $NoGui -or $Warm)) { throw 'BenchmarkCase requires -NoGui and cannot be combined with -Warm.' }
-if ($BenchmarkUncapped -and -not $BenchmarkCase) { throw 'BenchmarkUncapped requires BenchmarkCase.' }
+if (($BenchmarkUncapped -or $RuntimeRoot -or $GameDirectory) -and -not $BenchmarkCase) { throw 'Benchmark options require BenchmarkCase.' }
 $ErrorActionPreference = 'Stop'
 # The .cmd starts PowerShell in a visible console with -NoExit, so that if anything fails before the
 # window opens the error stays on screen. Once this script runs, hide that console.
 Add-Type -Namespace VIctoryLauncher -Name Con -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);'
 if (-not $NoGui -and -not $Warm) { [void][VIctoryLauncher.Con]::ShowWindow([VIctoryLauncher.Con]::GetConsoleWindow(), 0) }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$Root = $PSScriptRoot
+$Root = if ($RuntimeRoot) { (Resolve-Path -LiteralPath $RuntimeRoot -ErrorAction Stop).Path } else { $PSScriptRoot }
 $Exe = Join-Path $Root 'victory.exe'
 $Ini = Join-Path $Root 'victory.ini'
 $Repo = 'eikkapine/victory-amd'
@@ -375,6 +377,7 @@ $hw = Get-Hardware
 $s = Load-Settings
 if ($BenchmarkCase) {
     # In-memory only; do not overwrite the user's INI or use inherited extra switches.
+    if ($GameDirectory) { $s.GameDir = (Resolve-Path -LiteralPath $GameDirectory -ErrorAction Stop).Path }
     $s.Quality = 'Medium'; $s.Resolution = '1080p'; $s.Console = 'Series S'
     $s.FrameRate = if ($BenchmarkUncapped) { 'Uncapped (unstable)' } else { 'Locked 30' }
     $s.Upscaler = 'FSR 3'; $s.UpscaleQuality = 'Performance'; $s.FrameGen = 'Off'
@@ -382,12 +385,17 @@ if ($BenchmarkCase) {
     $s.Window = 'Borderless'; $s.Precompile = 'On'; $s.Extra = ''
     $s.Extra = switch ($BenchmarkCase) {
         'thin4'      { 'VICTORY_THIN_THREADS=4' }
+        'thin8'      { 'VICTORY_THIN_THREADS=8' }
         'lane'       { 'VICTORY_LANE_CORE=1' }
         'pipeline24' { 'VICTORY_PIPELINE_WAIT_MS=24' }
         'heap'       { 'VICTORY_HEAP_RECHECK=0' }
         'texture512' { 'VICTORY_TEXTURE_MAX=512' }
         'workers2'   { 'VICTORY_PIPELINE_WORKERS=2' }
         'join12'     { 'VICTORY_JOIN_PARTS=12' }
+        'join8'      { 'VICTORY_JOIN_PARTS=8' }
+        'land2'      { 'VICTORY_LAND_THREADS=2' }
+        'helper'     { 'VICTORY_HELPER_PRIORITY=1' }
+        'submit2'    { 'VICTORY_SUBMIT_FRAMES=2' }
         'profile'    { 'VICTORY_PHASE2_PROFILE=1' }
         default      { '' }
     }
