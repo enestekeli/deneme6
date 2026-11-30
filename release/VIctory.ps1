@@ -4,11 +4,12 @@ param(
     [switch]$NoGui, [switch]$Warm,
     [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
+    [ValidateRange(0,3600)][int]$BenchmarkDurationSeconds = 0,
     [string]$RuntimeRoot,
     [string]$GameDirectory
 )
 if ($BenchmarkCase -and (-not $NoGui -or $Warm)) { throw 'BenchmarkCase requires -NoGui and cannot be combined with -Warm.' }
-if (($BenchmarkUncapped -or $RuntimeRoot -or $GameDirectory) -and -not $BenchmarkCase) { throw 'Benchmark options require BenchmarkCase.' }
+if (($BenchmarkUncapped -or $BenchmarkDurationSeconds -or $RuntimeRoot -or $GameDirectory) -and -not $BenchmarkCase) { throw 'Benchmark options require BenchmarkCase.' }
 $ErrorActionPreference = 'Stop'
 # The .cmd starts PowerShell in a visible console with -NoExit, so that if anything fails before the
 # window opens the error stays on screen. Once this script runs, hide that console.
@@ -348,17 +349,35 @@ function Start-Game($s, $hw) {
             ExeSHA256 = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
             StartedUtc = [DateTime]::UtcNow.ToString('o'); EndedUtc = $null; ExitCode = $null
             ProcessId = $null; ExitHex = $null
+            Termination = $null; RequestedDurationSeconds = $BenchmarkDurationSeconds
         }
         $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
         $stdout = Join-Path $Root "logs\run-$stamp.out.log"
         $stderr = Join-Path $Root "logs\run-$stamp.err.log"
-        $p = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $p = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $meta.ProcessId = $p.Id
+        $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
+        $timed = $false
+        if ($BenchmarkDurationSeconds -gt 0) {
+            if (-not $p.WaitForExit($BenchmarkDurationSeconds * 1000)) {
+                # Only the process this launcher started. A separately
+                # terminated process never counts as a controlled timer stop.
+                try {
+                    $p.Kill()
+                    $timed = $true
+                } catch {
+                    if (-not $p.HasExited) { throw }
+                }
+            }
+        }
+        $p.WaitForExit()
+        $meta.Termination = if ($timed) { 'benchmark-timer' } else { 'process-exit' }
         $meta.EndedUtc = [DateTime]::UtcNow.ToString('o')
         $meta.ExitCode = $p.ExitCode
         $meta.ProcessId = $p.Id
         $meta.ExitHex = '0x{0:X8}' -f ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$p.ExitCode), 0))
         $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
-        if ($p.ExitCode -ne 0) {
+        if ($p.ExitCode -ne 0 -and -not $timed) {
             try { Write-BenchmarkCrashEvidence $meta $stamp }
             catch { Write-Warning "Crash evidence collection failed: $($_.Exception.Message)" }
             throw "Runtime exited with code $($p.ExitCode) ($($meta.ExitHex)). See $stderr and crash-$stamp.json if available."
