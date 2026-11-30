@@ -964,6 +964,22 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_empty_scheduled_recording_releases_the_worker_without_creating_a_back_list() {
+        let recording = Recording::new(0);
+        {
+            let mut inner = held(&recording.inner);
+            inner.scheduled = true;
+            inner.waiting_for_back = true;
+        }
+        recording.run();
+        let inner = held(&recording.inner);
+        assert!(!inner.scheduled);
+        assert_eq!(inner.back, 0);
+        assert!(inner.chunks.is_empty());
+        assert!(!recording.done());
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
