@@ -938,6 +938,7 @@ fn sweep() {
             pool_tex_mb = tex_mb,
             pool_staging_mb = stg_mb,
             shadow_live_mb = crate::shadow::live_span_bytes() >> 20,
+            file_mirror_mb = crate::shadow::file_mirror_bytes() >> 20,
             shared_copies_mb = ?crate::shadow::shared_census(),
             "gpu memory heartbeat"
         );
