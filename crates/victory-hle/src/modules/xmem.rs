@@ -1613,7 +1613,14 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, to, len);
+    map_alias_held(&mut physical, to, from, len)
+}
+
+/// The caller owns PHYSICAL and the normal title-memory remapping guard.
+/// Preserve the existing range ordering, failure behavior and map/unmap
+/// implementation; only the outer lock acquisition changes.
+fn map_alias_held(physical: &mut Physical, to: usize, from: usize, len: usize) -> bool {
+    unmap(physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
@@ -1622,7 +1629,32 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let Some(slice) = physical.slice_at(at) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        if !map(physical, to + k, PAGE, slice) {
+            return false;
+        }
+    }
+    true
+}
+
+fn map_once() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_MAP_ONCE").is_some_and(|v| v == "1"))
+}
+
+fn map_aliases_serial(ranges: &[(u64, u64, u64)]) -> bool {
+    // Avoid holding both locks through unusually large calls. Each chunk
+    // still processes ranges in title order; stop on the first failure.
+    if !map_once() || ranges.len() < 2 {
+        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+    }
+    for chunk in ranges.chunks(GROUP) {
+        let _busy = Busy::begin();
+        let mut physical = physical();
+        let _changing = victory_gpu::title_memory_remapping();
+        let ok = victory_gpu::title_memory_notes_gathered(|| {
+            chunk.iter().all(|&(to, from, len)| map_alias_held(&mut physical, to as usize, from as usize, len as usize))
+        });
+        if !ok {
             return false;
         }
     }
@@ -1634,7 +1666,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+        return map_aliases_serial(ranges);
     }
     // By the page: the address, and the one whose page it is to show.
     let pages: Vec<(usize, Option<usize>)> = ranges
@@ -1644,7 +1676,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         })
         .collect();
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+        return map_aliases_serial(ranges);
     }
     let mut ok = true;
     let mut at = 0;
@@ -1860,8 +1892,7 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, ops: Vec<Op>) -> bool {
-    static GATHER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if ops.len() > 1 && *GATHER.get_or_init(|| std::env::var_os("VICTORY_MAP_ONCE").is_some_and(|v| v == "1")) {
+    if ops.len() > 1 && map_once() {
         victory_gpu::title_memory_notes_gathered(|| change_inner(physical, ops))
     } else {
         change_inner(physical, ops)
