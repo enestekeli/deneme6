@@ -1312,10 +1312,11 @@ impl TextureQueue {
     /// - older `again` slots whose memory streamed in later cannot starve for
     ///   thousands of frames behind newer retries.
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
-        // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
-        fresh.sort_unstable_by(newest_first);
+        if max == 0 {
+            return Vec::new();
+        }
+        Self::sort_due_edges(&mut again, max);
+        Self::sort_due_edges(&mut fresh, max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(max.min(again.len() + fresh.len()));
         let (mut a_new, mut a_old) = (0, again.len());
         let (mut f_new, mut f_old) = (0, fresh.len());
@@ -1348,6 +1349,32 @@ impl TextureQueue {
             }
         }
         order
+    }
+
+    /// The alternating service order can consume at most ceil(max/2) of
+    /// the newest and floor(max/2) of the oldest entries of either class.
+    /// Partition away the unserved middle of a large backlog before sorting.
+    fn sort_due_edges(items: &mut Vec<(u64, u32, u64)>, max: usize) {
+        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1));
+        if items.len() <= max {
+            items.sort_unstable_by(newest_first);
+            return;
+        }
+        if max == 0 {
+            items.clear();
+            return;
+        }
+        let newest = max.div_ceil(2);
+        let oldest = max / 2;
+        items.select_nth_unstable_by(newest, newest_first);
+        items[..newest].sort_unstable_by(newest_first);
+        if oldest != 0 {
+            let tail = items.len() - oldest;
+            items[newest..].select_nth_unstable_by(tail - newest, newest_first);
+            items[tail..].sort_unstable_by(newest_first);
+            items.copy_within(tail.., newest);
+        }
+        items.truncate(max);
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
@@ -5879,6 +5906,21 @@ mod tests {
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.
+    #[test]
+    fn due_partition_matches_the_full_service_order() {
+        for a in [0u32, 1, 2, 7, 31, 100] {
+            for b in [0u32, 1, 2, 9, 35, 137] {
+                let again: Vec<_> = (0..a).rev().map(|i| (0, i, u64::from(i) * 17 % 101)).collect();
+                let fresh: Vec<_> = (0..b).rev().map(|i| (0, i + a, u64::from(i) * 23 % 139)).collect();
+                let full = super::TextureQueue::in_order([again.clone(), fresh.clone()], usize::MAX);
+                for cap in [0, 1, 2, 3, 7, 16, 32, 64, 128, 256] {
+                    let expected = &full[..cap.min(full.len())];
+                    assert_eq!(super::TextureQueue::in_order([again.clone(), fresh.clone()], cap), expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn sampler_heaps_back_2048_slots_and_reserve_null_sentinel() {
         let Some(small) = HostHeap::new(true, 16) else { return };

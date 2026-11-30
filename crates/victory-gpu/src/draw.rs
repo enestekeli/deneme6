@@ -1166,6 +1166,13 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// Preserve the existing frame intervals at 30 FPS or faster; do not let
+/// those intervals turn into minute-long stale textures at single-digit FPS.
+/// This is based on the recent frame-time estimate, not a deadline.
+fn recheck_wait_frames(wait: u64, recent_frame_ms: u64) -> u64 {
+    (wait.saturating_mul(33) / recent_frame_ms.max(33)).max(1)
+}
+
 fn next_texture_recheck(unchanged_looks: u8, changed_in_place: bool) -> Option<(u8, u64)> {
     let next = usize::from(unchanged_looks) + 1;
     if let Some(&wait) = RECHECK_FRAMES.get(next) {
@@ -3157,8 +3164,9 @@ impl State {
         // (`took` is since the last pass, of any heap and list: several a
         // frame, so this was often 256 frames, 13-18 s at 14-20 frames a
         // second; `VICTORY_TEXTURE_LOOK_MS` counts by the frame's time.)
+        let recent_frame_ms = frame_ms(frame, now);
         let most = match look_ms() {
-            Some(ms) => (ms / frame_ms(frame, now)).clamp(1, 256),
+            Some(ms) => (ms / recent_frame_ms).clamp(1, 256),
             None => (4000 / took).clamp(16, 256),
         };
         // What a table entry of a texture a shader samples says.
@@ -3257,7 +3265,7 @@ impl State {
                     match next_texture_recheck(unchanged_looks, checked.changed_in_place) {
                         Some((looks, wait)) => {
                             checked.unchanged_looks = looks;
-                            host.texture_slot_recheck(index, write, frame + wait, checked);
+                            host.texture_slot_recheck(index, write, frame + recheck_wait_frames(wait, recent_frame_ms), checked);
                         }
                         None => host.texture_slot_done(index, write, None),
                     }
@@ -3300,7 +3308,7 @@ impl State {
                 host.texture_slot_recheck(
                     index,
                     write,
-                    frame + wait,
+                    frame + recheck_wait_frames(wait, recent_frame_ms),
                     TextureRecheck {
                         address,
                         bytes,
@@ -6050,7 +6058,16 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_texture_recheck, staging_budget_per_frame};
+    use super::{next_texture_recheck, recheck_wait_frames, staging_budget_per_frame};
+
+    #[test]
+    fn texture_rechecks_do_not_stretch_with_slow_frames() {
+        assert_eq!(recheck_wait_frames(400, 33), 400);
+        assert_eq!(recheck_wait_frames(400, 16), 400);
+        assert_eq!(recheck_wait_frames(400, 200), 66);
+        assert_eq!(recheck_wait_frames(4, 200), 1);
+        assert_eq!(recheck_wait_frames(1, 2_000), 1);
+    }
 
     #[test]
     fn only_previously_changed_textures_keep_the_final_recheck_interval() {
