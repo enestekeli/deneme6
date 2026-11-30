@@ -101,6 +101,11 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+pub fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
+    shadow::cpu_mirror_files(folder)
+}
+
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
