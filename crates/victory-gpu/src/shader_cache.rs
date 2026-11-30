@@ -143,6 +143,10 @@ fn build() -> [u8; BUILD_LEN] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Keep default translations cached; opt-in alignment gets a distinct key.
+        if std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"\0VICTORY_VMEM_ALIGN4=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
