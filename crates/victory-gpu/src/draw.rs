@@ -3339,7 +3339,7 @@ impl State {
                 // (`HostHeap::texture_slot_swaps`), 32 MiB a frame at most.
                 let swaps = !has_its_texture && swap_when_full() && {
                     static SWAPPED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
-                    let bytes = there.map_or(0, |b| b as u64).max(1);
+                    let bytes = there.unwrap_or(0).max(1);
                     let mut s = SWAPPED.lock().unwrap_or_else(|e| e.into_inner());
                     if s.0 != frame {
                         *s = (frame, 0);
@@ -3363,7 +3363,7 @@ impl State {
                             if levels > 0 && resource[0] != 1 && desc[1] == TEXTURE_2D_VIEW && crate::resource::held_only() =>
                         {
                             static REDUCED: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
-                            let bytes = (there.map_or(0, |b| b as u64) >> (2 * levels)).max(1);
+                            let bytes = (there.unwrap_or(0) >> (2 * levels)).max(1);
                             let mut s = REDUCED.lock().unwrap_or_else(|e| e.into_inner());
                             if s.0 != frame {
                                 *s = (frame, 0);
