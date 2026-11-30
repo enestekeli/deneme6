@@ -346,14 +346,12 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// Device methods 0x1c8 (DeserializeGraphicsPipelineStateX) and 0x218
+/// (DeserializeComputePipelineStateX), identified by VIctory-NVIDIA.
+/// The title may rebuild rejected serialized compute pipelines through
+/// the normal create path; do not suppress that fallback with a false
+/// success. NVIDIA reported worse translation coverage and grey scenes
+/// with its loose-compute path enabled. Keep refusal as the default here.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -388,6 +386,12 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        #[cfg(windows)]
+        if SLOT == 0x218 && loose_compute_inspection() {
+            if let Some(words) = &description {
+                inspect_serialized_compute(words);
+            }
+        }
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
@@ -397,6 +401,93 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// Inspect the serialized parts without changing the title's fallback.
+/// This is intentionally separate from pipeline creation.
+#[cfg(windows)]
+fn loose_compute_inspection() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_COMPUTE_INSPECT").is_some_and(|v| v == "1"))
+}
+
+/// Rebuild the native FSPX packet from the four serialized parts. Entry
+/// layout follows VIctory-NVIDIA's verified format (kinds 0, 1, 6, 7).
+#[cfg(any(windows, test))]
+fn serialized_compute_blob(parts: [&[u8]; 4]) -> Option<Vec<u8>> {
+    const LIMIT: usize = 1 << 20;
+    const HEADER: usize = 16;
+    if parts.iter().any(|p| p.is_empty() || p.len() > LIMIT) {
+        return None;
+    }
+    let mut blob = vec![0u8; HEADER + 16 * 4];
+    blob[..4].copy_from_slice(b"FSPX");
+    blob[4..8].copy_from_slice(&1u32.to_le_bytes());
+    blob[8..12].copy_from_slice(&4u32.to_le_bytes());
+    for (i, (kind, data)) in [0u32, 1, 6, 7].into_iter().zip(parts).enumerate() {
+        let at = HEADER + 16 * i;
+        let offset = blob.len() as u32;
+        blob[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        blob[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+        blob[at + 8..at + 12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        blob.extend_from_slice(data);
+        blob.resize(blob.len().next_multiple_of(16), 0);
+    }
+    let size = blob.len() as u32;
+    blob[12..16].copy_from_slice(&size.to_le_bytes());
+    Some(blob)
+}
+
+#[cfg(windows)]
+fn inspect_serialized_compute(words: &[u64]) {
+    const LIMIT: usize = 1 << 20;
+    let read = |i: usize| -> Option<Vec<u8>> {
+        let pair = words.get(1 + 2 * i..3 + 2 * i)?;
+        let address = usize::try_from(pair[0]).ok()?;
+        let size = usize::try_from(pair[1]).ok()?;
+        if address == 0 || !(1..=LIMIT).contains(&size) {
+            return None;
+        }
+        let mut bytes = vec![0u8; size];
+        crate::host::read_into(address as *const u8, &mut bytes).then_some(bytes)
+    };
+    let [Some(packet), Some(metadata), Some(code), Some(code_metadata)] =
+        [read(0), read(1), read(2), read(3)]
+    else {
+        tracing::info!("serialized compute inspection: unreadable or oversized part; fallback retained");
+        return;
+    };
+    let Some(blob) = serialized_compute_blob([&packet, &metadata, &code, &code_metadata]) else {
+        return;
+    };
+    match victory_shader::native::fspx_program(&blob) {
+        Ok(program) => tracing::info!(
+            code_bytes = code.len(),
+            resources = program.used.len(),
+            root_parameters = program.layout.len(),
+            "serialized compute inspection: FSPX parsed; fallback retained"
+        ),
+        Err(error) => tracing::info!(%error, "serialized compute inspection: FSPX rejected; fallback retained"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn serialized_compute_entries_preserve_alignment_and_bytes() {
+    let parts: [&[u8]; 4] = [b"abc", b"metadata", b"code", b"xyz"];
+    let blob = serialized_compute_blob(parts).unwrap();
+    assert_eq!(&blob[..4], b"FSPX");
+    assert_eq!(u32::from_le_bytes(blob[12..16].try_into().unwrap()) as usize, blob.len());
+    for (i, (kind, data)) in [0u32, 1, 6, 7].into_iter().zip(parts).enumerate() {
+        let at = 16 + 16 * i;
+        let word = |offset| u32::from_le_bytes(blob[offset..offset + 4].try_into().unwrap());
+        assert_eq!(word(at), kind);
+        let offset = word(at + 4) as usize;
+        assert_eq!(offset % 16, 0);
+        assert_eq!(word(at + 8) as usize, data.len());
+        assert_eq!(&blob[offset..offset + data.len()], data);
+    }
+    assert!(serialized_compute_blob([b"", b"a", b"b", b"c"]).is_none());
 }
 
 /// The host device's state: the console's device is removed when the host's is
