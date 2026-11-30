@@ -3529,7 +3529,7 @@ impl State {
             });
             let at_once = || {
                 if late && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    let _ = host.mirror_expected(index, handle, upload_key);
                 }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
@@ -3572,7 +3572,7 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    let _ = host.mirror_expected(index, handle, upload_key);
                 }
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
