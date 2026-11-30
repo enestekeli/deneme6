@@ -13,11 +13,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Hash the same concatenated byte stream without allocating a joined input.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -112,6 +119,17 @@ mod tests {
     struct Upper {
         version: u32,
         runs: AtomicUsize,
+    }
+
+    #[test]
+    fn split_cache_keys_match_existing_contiguous_keys() {
+        let converter = Upper { version: 7, runs: AtomicUsize::new(0) };
+        let input: Vec<u8> = (0..8193).map(|n| (n % 251) as u8).collect();
+        for split in [0, 1, 32, 63, 64, 1023, 1024, 4096, input.len()] {
+            let (a, b) = input.split_at(split);
+            assert_eq!(CacheKey::from_parts(&converter, &[a, b]), CacheKey::new(&converter, &input));
+        }
+        assert_eq!(CacheKey::from_parts(&converter, &[]), CacheKey::new(&converter, &[]));
     }
 
     impl Converter for Upper {

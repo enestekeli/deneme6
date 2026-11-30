@@ -257,7 +257,7 @@ function Start-Game($s, $hw) {
             $jobs = [math]::Max(2, [math]::Min(4, [int]($hw.Threads / 2)))
             Push-Location $Root
             try {
-                & $Exe shaders (Join-Path $s.GameDir 'shaders.rpf') (Join-Path $s.GameDir $GameExeName)
+                & $Exe shaders (Join-Path $s.GameDir 'shaders.rpf') (Join-Path $s.GameDir $GameExeName) --jobs $jobs
                 if ($LASTEXITCODE -ne 0) { throw "Shader translation exited with $LASTEXITCODE." }
                 & $Exe warm --used --jobs $jobs
                 if ($LASTEXITCODE -ne 0) { throw "Pipeline warm-up exited with $LASTEXITCODE." }
@@ -293,11 +293,13 @@ function Start-Game($s, $hw) {
 # quotes, so spaces, &, ^ and % in folder names are safe. Deletes itself when done.
 function New-PrepCmd($hw, $pause) {
     $jobs = [math]::Max(2, [int]($hw.Threads * 2 / 3))
+    # Compiler subprocesses each hold their own driver and shader memory.
+    if ($hw.RamGB -lt 24) { $jobs = [math]::Min(4, $jobs) }
     $cmd = Join-Path $env:TEMP "victory-prep-$(Get-Random).cmd"
     $end = if ($pause) { @('echo.', 'echo Done. You can close this window.', 'pause') } else { @() }
     @('@echo off', 'title Preparing shaders (first time after an update: several minutes)',
       'echo Step 1/2: translating shaders (skips what is done)...',
-      ".\victory.exe shaders `"%VICTORY_GAME_DIR%\shaders.rpf`" `"%VICTORY_GAME_DIR%\$GameExeName`"",
+      ".\victory.exe shaders `"%VICTORY_GAME_DIR%\shaders.rpf`" `"%VICTORY_GAME_DIR%\$GameExeName`" --jobs $jobs",
       'echo Step 2/2: compiling pipelines (skips what is done)...',
       ".\victory.exe warm --jobs $jobs") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
     $cmd

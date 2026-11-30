@@ -54,3 +54,16 @@ Do not merge into main until Windows CI and real hardware validation are complet
 ## RAM and VRAM candidates
 
 Use the engine candidate with the same baseline settings first. The proactive reclaim path no longer waits for another reclaim, and the low-commit texture keep watermark never rises above an explicit low setting. Forced allocation-failure recovery still waits as before. Run the three memory cases individually, not combined; keep texture quality and the route identical. Measure local/shared GPU memory and commit alongside frame times; reject higher texture retention if it increases paging, missing textures or stalls. These settings are experiments, not new production defaults.
+
+## Shader cache and CPU build candidates
+
+Warm cache lookups now hash the unchanged byte stream without joining the shader container and fingerprint, and read the cache entry directly before converting. Shader content and key format stay unchanged. The launcher caps preparation at four workers on sub-24 GiB systems; benchmark preparation applies the same cap to shader translation and pipeline warm-up. A successful warm command can still report unsupported shaders or refused pipelines: inspect its output before using a run as a warm-cache comparison.
+
+From a Windows MSVC checkout, with the runtime closed and a shared target directory configured (if used), build and preserve both candidates:
+
+```powershell
+.\scripts\build-cpu-profile.ps1 -Profile portable
+.\scripts\build-cpu-profile.ps1 -Profile zen3
+```
+
+The script uses the normal Cargo target directory and copies each executable to a separate profile filename within it, recording its SHA-256. It does not install into a game directory or alter global Cargo settings. Use only the Zen 3 executable on a compatible CPU; test it against the portable build of the same source commit, with identical settings, matching warm caches and the same route. CPU-specific code generation is experimental, not a measured performance gain.

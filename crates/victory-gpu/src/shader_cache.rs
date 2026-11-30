@@ -29,7 +29,7 @@ const FORMAT: u32 = 2;
 /// The build fingerprint ([`build`]) that opens every cache key, in bytes.
 const BUILD_LEN: usize = 32;
 
-use victory_pipeline::{Cache, Converter};
+use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -237,18 +237,29 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         source,
         ran: AtomicBool::new(false),
     };
+    // Read the existing entry directly. On a warm hit there is no joined
+    // container allocation, extra filesystem existence check or second hash.
+    let key = CacheKey::from_parts(&converter, &[&build[..], container]);
+    let path = cache.path_for(&key);
+    let mut input = None;
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(_) => {
+                let input = input.get_or_insert_with(|| [&build[..], container].concat());
+                let path = cache
+                    .get_or_convert(&converter, input)
+                    .map_err(|e| format!("{e:#}"))?;
+                std::fs::read(path).ok()
+            }
+        };
+        if let Some((shader, made_by)) = bytes.and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
