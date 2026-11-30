@@ -901,12 +901,23 @@ impl BufferSweep {
     fn prune_stale_in_part(
         &mut self,
         part: u32,
+        scheduled: &[u32],
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
     ) {
         let step = HEAP_ROUND as usize;
         let mut idx = part as usize;
+        let mut scheduled = scheduled.iter().copied().peekable();
         while idx < self.slot_info.len() {
+            // Slots in this pass are validated below by the normal retain/look
+            // path. Only orphaned cached entries need a separate liveness probe.
+            while scheduled.peek().is_some_and(|&s| (s as usize) < idx) {
+                scheduled.next();
+            }
+            if scheduled.peek().is_some_and(|&s| s as usize == idx) {
+                idx += step;
+                continue;
+            }
             if let Some((old_key, _, _)) = self.slot_info[idx] {
                 let expected = self.slot_meta.get(idx).map_or(0, |m| m.0);
                 let still_valid = expected != 0
@@ -1317,9 +1328,17 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 
 /// Both descriptor bitmaps enumerate unique indices in increasing order.
 /// Merge them linearly instead of sorting the combined list every pass.
-fn merge_heap_slots(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+fn merge_heap_slots(mut a: Vec<u32>, mut b: Vec<u32>) -> Vec<u32> {
     if a.is_empty() { return b; }
     if b.is_empty() { return a; }
+    if a.last() < b.first() {
+        a.append(&mut b);
+        return a;
+    }
+    if b.last() < a.first() {
+        b.append(&mut a);
+        return b;
+    }
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -1336,6 +1355,8 @@ fn merge_heap_slots(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
 
 #[test]
 fn heap_slot_merge_matches_sorted_union() {
+    assert_eq!(merge_heap_slots(vec![1, 2], vec![4, 9]), vec![1, 2, 4, 9]);
+    assert_eq!(merge_heap_slots(vec![4, 9], vec![1, 2]), vec![1, 2, 4, 9]);
     for mask in 0u32..256 {
         let a: Vec<u32> = (0..8).filter(|i| mask & (1 << i) != 0).collect();
         let b: Vec<u32> = (0..8).filter(|i| (mask.rotate_left(3) ^ 0xaa) & (1 << i) != 0).collect();
@@ -1382,8 +1403,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             host.buffer_slots()
         } else if spread {
             let part = (kept.passes % HEAP_ROUND) as u32;
-            kept.prune_stale_in_part(part, heap, host);
-            merge_heap_slots(host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part), changed)
+            let round = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+            let slots = merge_heap_slots(round, changed);
+            kept.prune_stale_in_part(part, &slots, heap, host);
+            slots
         } else {
             changed
         };
