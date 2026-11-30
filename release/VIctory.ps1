@@ -2,7 +2,7 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','baseline-native','recovery-native','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
+    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
     [string]$RuntimeRoot,
     [string]$GameDirectory
@@ -510,7 +510,7 @@ if ($BenchmarkCase) {
     $s.Quality = 'Medium'; $s.Resolution = '1080p'; $s.Console = 'Series S'
     $s.FrameRate = if ($BenchmarkUncapped) { 'Uncapped (unstable)' } else { 'Locked 30' }
     $s.Upscaler = 'FSR 3'; $s.UpscaleQuality = 'Performance'; $s.FrameGen = 'Off'
-    if ($BenchmarkCase -in @('fsr-off','baseline-native','recovery-native','render-diagnostic','texture-sync-native','depth-native720')) { $s.Upscaler = 'Off' }
+    if ($BenchmarkCase -in @('fsr-off','baseline-native','recovery-native','recovery-profile','render-diagnostic','texture-sync-native','depth-native720')) { $s.Upscaler = 'Off' }
     if ($BenchmarkCase -eq 'depth-native720') { $s.Resolution = '720p' }
     if ($BenchmarkCase -eq 'fg3') {
         if ($BenchmarkUncapped) { throw 'FG3 benchmark requires the 30 FPS cap.' }
@@ -520,6 +520,7 @@ if ($BenchmarkCase) {
     $s.Window = 'Borderless'; $s.Precompile = 'On'; $s.Extra = ''
     $s.Extra = switch ($BenchmarkCase) {
         'recovery-native' { 'VICTORY_THIN_THREADS=4;VICTORY_PIPELINE_WORKERS=2;VICTORY_WINDOW_BUDGET_MB=256' }
+        'recovery-profile' { 'VICTORY_THIN_THREADS=4;VICTORY_PIPELINE_WORKERS=2;VICTORY_WINDOW_BUDGET_MB=256;VICTORY_PHASE2_PROFILE=1;VICTORY_DROP_LOG=1' }
         'render-diagnostic' { 'VICTORY_DROP_LOG=1;VICTORY_PHASE2_PROFILE=1' }
         'texture-sync-native' { 'VICTORY_TEXTURE_NO_WAIT=0' }
         'depth-native720' { 'VICTORY_OUTPUT=1280x720;VICTORY_THIN_THREADS=4;VICTORY_PIPELINE_WORKERS=2;VICTORY_WINDOW_BUDGET_MB=256' }
