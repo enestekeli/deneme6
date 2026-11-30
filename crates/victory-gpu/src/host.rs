@@ -3702,16 +3702,36 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let old_len = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    if ranges.len() == old_len {
+        return; // the existing union is already normalized
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut out = 0usize;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if out != 0 && from <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(to);
+        } else {
+            ranges[out] = (from, to);
+            out += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(out);
+}
+
+#[test]
+fn submission_range_union_reuses_storage_and_preserves_coverage() {
+    let mut ranges = Vec::with_capacity(32);
+    ranges.extend([(5, 10), (20, 30)]);
+    let storage = ranges.as_ptr();
+    join_ranges(&mut ranges, [(8, 22), (35, 36), (50, 50), (80, 70)]);
+    assert_eq!(ranges, vec![(5, 30), (35, 36)]);
+    assert_eq!(storage, ranges.as_ptr());
+    join_ranges(&mut ranges, std::iter::empty());
+    assert_eq!(ranges, vec![(5, 30), (35, 36)]);
+    assert_eq!(storage, ranges.as_ptr());
 }
 
 /// Whether anything is in the air.
