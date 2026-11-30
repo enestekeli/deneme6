@@ -180,14 +180,22 @@ impl DynamicBits {
                     continue;
                 }
             }
-            for b in bit..end_bit {
-                if (word & (1u64 << b)) != 0 {
+            // A mixed word is scanned by runs, not by individual slots.
+            // Keep the free suffix across word boundaries, and clip each
+            // run to the requested range (including a partial final word).
+            let mut b = bit;
+            while b < end_bit {
+                let rest = word >> b;
+                if rest & 1 != 0 {
                     run = 0;
+                    b += (rest.trailing_ones() as usize).min(end_bit - b);
                 } else {
-                    run += 1;
-                    if run == n {
-                        return Some((w_idx << 6) + b + 1 - n);
+                    let free = (rest.trailing_zeros() as usize).min(end_bit - b);
+                    if free >= n - run {
+                        return Some((w_idx << 6) + b - run);
                     }
+                    run += free;
+                    b += free;
                 }
             }
             i = (w_idx + 1) << 6;
@@ -6971,6 +6979,47 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn dynamic_bits_run_scan_matches_slot_by_slot_reference() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for pattern in 0..128 {
+            let mut bits = DynamicBits::new(193);
+            for word in &mut bits.words {
+                *word = match pattern % 4 {
+                    0 => next(),
+                    1 => next() & next(),
+                    2 => next() | next(),
+                    _ => if next() & 1 == 0 { 0 } else { u64::MAX },
+                };
+            }
+            for _ in 0..128 {
+                let lo = (next() % 194) as usize;
+                let hi = lo + (next() % (194 - lo) as u64) as usize;
+                let n = 1 + (next() % 80) as usize;
+                let mut run = 0;
+                let mut expected = None;
+                for index in lo..hi {
+                    if bits.words[index / 64] & (1u64 << (index % 64)) == 0 {
+                        run += 1;
+                        if run == n {
+                            expected = Some(index + 1 - n);
+                            break;
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+                assert_eq!(bits.find_in(lo, hi, n), expected, "lo={lo}, hi={hi}, n={n}");
+            }
+        }
     }
 
     #[test]
