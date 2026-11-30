@@ -135,7 +135,9 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        // Do not allocate while holding the shared recycle pool mutex.
+        let recycled = held(&WORDS).pop();
+        let fresh = recycled.unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -226,6 +228,15 @@ impl Drop for WorkPermit {
 }
 
 pub(crate) fn trim_backs(keep: usize) {
+    if keep == 0 {
+        // Only empty, recycled streams. Active recording chunks (including
+        // descriptor records whose pointers must remain live) are untouched.
+        let gone_words = {
+            let mut words = held(&WORDS);
+            std::mem::take(&mut *words)
+        };
+        drop(gone_words);
+    }
     let gone: Vec<usize> = {
         let mut backs = held(&BACKS);
         let n = backs.len().saturating_sub(keep);
@@ -376,6 +387,14 @@ impl Drop for Recording {
     }
 }
 
+fn recycled_stream_limit(pressure: u8) -> usize {
+    match pressure {
+        0 => 1024,
+        1 => 128,
+        _ => 16,
+    }
+}
+
 fn give_back(mut streams: Vec<Vec<u64>>) {
     if streams.is_empty() {
         return;
@@ -386,8 +405,10 @@ fn give_back(mut streams: Vec<Vec<u64>>) {
     if streams.is_empty() {
         return;
     }
+    let pressure = crate::host::current_pressure_level();
+    let limit = recycled_stream_limit(pressure);
     let mut words = held(&WORDS);
-    let count = streams.len().min(1024usize.saturating_sub(words.len()));
+    let count = streams.len().min(limit.saturating_sub(words.len()));
     for mut s in streams.drain(..count) {
         s.clear();
         words.push(s);
@@ -991,6 +1012,13 @@ const MINE: [(usize, *const ()); 50] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_stream_retention_shrinks_under_pressure() {
+        assert_eq!(super::recycled_stream_limit(0), 1024);
+        assert_eq!(super::recycled_stream_limit(1), 128);
+        assert_eq!(super::recycled_stream_limit(2), 16);
+    }
 
     #[test]
     fn pressure_admission_delays_only_new_back_lists() {
