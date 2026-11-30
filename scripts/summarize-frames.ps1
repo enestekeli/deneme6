@@ -21,6 +21,12 @@ $results = foreach ($file in $Path) {
         if ($column -notin $rows[0].PSObject.Properties.Name) { throw "Missing $column in $file" }
     }
     $end = $StartSeconds + $DurationSeconds
+    $previous = -1.0
+    foreach ($row in $rows) {
+        $t = Parse-Number $row.elapsed_s
+        if ([double]::IsNaN($t) -or [double]::IsInfinity($t) -or $t -lt 0 -or $t -lt $previous) { throw "Invalid or unordered elapsed time in $file" }
+        $previous = $t
+    }
     $last = Parse-Number $rows[-1].elapsed_s
     $first = Parse-Number $rows[0].elapsed_s
     if ($last -lt $end -or $first -gt ($StartSeconds + 1)) { throw "Incomplete requested window in $file (first=$first, last=$last, start=$StartSeconds, end=$end)." }
@@ -32,6 +38,7 @@ $results = foreach ($file in $Path) {
     $times = [double[]]@($selected | ForEach-Object { Parse-Number $_.dt_ms } | Sort-Object)
     if (@($times | Where-Object { $_ -le 0 -or [double]::IsNaN($_) -or [double]::IsInfinity($_) }).Count) { throw "Invalid frame times in $file" }
     $draws = [double[]]@($selected | ForEach-Object { Parse-Number $_.draws } | Sort-Object)
+    if (@($draws | Where-Object { $_ -lt 0 -or [double]::IsNaN($_) -or [double]::IsInfinity($_) }).Count) { throw "Invalid draw counts in $file" }
     $mean = ($times | Measure-Object -Average).Average
     $tailCount = [math]::Max(1, [int][math]::Ceiling($times.Count * 0.01))
     $tail = ($times | Select-Object -Last $tailCount | Measure-Object -Average).Average

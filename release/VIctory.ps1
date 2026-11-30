@@ -29,6 +29,8 @@ function Show-Msg($text, $buttons = 'OK', $icon = 'Information') { [Windows.Form
 function Get-Hardware {
     $gpus = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'AMD|Radeon' -and $_.Name -notmatch 'Graphics$' }
     if (-not $gpus) { $gpus = Get-CimInstance Win32_VideoController }
+    # Do not silently identify the target card if multiple discrete GPUs are
+    # present. The runtime may choose a different adapter.
     $gpu = $gpus | Select-Object -First 1
     $name = $gpu.Name
     # Real VRAM size: Win32_VideoController caps at 4 GB, the driver key has the 64-bit value.
@@ -46,12 +48,17 @@ function Get-Hardware {
         'RX\s*9\d{3}' { 'RDNA4' } 'RX\s*7\d{3}' { 'RDNA3' } 'RX\s*6\d{3}' { 'RDNA2' } default { 'Unknown' }
     }
     if ($gen -eq 'Unknown') { $warn += 'GPU not recognized (needs AMD RX 6000 or newer)' }
+    $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+    $os = Get-CimInstance Win32_OperatingSystem
+    if (@($gpus).Count -ne 1) { $warn += 'Multiple or unknown GPU adapters; verify the runtime adapter in its log' }
     [pscustomobject]@{
         Gpu = $name; Gen = $gen
+        Driver = $gpu.DriverVersion; OSBuild = $os.BuildNumber
+        Cores = $cpu.NumberOfCores; GpuCount = @($gpus).Count
         VramGB = [math]::Round($vram / 1GB)
         RamGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
         Threads = [Environment]::ProcessorCount
-        Cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+        Cpu = $cpu.Name.Trim()
         Warning = $warn -join '; '
     }
 }
@@ -110,6 +117,10 @@ $Base = [ordered]@{
 # Tier: what this PC gets. Returns env overrides and a one-line summary.
 function Get-Tier($hw, $s) {
     $e = [ordered]@{}
+    $target = $hw.Cpu -match 'AMD Ryzen 5 5600(\s|$)' -and $hw.Cores -eq 6 -and $hw.Threads -eq 12 -and
+        $hw.Gpu -match 'RX\s*7700\s*XT' -and $hw.GpuCount -eq 1 -and $hw.VramGB -eq 12 -and
+        $hw.RamGB -ge 15 -and $hw.RamGB -le 16 -and [int]$hw.OSBuild -ge 22000
+    $profile = if ($target) { 'ryzen5600-rx7700xt-16gb' } else { 'generic-auto' }
     $q = $s.Quality
     if ($q -eq 'Auto') { $q = if ($hw.VramGB -ge 16) { 'High' } elseif ($hw.VramGB -ge 12) { 'Medium' } else { 'Low' } }
     switch ($q) {
@@ -142,6 +153,12 @@ function Get-Tier($hw, $s) {
     elseif ($t -ge 12) { $e.VICTORY_THIN_THREADS = 6 }
     if ($t -lt 12) { $e.VICTORY_THIN_THREADS = 4; $e.VICTORY_LAND_THREADS = 2; $e.VICTORY_JOIN_PARTS = 12 }
     if ($t -le 12) { $e.VICTORY_HELPER_PRIORITY = 0; $e.VICTORY_SUBMIT_FRAMES = 1 }
+    if ($target) {
+        # Conservative baseline; keep experimental candidates opt-in until
+        # same-machine A/B measurements justify a new production default.
+        $e.VICTORY_THIN_THREADS = 6; $e.VICTORY_LAND_THREADS = 3
+        $e.VICTORY_PIPELINE_WORKERS = 3; $e.VICTORY_JOIN_PARTS = 16
+    }
 
     $res = $s.Resolution
     # Output size the title is told the TV has (4K render targets overflow VRAM on most cards).
@@ -200,7 +217,7 @@ function Get-Tier($hw, $s) {
     }   # F3 still shows it
     # Advanced switches: KEY=value pairs separated by ';' (values may contain spaces).
     foreach ($kv in ($s.Extra -split ';')) { if ($kv.Trim() -match '^((?:VICTORY|MIMALLOC)_\w+)=(.*)$') { $e[$Matches[1]] = $Matches[2].Trim() } }
-    [pscustomobject]@{ Env = $e; Console = $console; Summary = "$q quality, $res, $($s.FrameRate)" }
+    [pscustomobject]@{ Env = $e; Console = $console; Profile = $profile; Summary = "$q quality, $res, $($s.FrameRate)" }
 }
 
 function Set-GameEnv($s, $tier) {
@@ -276,15 +293,30 @@ function Start-Game($s, $hw) {
     if ($BenchmarkCase) { $stamp = "bench-$BenchmarkCase-$stamp" }
     $env:VICTORY_LOG_FILE = "$Root\logs\run-$stamp.log"
     $env:VICTORY_FRAME_TIMES_FILE = "$Root\logs\frames-$stamp.csv"
-    @("$($hw.Cpu) | $($hw.Threads) threads | $($hw.RamGB) GB RAM | $($hw.Gpu) $($hw.Gen) $($hw.VramGB) GB", $tier.Summary, "console=$($tier.Console)") +
+    @("$($hw.Cpu) | $($hw.Threads) threads | $($hw.RamGB) GB RAM | $($hw.Gpu) $($hw.Gen) $($hw.VramGB) GB", $tier.Summary, "console=$($tier.Console)", "profile=$($tier.Profile)", "driver=$($hw.Driver)", "os_build=$($hw.OSBuild)") +
         (Get-ChildItem env: | Where-Object Name -match '^(VICTORY|MIMALLOC)_' | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) |
         Set-Content "$Root\logs\settings-$stamp.txt"
     $runArgs = @('run', '--console', $tier.Console, "`"$(Join-Path $s.GameDir $GameExeName)`"", '--execute')
     if ($BenchmarkCase) {
         Write-Host "Benchmark $BenchmarkCase : $($tier.Summary)"
         Write-Host "Frame times: $env:VICTORY_FRAME_TIMES_FILE"
+        $metaPath = Join-Path $Root "logs\meta-$stamp.json"
+        $meta = [ordered]@{
+            Schema = 1; Case = $BenchmarkCase; Profile = $tier.Profile
+            Cpu = $hw.Cpu; Threads = $hw.Threads; RamGB = $hw.RamGB
+            Gpu = $hw.Gpu; VramGB = $hw.VramGB; Driver = $hw.Driver; OSBuild = $hw.OSBuild
+            Console = $tier.Console; DisplayMode = $env:VICTORY_DISPLAY_MODE
+            IntervalMs = $env:VICTORY_FRAME_INTERVAL_MS; FrameGen = $env:VICTORY_FIDELITYFX_FRAMEGEN
+            ExeSHA256 = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
+            StartedUtc = [DateTime]::UtcNow.ToString('o'); EndedUtc = $null; ExitCode = $null
+        }
+        $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
         $p = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs -PassThru -Wait
+        $meta.EndedUtc = [DateTime]::UtcNow.ToString('o')
+        $meta.ExitCode = $p.ExitCode
+        $meta | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding UTF8
         if ($p.ExitCode -ne 0) { throw "Runtime exited with code $($p.ExitCode)." }
+        if (-not (Test-Path -LiteralPath $env:VICTORY_FRAME_TIMES_FILE -PathType Leaf)) { throw 'Benchmark produced no frame CSV.' }
     } else { Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs }
 }
 

@@ -897,6 +897,8 @@ fn sweep() {
             vram_budget_mb = v_budget >> 20,
             shared_mb = s_used >> 20,
             shared_budget_mb = s_budget >> 20,
+            available_commit_mib = ?available_commit_bytes().map(|b| b >> 20),
+            available_physical_mib = ?available_physical_ram().map(|b| b >> 20),
             pool_tex_mb = tex_mb,
             pool_staging_mb = stg_mb,
             shadow_live_mb = crate::shadow::live_span_bytes() >> 20,
