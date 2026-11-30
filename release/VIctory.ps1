@@ -299,8 +299,12 @@ function Start-Game($s, $hw) {
         Write-Host "Benchmark $BenchmarkCase : $($tier.Summary)"
         Write-Host "Frame times: $env:VICTORY_FRAME_TIMES_FILE"
         $metaPath = Join-Path $Root "logs\meta-$stamp.json"
+        $effective = [ordered]@{}
+        Get-ChildItem env: | Where-Object { $_.Name -match '^(VICTORY|MIMALLOC)_' -and $_.Name -notin @('VICTORY_GAME_DIR','VICTORY_CACHE_DIR','VICTORY_DATA_DIR','VICTORY_FIDELITYFX_DIR','VICTORY_LOG_FILE','VICTORY_FRAME_TIMES_FILE') } | Sort-Object Name | ForEach-Object { $effective[$_.Name] = $_.Value }
         $meta = [ordered]@{
-            Schema = 1; Case = $BenchmarkCase; Profile = $tier.Profile
+            Schema = 2; Case = $BenchmarkCase; Profile = $tier.Profile
+            EffectiveSettings = ($effective | ConvertTo-Json -Compress)
+            GameSHA256 = (Get-FileHash -LiteralPath (Join-Path $s.GameDir $GameExeName) -Algorithm SHA256).Hash
             Cpu = $hw.Cpu; Threads = $hw.Threads; RamGB = $hw.RamGB
             Gpu = $hw.Gpu; VramGB = $hw.VramGB; Driver = $hw.Driver; OSBuild = $hw.OSBuild
             Console = $tier.Console; DisplayMode = $env:VICTORY_DISPLAY_MODE

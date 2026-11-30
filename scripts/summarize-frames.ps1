@@ -6,7 +6,7 @@ param(
     [ValidateRange(30,3600)][double]$DurationSeconds = 180
 )
 $ErrorActionPreference = 'Stop'
-if ($StartSeconds -lt 0) { throw 'StartSeconds must be nonnegative.' }
+if ($StartSeconds -lt 0 -or [double]::IsNaN($StartSeconds) -or [double]::IsInfinity($StartSeconds)) { throw 'StartSeconds must be finite and nonnegative.' }
 function Percentile([double[]]$Sorted, [double]$P) {
     $idx = [math]::Max(0, [int][math]::Ceiling($P * $Sorted.Count) - 1)
     $Sorted[$idx]
@@ -17,7 +17,7 @@ function Parse-Number([string]$Value) {
 $results = foreach ($file in $Path) {
     $rows = @(Import-Csv -LiteralPath $file)
     if (-not $rows.Count) { throw "Empty frame CSV: $file" }
-    foreach ($column in @('elapsed_s','dt_ms','draws')) {
+    foreach ($column in @('elapsed_s','dt_ms','draws','presented')) {
         if ($column -notin $rows[0].PSObject.Properties.Name) { throw "Missing $column in $file" }
     }
     $end = $StartSeconds + $DurationSeconds
@@ -25,11 +25,18 @@ $results = foreach ($file in $Path) {
     foreach ($row in $rows) {
         $t = Parse-Number $row.elapsed_s
         if ([double]::IsNaN($t) -or [double]::IsInfinity($t) -or $t -lt 0 -or $t -lt $previous) { throw "Invalid or unordered elapsed time in $file" }
+        $dt = Parse-Number $row.dt_ms
+        if ($dt -le 0 -or [double]::IsNaN($dt) -or [double]::IsInfinity($dt)) { throw "Invalid frame time in $file" }
+        if ($previous -ge 0 -and [math]::Abs(($t - $previous) * 1000 - $dt) -gt 2.1) { throw "Missing or inconsistent frame samples in $file" }
+        if ($row.presented -notin @('0','1')) { throw "Invalid present status in $file" }
+        # Reject any failed/occluded interval that intersects the measurement,
+        # including the first interval ending after its right boundary.
+        if ($row.presented -eq '0' -and $t -ge $StartSeconds -and ($t - $dt / 1000) -lt $end) { throw "Failed or occluded present overlaps measurement in $file" }
         $previous = $t
     }
     $last = Parse-Number $rows[-1].elapsed_s
     $first = Parse-Number $rows[0].elapsed_s
-    if ($last -lt $end -or $first -gt ($StartSeconds + 1)) { throw "Incomplete requested window in $file (first=$first, last=$last, start=$StartSeconds, end=$end)." }
+    if ($last -lt $end -or $first -gt $StartSeconds) { throw "Incomplete requested window in $file (first=$first, last=$last, start=$StartSeconds, end=$end)." }
     $selected = @($rows | Where-Object {
         $t = Parse-Number $_.elapsed_s
         $t -ge $StartSeconds -and $t -lt $end

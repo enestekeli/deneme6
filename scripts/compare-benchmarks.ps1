@@ -21,17 +21,21 @@ $results = foreach ($row in $rows) {
     $stamp = $Matches[1]
     $dir = Split-Path -Parent $path
     $meta = Get-Content -LiteralPath (Join-Path $dir "meta-$stamp.json") -Raw | ConvertFrom-Json
-    if ($meta.Schema -ne 1 -or $null -eq $meta.ExitCode -or $meta.ExitCode -ne 0 -or -not $meta.EndedUtc) { throw "Incomplete or failed trial: $path" }
+    if ($meta.Schema -ne 2 -or $null -eq $meta.ExitCode -or $meta.ExitCode -ne 0 -or -not $meta.EndedUtc) { throw "Incomplete or failed trial: $path" }
     if ([string]$meta.FrameGen -ne '0') { throw "FG trial excluded from native comparison: $path" }
-    if (-not $meta.ExeSHA256 -or -not $meta.Driver) { throw "Missing binary/driver identity: $path" }
-    $identity = @($meta.Cpu,$meta.Threads,$meta.RamGB,$meta.Gpu,$meta.VramGB,$meta.Driver,$meta.OSBuild,$meta.Console,$meta.DisplayMode,$meta.IntervalMs) -join '|'
+    if (-not $meta.ExeSHA256 -or -not $meta.GameSHA256 -or -not $meta.Driver -or -not $meta.EffectiveSettings) { throw "Missing binary/driver/settings identity: $path" }
+    if ($meta.Case -in @('profile','fg3')) { throw "Diagnostic/FG case is not a native FPS trial: $path" }
+    if ($row.Group -eq 'baseline' -and $meta.Case -ne 'baseline') { throw "Baseline group must use baseline case: $path" }
+    $identity = @($meta.Cpu,$meta.Threads,$meta.RamGB,$meta.Gpu,$meta.VramGB,$meta.Driver,$meta.OSBuild,$meta.Console,$meta.DisplayMode,$meta.IntervalMs,$meta.GameSHA256) -join '|'
     if ($null -eq $reference) { $reference = $identity }
     if ($reference -ne $identity) { throw "Hardware, driver, console, resolution or cap differs: $path" }
-    $groupKey = "$($meta.ExeSHA256)|$($meta.Case)"
+    $groupKey = "$($meta.ExeSHA256)|$($meta.Case)|$($meta.EffectiveSettings)"
     if ($groupIdentity.ContainsKey($row.Group) -and $groupIdentity[$row.Group] -ne $groupKey) { throw "Mixed binaries or cases within $($row.Group)" }
     $groupIdentity[$row.Group] = $groupKey
     $log = Join-Path $dir "run-$stamp.log"
     if (-not (Test-Path -LiteralPath $log -PathType Leaf)) { throw "Missing runtime log: $log" }
+    $adapter = Select-String -LiteralPath $log -Pattern 'host D3D12 adapter' | Select-Object -First 1
+    if (-not $adapter -or $adapter.Line -notmatch [regex]::Escape([string]$meta.Gpu)) { throw "Runtime GPU could not be matched to the launcher GPU: $log" }
     $fatal = Select-String -LiteralPath $log -Pattern 'host GPU device removed|DXGI_ERROR_DEVICE_REMOVED|DXGI_ERROR_DEVICE_HUNG|E_OUTOFMEMORY|0x8007000E|panicked at|fatal error' -Quiet
     if ($fatal) { throw "Fatal/OOM marker in $log; inspect before accepting." }
     $start = [double]::Parse($row.StartSeconds,[Globalization.CultureInfo]::InvariantCulture)
@@ -55,9 +59,12 @@ $groups = foreach ($name in @('baseline','candidate')) {
 $results | Format-Table Group,File,AvgFPS,Low1FPS,P99ms,Stalls100ms,MedianDraws -AutoSize
 $groups | Format-Table -AutoSize
 $b = $groups[0]; $c = $groups[1]
+if ($b.AvgFPS -le 0 -or $b.Low1FPS -le 0 -or $b.P99ms -le 0) { throw 'Invalid baseline metrics.' }
+$drawRatio = if ($b.MedianDraws -gt 0) { $c.MedianDraws / $b.MedianDraws } else { 0 }
 [pscustomobject]@{
+    MedianDrawsRatio = [math]::Round($drawRatio,3)
     AvgFPSChangePct = [math]::Round(100*($c.AvgFPS/$b.AvgFPS-1),2)
     Low1FPSChangePct = [math]::Round(100*($c.Low1FPS/$b.Low1FPS-1),2)
     P99ChangePct = [math]::Round(100*($c.P99ms/$b.P99ms-1),2)
-    Screening = if ($c.AvgFPS -ge $b.AvgFPS -and $c.Low1FPS -ge $b.Low1FPS -and $c.P99ms -le $b.P99ms -and $c.Stalls100ms -le $b.Stalls100ms) { 'No median regression detected; manual validation required' } else { 'Regression detected; investigate' }
+    Screening = if ($drawRatio -lt 0.95 -or $drawRatio -gt 1.05) { 'Draw count differs; inspect route and rendering before comparing' } elseif ($c.AvgFPS -ge $b.AvgFPS -and $c.Low1FPS -ge $b.Low1FPS -and $c.P99ms -le $b.P99ms -and $c.Stalls100ms -le $b.Stalls100ms) { 'No median regression detected; manual validation required' } else { 'Regression detected; investigate' }
 }

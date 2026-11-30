@@ -10909,6 +10909,7 @@ struct FramePacing {
     started: std::time::Instant,
     since: std::time::Instant,
     last: Option<std::time::Instant>,
+    last_presented: bool,
     last_drawn: u64,
     samples: Vec<f32>,
     csv: Option<std::io::BufWriter<std::fs::File>>,
@@ -10922,21 +10923,24 @@ impl FramePacing {
             .and_then(|path| {
                 let mut file = std::fs::File::create(path).ok()?;
                 use std::io::Write;
-                let _ = writeln!(file, "elapsed_s,dt_ms,draws");
+                let _ = writeln!(file, "elapsed_s,dt_ms,draws,presented");
                 Some(std::io::BufWriter::with_capacity(16 * 1024, file))
             });
         Self {
             started: now,
             since: now,
             last: None,
+            last_presented: false,
             last_drawn: crate::draw::drawn(),
             samples: Vec::with_capacity(512),
             csv,
         }
     }
 
-    fn record(&mut self) {
+    fn record(&mut self, presented: bool) {
         let now = std::time::Instant::now();
+        let previous_presented = std::mem::replace(&mut self.last_presented, presented);
+        let continuous = presented && previous_presented;
         let drawn = crate::draw::drawn();
         let draws = drawn.saturating_sub(self.last_drawn);
         self.last_drawn = drawn;
@@ -10947,7 +10951,7 @@ impl FramePacing {
             if let Some(csv) = self.csv.as_mut() {
                 use std::io::Write;
                 let elapsed_s = (now - self.started).as_secs_f64();
-                let _ = writeln!(csv, "{elapsed_s:.3},{dt_ms:.3},{draws}");
+                let _ = writeln!(csv, "{elapsed_s:.3},{dt_ms:.3},{draws},{}", u8::from(continuous));
             }
         }
         if self.since.elapsed() >= std::time::Duration::from_secs(5) && !self.samples.is_empty() {
@@ -11016,7 +11020,7 @@ impl Meter {
     /// per-frame pacing and periodic telemetry stay alive even when the display
     /// is asleep or occluded (without changing `record_present` semantics).
     fn record_occluded(&mut self, hwnd: HWND) {
-        self.pacing.record();
+        self.pacing.record(false);
         self.occluded_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -11041,9 +11045,14 @@ impl Meter {
         }
         self.last_present = status;
         if status != S_OK {
+            // The caller records occlusion separately. Keep other failed
+            // presents in the CSV too so a measurement cannot hide them.
+            if status != windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
+                self.pacing.record(false);
+            }
             return false;
         }
-        self.pacing.record();
+        self.pacing.record(true);
         self.frame(hwnd);
         true
     }
