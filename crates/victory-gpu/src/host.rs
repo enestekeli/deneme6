@@ -294,6 +294,8 @@ static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static CACHED_SHARED_PCT: AtomicU32 = AtomicU32::new(0);
+static CACHED_LOCAL_PCT: AtomicU32 = AtomicU32::new(0);
+static CACHED_PHYSICAL_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_PRESSURE_SAMPLE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) -> u8 {
@@ -311,6 +313,22 @@ fn classify_pressure(commit_bytes: u64, shared_budget: u64, shared_used: u64) ->
     }
 }
 
+// Separate physical exhaustion and local over-budget from commit-only
+// pressure: a futile commit sweep must not hide these conditions.
+fn other_memory_pressure(physical: u64, commit: u64, local_pct: u32) -> u8 {
+    if local_pct >= 110 || (physical <= 256 << 20 && commit < ELEVATED_COMMIT_BYTES) {
+        2
+    } else if local_pct >= 95 || physical <= 512 << 20 {
+        1
+    } else {
+        0
+    }
+}
+
+fn memory_percent(budget: u64, used: u64) -> Option<u32> {
+    (budget != 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(u128::from(u32::MAX)) as u32)
+}
+
 fn sample_pressure(force: bool) -> (u64, u32) {
     let now = now_ms();
     let last = LAST_PRESSURE_SAMPLE_MS.load(Ordering::Relaxed);
@@ -323,11 +341,16 @@ fn sample_pressure(force: bool) -> (u64, u32) {
         if let Some(commit) = available_commit_bytes() {
             CACHED_COMMIT_BYTES.store(commit, Ordering::Relaxed);
         }
-        if let Some([_, _, s_budget, s_used]) = host().and_then(|h| h.video_memory())
-            && s_budget > 0
-        {
-            let pct = ((u128::from(s_used) * 100) / u128::from(s_budget)) as u32;
-            CACHED_SHARED_PCT.store(pct, Ordering::Relaxed);
+        if let Some(physical) = available_physical_ram() {
+            CACHED_PHYSICAL_BYTES.store(physical, Ordering::Relaxed);
+        }
+        if let Some([v_budget, v_used, s_budget, s_used]) = host().and_then(|h| h.video_memory()) {
+            if let Some(pct) = memory_percent(s_budget, s_used) {
+                CACHED_SHARED_PCT.store(pct, Ordering::Relaxed);
+            }
+            if let Some(pct) = memory_percent(v_budget, v_used) {
+                CACHED_LOCAL_PCT.store(pct, Ordering::Relaxed);
+            }
         }
     }
     (
@@ -342,7 +365,8 @@ pub(crate) fn current_pressure_level() -> u8 {
     }
     let (commit, shared_pct) = sample_pressure(false);
     let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
-    soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile)
+    let base = soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile);
+    base.max(other_memory_pressure(CACHED_PHYSICAL_BYTES.load(Ordering::Relaxed), commit, CACHED_LOCAL_PCT.load(Ordering::Relaxed)))
 }
 
 /// `level` lowered to elevated when only commit (not shared GPU memory, not
@@ -13496,6 +13520,19 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::soften_futile(2, gib / 2, 30, true), 2);
         assert_eq!(super::soften_futile(2, 2 * gib, 90, true), 2);
         assert_eq!(super::soften_futile(0, 8 * gib, 0, true), 0);
+    }
+
+    #[test]
+    fn local_and_physical_pressure_survive_commit_backoff() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::other_memory_pressure(gib, 8 * gib, 94), 0);
+        assert_eq!(super::other_memory_pressure(gib, 8 * gib, 95), 1);
+        assert_eq!(super::other_memory_pressure(gib, 8 * gib, 110), 2);
+        assert_eq!(super::other_memory_pressure(101 << 20, 2 * gib, 70), 2);
+        assert_eq!(super::other_memory_pressure(101 << 20, 8 * gib, 70), 1);
+        assert_eq!(super::other_memory_pressure(u64::MAX, u64::MAX, 0), 0);
+        assert_eq!(super::memory_percent(4894, 8207), Some(167));
+        assert_eq!(super::memory_percent(0, 8207), None);
     }
 
     #[test]
