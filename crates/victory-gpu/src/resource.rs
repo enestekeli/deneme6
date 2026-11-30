@@ -2751,6 +2751,18 @@ fn held_subresource(sub: u32, levels: u32, base: u32, host_levels: u32, slices_a
     slice.checked_mul(host_levels)?.checked_add(level)
 }
 
+/// DXGI plane counts used by D3D12 texture copies and descriptors
+/// (VIctory-NVIDIA #3792 stencil follow-up).
+#[cfg(any(windows, test))]
+pub(crate) fn host_plane_count(format: u32) -> Option<u32> {
+    match format {
+        0 => None,
+        19..=22 | 44..=47 | 103..=106 | 110 | 130 => Some(2),
+        f if f < 0x1_0000 => Some(1),
+        _ => None,
+    }
+}
+
 /// Map only valid subresources of the actual host copy. Depth/stencil
 /// planes are included using the host's format information rather than
 /// treating the plane index as another mip.
@@ -2768,9 +2780,7 @@ pub(crate) fn copy_subresource(this: This, texture: &windows::Win32::Graphics::D
     let levels = u32::from(r.desc.mip_levels).max(1);
     let host_levels = u32::from(d.MipLevels).max(1);
     let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
-    // Cache-free fast path for single-plane textures. The formats crate
-    // describes the title's planes, including stencil and planar formats.
-    let planes = texture_layout(&r.desc).map_or(1, |t| t.planes.len() as u32);
+    let planes = host_plane_count(d.Format.0 as u32)?;
     let mapped = held_subresource(sub, levels, copy.base, host_levels, slices.checked_mul(planes)?)?;
     let side = |v: u64, level: u32| (v >> level.min(63)).max(1);
     let (title_level, host_level) = (sub % levels, mapped % host_levels);
@@ -2790,6 +2800,9 @@ fn copy_mip_mapping_preserves_array_and_stencil_plane() {
     assert_eq!(held_subresource(26, 11, 3, 8, 4), Some(17));
     assert_eq!(held_subresource(3, 1, 0, 1, 4), Some(3));
     assert_eq!(held_subresource(4, 1, 0, 1, 4), None);
+    assert_eq!(host_plane_count(45), Some(2));
+    assert_eq!(host_plane_count(67), Some(1));
+    assert_eq!(host_plane_count(0), None);
 }
 
 /// A title texture's host copy if it is made; not made here.
