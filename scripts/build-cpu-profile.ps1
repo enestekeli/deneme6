@@ -17,6 +17,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed.' }
     $meta = $metaJson | ConvertFrom-Json
     $target = 'x86_64-pc-windows-msvc'
+    # The explicit --target adds a target-triple directory. Put the pinned
+    # SDK there BEFORE compilation so build.rs emits the matching exports.
+    $sdkSource = Join-Path $meta.target_directory 'release\D3D12'
+    if (-not (Test-Path -LiteralPath (Join-Path $sdkSource 'D3D12Core.dll') -PathType Leaf)) {
+        cargo xtask agility --target-dir $meta.target_directory
+        if ($LASTEXITCODE -ne 0) { throw 'Agility SDK preparation failed.' }
+    }
+    $sdkDest = Join-Path $meta.target_directory "$target\release\D3D12"
+    New-Item -ItemType Directory -Force $sdkDest | Out-Null
+    foreach ($dll in @('D3D12Core.dll','d3d12SDKLayers.dll')) {
+        Copy-Item -LiteralPath (Join-Path $sdkSource $dll) -Destination (Join-Path $sdkDest $dll) -Force
+    }
     $cpuTarget = if ($Profile -eq 'zen3') { 'znver3' } else { 'x86-64-v3' }
     $env:RUSTFLAGS = "-C target-cpu=$cpuTarget"
     cargo build --release --offline --locked -p victory --target $target
@@ -26,6 +38,11 @@ try {
     New-Item -ItemType Directory -Force $out | Out-Null
     $candidate = Join-Path $out "victory-$Profile.exe"
     Copy-Item -LiteralPath $exe -Destination $candidate -Force
+    $outSdk = Join-Path $out 'D3D12'
+    New-Item -ItemType Directory -Force $outSdk | Out-Null
+    foreach ($dll in @('D3D12Core.dll','d3d12SDKLayers.dll')) {
+        Copy-Item -LiteralPath (Join-Path $sdkDest $dll) -Destination (Join-Path $outSdk $dll) -Force
+    }
     Get-FileHash -Algorithm SHA256 -LiteralPath $candidate | Format-List
 } finally {
     $env:RUSTFLAGS = $old

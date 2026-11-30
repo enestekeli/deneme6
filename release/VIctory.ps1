@@ -31,7 +31,8 @@ function Get-Hardware {
     if (-not $gpus) { $gpus = Get-CimInstance Win32_VideoController }
     # Do not silently identify the target card if multiple discrete GPUs are
     # present. The runtime may choose a different adapter.
-    $gpu = $gpus | Select-Object -First 1
+    $gpu = $gpus | Where-Object Name -match 'RX\s*7700\s*XT' | Select-Object -First 1
+    if (-not $gpu) { $gpu = $gpus | Select-Object -First 1 }
     $name = $gpu.Name
     # Real VRAM size: Win32_VideoController caps at 4 GB, the driver key has the 64-bit value.
     # Only the driver key of the chosen GPU counts (another card may be bigger).
@@ -121,6 +122,9 @@ function Get-Tier($hw, $s) {
         $hw.Gpu -match 'RX\s*7700\s*XT' -and $hw.GpuCount -eq 1 -and $hw.VramGB -eq 12 -and
         $hw.RamGB -ge 15 -and $hw.RamGB -le 16 -and [int]$hw.OSBuild -ge 22000
     $profile = if ($target) { 'ryzen5600-rx7700xt-16gb' } else { 'generic-auto' }
+    # Keep the adapter used by the runtime consistent with the hardware tier.
+    # Manual advanced switches can still override this in normal GUI runs.
+    if ($hw.Gen -in @('RDNA2','RDNA3','RDNA4') -and $hw.Gpu) { $e.VICTORY_D3D12_ADAPTER = $hw.Gpu }
     $q = $s.Quality
     if ($q -eq 'Auto') { $q = if ($hw.VramGB -ge 16) { 'High' } elseif ($hw.VramGB -ge 12) { 'Medium' } else { 'Low' } }
     switch ($q) {
@@ -230,14 +234,20 @@ function Set-GameEnv($s, $tier) {
 
 # Checks shared by Play and Warm Shaders; says why when something is missing.
 function Test-Ready($s) {
-    if (-not (Test-Path -LiteralPath $Exe)) { Show-Msg "victory.exe is missing from $Root.`nExtract the release zip again (some antivirus tools quarantine it)." 'OK' 'Error' | Out-Null; return $false }
-    if (-not $s.GameDir -or -not (Test-Path -LiteralPath (Join-Path $s.GameDir $GameExeName))) { Show-Msg "Pick the game folder first (the one with $GameExeName)." 'OK' 'Warning' | Out-Null; return $false }
+    $problem = if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { "victory.exe is missing from $Root." }
+        elseif (-not $s.GameDir -or -not (Test-Path -LiteralPath (Join-Path $s.GameDir $GameExeName) -PathType Leaf)) { "Pick the game folder first (the one with $GameExeName)." }
+        elseif ($s.Precompile -ne 'Off' -and -not (Test-Path -LiteralPath (Join-Path $s.GameDir 'shaders.rpf') -PathType Leaf)) { 'shaders.rpf is missing; shader preparation cannot run.' }
+    if ($problem) {
+        if ($NoGui -or $Warm) { throw $problem }
+        Show-Msg $problem 'OK' 'Error' | Out-Null; return $false
+    }
     $running = @(Get-Process victory -ErrorAction SilentlyContinue)
     if ($running) {
         # A first launch can sit without a window for minutes while shaders compile, or hang; offer a way out.
         if ((Show-Msg "The game is already running (it may still be starting, or be stuck with no window).`n`nEnd it and start again?" 'YesNo' 'Question') -ne 'Yes') { return $false }
         $running | Stop-Process -Force -ErrorAction SilentlyContinue
         $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        if (Get-Process victory -ErrorAction SilentlyContinue) { return $false }
     }
     $true
 }
@@ -264,30 +274,18 @@ function Start-Game($s, $hw) {
     if (-not $NoGui) { Copy-OldSaves }
     $tier = Get-Tier $hw $s
     Set-GameEnv $s $tier
-    # Translate every shader and compile every pipeline earlier runs met before the game starts, so play
-    # does not stutter on them. Both skip what is done (~1 s when nothing changed); after an update or a
-    # driver change it takes minutes. Closing its window skips the rest; the game starts either way.
-    # (A brand-new install has no pipelines recorded: the first session records them, later launches compile.)
+    Assert-RuntimeDependencies
     if ($s.Precompile -ne 'Off') {
-        if ($BenchmarkCase) {
-            # Fail closed for measurements; a failed warm run must not be called a warm-cache test.
-            $jobs = [math]::Max(2, [math]::Min(4, [int]($hw.Threads / 2)))
-            Push-Location $Root
-            try {
-                & $Exe shaders (Join-Path $s.GameDir 'shaders.rpf') (Join-Path $s.GameDir $GameExeName) --jobs $jobs
-                if ($LASTEXITCODE -ne 0) { throw "Shader translation exited with $LASTEXITCODE." }
-                & $Exe warm --used --jobs $jobs
-                if ($LASTEXITCODE -ne 0) { throw "Pipeline warm-up exited with $LASTEXITCODE." }
-            } finally { Pop-Location }
-            if (@(Get-Process -Name victory,RAZDA4A_XEN -ErrorAction SilentlyContinue).Count -gt 0) {
-                throw 'Another runtime is active after shader preparation.'
-            }
-        } else {
-            if ($f) { $f.Hide() }
-            Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -Wait
-            if ($f) { $f.Show() }
-        }
+        if ($f) { $f.Hide() }
+        try {
+            Invoke-Preparation $hw ([bool]$BenchmarkCase)
+        } catch {
+            if ($NoGui -or $Warm) { throw }
+            Show-Msg $_.Exception.Message 'OK' 'Error' | Out-Null
+            return
+        } finally { if ($f) { $f.Show() } }
     }
+    if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'Another runtime is active; launch stopped.' }
     New-Item -ItemType Directory -Force "$Root\logs" | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
     if ($BenchmarkCase) { $stamp = "bench-$BenchmarkCase-$stamp" }
@@ -320,27 +318,48 @@ function Start-Game($s, $hw) {
     } else { Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $runArgs }
 }
 
-# Temp batch file: translate all shaders (shaders.rpf + the game exe), then compile every recorded pipeline.
-# Run from $Root; the game folder comes from VICTORY_GAME_DIR (set by Set-GameEnv) and is expanded inside
-# quotes, so spaces, &, ^ and % in folder names are safe. Deletes itself when done.
-function New-PrepCmd($hw, $pause) {
+# Required host SDK files are checked before a launch; the build profile
+# installs Agility beside its executable. In-box D3D12 builds may omit it.
+function Assert-RuntimeDependencies {
+    if ($env:VICTORY_FSR_PC -eq '1' -or ($env:VICTORY_FSR_4K -and $env:VICTORY_FSR_4K -ne '0')) {
+        $dll = Join-Path $env:VICTORY_FIDELITYFX_DIR 'amd_fidelityfx_upscaler_dx12.dll'
+        if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing host upscaler DLL: $dll. Install the release dependencies or select Upscaler Off." }
+    }
+    if ($env:VICTORY_FIDELITYFX_FRAMEGEN -in @('1','4')) {
+        $dll = Join-Path $env:VICTORY_FIDELITYFX_DIR 'amd_fidelityfx_framegeneration_dx12.dll'
+        if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing frame generation DLL: $dll." }
+    }
+}
+
+# Use the executable directly instead of a self-deleting batch whose last
+# command masks the actual exit code. Keep stdout/stderr for troubleshooting.
+function Invoke-Preparation($hw, [bool]$usedOnly) {
     $jobs = [math]::Max(2, [int]($hw.Threads * 2 / 3))
-    # Compiler subprocesses each hold their own driver and shader memory.
-    if ($hw.RamGB -lt 24) { $jobs = [math]::Min(4, $jobs) }
-    $cmd = Join-Path $env:TEMP "victory-prep-$(Get-Random).cmd"
-    $end = if ($pause) { @('echo.', 'echo Done. You can close this window.', 'pause') } else { @() }
-    @('@echo off', 'title Preparing shaders (first time after an update: several minutes)',
-      'echo Step 1/2: translating shaders (skips what is done)...',
-      ".\victory.exe shaders `"%VICTORY_GAME_DIR%\shaders.rpf`" `"%VICTORY_GAME_DIR%\$GameExeName`" --jobs $jobs",
-      'echo Step 2/2: compiling pipelines (skips what is done)...',
-      ".\victory.exe warm --jobs $jobs") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
-    $cmd
+    if ($hw.RamGB -lt 24 -or $BenchmarkCase) { $jobs = [math]::Min(4, $jobs) }
+    $logs = Join-Path $Root 'logs'
+    New-Item -ItemType Directory -Force $logs | Out-Null
+    $stamp = [Guid]::NewGuid().ToString('N')
+    $shaderArgs = @('shaders', ('"{0}"' -f (Join-Path $env:VICTORY_GAME_DIR 'shaders.rpf')), ('"{0}"' -f (Join-Path $env:VICTORY_GAME_DIR $GameExeName)), '--jobs', "$jobs")
+    $warmArgs = @('warm', '--jobs', "$jobs")
+    if ($usedOnly) { $warmArgs += '--used' }
+    foreach ($step in @(@{Name='shaders'; Args=$shaderArgs}, @{Name='warm'; Args=$warmArgs})) {
+        $out = Join-Path $logs "prep-$stamp-$($step.Name).out.log"
+        $err = Join-Path $logs "prep-$stamp-$($step.Name).err.log"
+        Write-Host "Preparing $($step.Name); log: $out"
+        $p = Start-Process -FilePath $Exe -WorkingDirectory $Root -ArgumentList $step.Args -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+        if ($p.ExitCode -ne 0) { throw "$($step.Name) failed (exit $($p.ExitCode)); see $out and $err." }
+    }
 }
 
 function Start-Warm($s, $hw) {
     if (-not (Test-Ready $s)) { return }
     Set-GameEnv $s (Get-Tier $hw $s)
-    Start-Process -FilePath (New-PrepCmd $hw $true) -WorkingDirectory $Root
+    if ($f) { $f.Hide() }
+    try {
+        Invoke-Preparation $hw $false
+        Show-Msg 'Shader preparation finished. Check the logs for refused shaders or pipelines.' | Out-Null
+    } catch { Show-Msg $_.Exception.Message 'OK' 'Error' | Out-Null }
+    finally { if ($f) { $f.Show() } }
 }
 
 function Reset-Shaders {
@@ -354,31 +373,58 @@ function Reset-Shaders {
 }
 
 function Import-Save {
+    if (Get-Process victory -ErrorAction SilentlyContinue) { Show-Msg 'Close the runtime before importing a save.' 'OK' 'Warning' | Out-Null; return }
     $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'Save (zip)|*.zip'; Title = 'Pick a save zip (SARCxxxx~...zip)' }
     if ($d.ShowDialog() -ne 'OK') { return }
     $slot = Join-Path $Root "data\$TitleId\saves\0009000000000001\00000000-0000-0000-0000-0000$($TitleId.ToLower())"
-    $tmp = Join-Path $env:TEMP "victory-save-$(Get-Random)"
+    $id = [Guid]::NewGuid().ToString('N')
+    $tmp = Join-Path $env:TEMP "victory-save-$id"
+    $stage = Join-Path $Root "data\save-stage-$id"
+    $backup = Join-Path $Root "data\save-backup-$id"
+    $storageTo = Join-Path $Root "data\$TitleId\storage"
+    $moved = @(); $installed = @()
     try {
         Expand-Archive -LiteralPath $d.FileName -DestinationPath $tmp
         $dirs = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -match '^(SARC\d+|Player)~')
-        if (-not $dirs.Count) { Show-Msg 'No save slots found in that zip (expected SARC...~ or Player~ folders). Nothing was imported.' 'OK' 'Error' | Out-Null; return }
-        # Replace the whole save, never merge: leftover SARC folders (or .bak copies) beside the imported
-        # ones make the game reject the slot. The previous save goes to data\save-backup-<time>, outside
-        # the folders the game reads; so does its storage folder when the zip brings one.
-        $backup = Join-Path $Root "data\save-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-        if (Test-Path -LiteralPath $slot) { New-Item -ItemType Directory -Force $backup | Out-Null; Move-Item -LiteralPath $slot (Join-Path $backup 'slot') }
-        New-Item -ItemType Directory -Force $slot | Out-Null
-        foreach ($x in $dirs) { Copy-Item -LiteralPath $x.FullName (Join-Path $slot $x.Name) -Recurse }
-        $storage = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -eq 'storage') | Select-Object -First 1
+        if (-not $dirs.Count) { throw 'No save slots found in the zip.' }
+        if (@($dirs | Group-Object Name | Where-Object Count -gt 1).Count) { throw 'Duplicate save folder names in the zip.' }
+        $stagedSlot = Join-Path $stage 'slot'
+        New-Item -ItemType Directory -Force $stagedSlot | Out-Null
+        foreach ($x in $dirs) { Copy-Item -LiteralPath $x.FullName (Join-Path $stagedSlot $x.Name) -Recurse }
+        $storage = Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -eq 'storage' | Select-Object -First 1
+        $entries = @(@{To=$slot; From=$stagedSlot; Backup=(Join-Path $backup 'slot')})
         if ($storage) {
-            $to = Join-Path $Root "data\$TitleId\storage"
-            if (Test-Path -LiteralPath $to) { New-Item -ItemType Directory -Force $backup | Out-Null; Move-Item -LiteralPath $to (Join-Path $backup 'storage') }
-            Copy-Item -LiteralPath $storage.FullName $to -Recurse
+            $stagedStorage = Join-Path $stage 'storage'
+            Copy-Item -LiteralPath $storage.FullName $stagedStorage -Recurse
+            $entries += @{To=$storageTo; From=$stagedStorage; Backup=(Join-Path $backup 'storage')}
         }
-        $kept = if (Test-Path -LiteralPath $backup) { "`nThe previous save was moved to $backup." } else { '' }
-        Show-Msg "Imported $($dirs.Count) save folder(s)$(if ($storage) { ' and storage' }).$kept" | Out-Null
-    } catch { Show-Msg "Import failed: $($_.Exception.Message)" 'OK' 'Error' | Out-Null }
-    finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } }
+        if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'Runtime started during import; close it first.' }
+        foreach ($entry in $entries) {
+            if (Test-Path -LiteralPath $entry.To) {
+                New-Item -ItemType Directory -Force $backup | Out-Null
+                Move-Item -LiteralPath $entry.To -Destination $entry.Backup
+                $moved += $entry
+            }
+            New-Item -ItemType Directory -Force (Split-Path -Parent $entry.To) | Out-Null
+            Move-Item -LiteralPath $entry.From -Destination $entry.To
+            $installed += $entry
+        }
+        $kept = if ($moved.Count) { " Previous save: $backup" } else { '' }
+        Show-Msg "Imported $($dirs.Count) save folder(s).$kept" | Out-Null
+    } catch {
+        $reason = $_.Exception.Message
+        try {
+            foreach ($entry in $installed) { Remove-Item -LiteralPath $entry.To -Recurse -Force }
+            foreach ($entry in $moved) { Move-Item -LiteralPath $entry.Backup -Destination $entry.To }
+            Show-Msg "Import failed; original save restored or unchanged: $reason" 'OK' 'Error' | Out-Null
+        } catch {
+            Show-Msg "Import failed: $reason. Rollback also failed: $($_.Exception.Message). Preserve backup $backup." 'OK' 'Error' | Out-Null
+        }
+    } finally {
+        foreach ($path in @($tmp,$stage)) {
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
 }
 
 # Tags like v2026.11.28 or v1.2.3(-beta) -> [version]; anything else -> $null.
@@ -447,7 +493,9 @@ if ($BenchmarkCase) {
 if ($NoGui) { Start-Game $s $hw; exit }
 if ($Warm) {
     if (-not (Test-Ready $s)) { exit 1 }
-    Set-GameEnv $s (Get-Tier $hw $s); $p = Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -NoNewWindow -Wait -PassThru; exit $p.ExitCode
+    Set-GameEnv $s (Get-Tier $hw $s)
+    Invoke-Preparation $hw $false
+    exit 0
 }
 
 $Red = [Drawing.Color]::FromArgb(237, 28, 36); $Dark = [Drawing.Color]::FromArgb(20, 20, 22)
@@ -524,7 +572,7 @@ $f.Location = New-Object Drawing.Point(($work.X + [math]::Max(0, ($work.Width - 
 [void]$f.ShowDialog()
 [Environment]::Exit(0)   # also ends the -NoExit console the .cmd opened
 } catch {
-    if ($BenchmarkCase) {
+    if ($NoGui -or $Warm) {
         [Console]::Error.WriteLine($_.Exception.Message)
         exit 1
     }
