@@ -1836,6 +1836,14 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+// Applies to speculative bindless texture copies only, not required render
+// targets. Even an explicit cache limit or unconditional floor must not
+// admit more copies when the current local budget is already exhausted.
+#[cfg(any(windows, test))]
+fn local_budget_exhausted(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget)
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1894,6 +1902,9 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    if local_budget_exhausted(memory) && crate::residency::on() {
+        return false;
+    }
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -4882,6 +4893,15 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn speculative_texture_floor_cannot_override_exhausted_local_budget() {
+        assert!(super::local_budget_exhausted(Some([4894, 8207, 7485, 4631])));
+        assert!(super::local_budget_exhausted(Some([100, 100, 100, 0])));
+        assert!(!super::local_budget_exhausted(Some([100, 99, 100, 0])));
+        assert!(!super::local_budget_exhausted(Some([0, 100, 100, 0])));
+        assert!(!super::local_budget_exhausted(None));
     }
 
     #[test]
