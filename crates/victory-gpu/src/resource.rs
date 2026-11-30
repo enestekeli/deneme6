@@ -3332,7 +3332,17 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     let [plane] = &t.planes[..] else {
         return None;
     };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let at = r.data() as usize;
+    let mut layout = plane.layout.clone();
+    if r.desc.format == 41 && at != 0 && at.is_multiple_of(65536) {
+        use victory_formats::texture::RenderPipeConfig;
+        let pipes = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        layout.configure_render_xor(pipes);
+    }
+    Some((layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
