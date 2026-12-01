@@ -332,6 +332,17 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
     // SAFETY: the API's query export, with its signature.
     let query = unsafe { std::mem::transmute::<*const c_void, CallFn>(find(c"ffxQuery")?) };
     let legacy_providers = if ml {
+        // ML frame generation is the driver's, for some GPUs only (RX 9000): the DLL loads on
+        // any, and without this check an RX 7000 found out only when the swap chain was made,
+        // then ran with frame generation waiting for good. Refused here, the caller falls back
+        // to Frame Generation 3.
+        let device = crate::host::host().map(|h| h.device.as_raw()).unwrap_or(null_mut());
+        if device.is_null()
+            || find_provider(query, CREATE, device, b"4.0.2").is_none()
+            || find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0").is_none()
+        {
+            return Err("the GPU's driver does not offer ML frame generation (4.0.2 generator, 4.0.0 proxy)".into());
+        }
         None
     } else {
         Some(Providers {
