@@ -551,6 +551,11 @@ fn wait(p: &Pending, frame: u64) {
     let spent_of = &SPENT[bucket];
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
+        // MAX is the uninitialized sentinel. A stale reader must not reset
+        // the budget of a newer frame (VIctory-xmem PR #98).
+        if spent.0 != u64::MAX && frame < spent.0 {
+            return;
+        }
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
