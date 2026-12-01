@@ -3685,8 +3685,11 @@ static RAM_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// paged: frames of 100-400 ms.
 pub(crate) fn ram_tight() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_TIGHT_WINDOWS").is_none_or(|v| v != "0"))
-        && RAM_TIGHT.load(Ordering::Relaxed)
+    *ON.get_or_init(|| match std::env::var("VICTORY_RAM_TIGHT_WINDOWS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::residency::host_ram_bytes().is_some_and(|b| b <= 20 << 30),
+    }) && RAM_TIGHT.load(Ordering::Relaxed)
 }
 
 /// The line (percent of the card's budget) under which a window may go into
@@ -3698,6 +3701,13 @@ fn window_card_line(base: u64) -> u64 {
     } else {
         base
     }
+}
+
+/// Idle retention for card-resident windows; emergency paths have separate limits.
+fn card_window_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_CARD_WINDOW_IDLE_MS").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(600_000).max(2_000))
 }
 
 /// Kept between sweeps so one sample near a watermark does not toggle the
@@ -3791,7 +3801,7 @@ pub(crate) fn let_go_idle() {
     } else if vram_emergency {
         5_000
     } else {
-        600_000
+        card_window_idle_ms()
     };
     let max_vram_evict: usize = if vram_critical { 32 } else { 8 };
     let gone: Vec<Arc<Shadow>> = {
