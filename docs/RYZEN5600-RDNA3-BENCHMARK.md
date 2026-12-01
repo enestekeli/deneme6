@@ -30,6 +30,8 @@ Use a reproducible save and route; run three baseline trials and three trials of
 | pipeline24 | Shorter graphics pipeline wait budget |
 | heap | Disable heap recheck (verify animated surfaces and textures) |
 | texture512 | Lower texture resolution ceiling (verify picture quality) |
+| texture1024 | The Medium texture ceiling before it became 2048 (A/B for the new default) |
+| medium-legacy-room | The Medium texture room/keep/targets/windows caps before the 12 GB policy took over (A/B for the new default) |
 | ram-cache64 | Reduce the staging allocation ceiling from 96 to 64 MiB (may slow streaming) |
 | vram-keep68 | Keep idle textures until 68% rather than 60% of local budget (may increase commit) |
 | vram-room80 | Admit textures to 80% rather than 75% of local budget (watch shared GPU memory) |

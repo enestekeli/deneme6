@@ -2,7 +2,7 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
+    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','texture1024','medium-legacy-room','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
     [ValidateRange(0,3600)][int]$BenchmarkDurationSeconds = 0,
     [string]$RuntimeRoot,
@@ -137,10 +137,13 @@ function Get-Tier($hw, $s) {
         # Leave headroom under the VRAM budget: Windows can shrink the budget during play, and what
         # does not fit spills into system RAM, where the GPU reads it slowly over PCIe (textures load
         # late or stay black). Texture room/keep and window caps below the base's policy corrupted textures.
-        'High'   { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_CARD_BUFFERS_MB = 512 }
-        'Medium' { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_TEXTURE_ROOM_PERCENT = 75; $e.VICTORY_TEXTURE_KEEP_PERCENT = 60
-                   $e.VICTORY_CARD_BUFFERS_MB = 1024; $e.VICTORY_CARD_WINDOWS_MB = 768; $e.VICTORY_CARD_WINDOWS_PERCENT = 70
-                   $e.VICTORY_CARD_ROOM_FOR_TARGETS_MB = 2560 }
+        # High: full-size textures (a cap of 1024 here dropped the top mips of every larger texture,
+        # however much of the card was free). Medium (12 GB cards): the runtime's own 12 GB policy for
+        # room, keep, targets and windows; its old caps (room 75 %, keep 60 %, targets 2560 MB) sat
+        # below what the card already held, so textures were refused and evicted for whole sessions.
+        # Benchmark cases texture1024 / medium-legacy-room run the old values for an A/B.
+        'High'   { $e.VICTORY_TEXTURE_MAX = 0; $e.VICTORY_CARD_BUFFERS_MB = 512 }
+        'Medium' { $e.VICTORY_TEXTURE_MAX = 2048; $e.VICTORY_CARD_BUFFERS_MB = 1024 }
         'Low'    { # fits 8 GB cards (RX 7600 / RX 6600)
                    $e.VICTORY_TEXTURE_MAX = 512; $e.VICTORY_TEXTURE_KEEP_PERCENT = 40; $e.VICTORY_TEXTURE_ROOM_PERCENT = 65
                    $e.VICTORY_TEXTURE_STAGE_MB = 64; $e.VICTORY_CARD_BUFFERS_MIN_KB = 128; $e.VICTORY_CARD_BUFFERS_MB = 768
@@ -567,6 +570,8 @@ if ($BenchmarkCase) {
         'pipeline24' { 'VICTORY_PIPELINE_WAIT_MS=24' }
         'heap'       { 'VICTORY_HEAP_RECHECK=0' }
         'texture512' { 'VICTORY_TEXTURE_MAX=512' }
+        'texture1024' { 'VICTORY_TEXTURE_MAX=1024' }
+        'medium-legacy-room' { 'VICTORY_TEXTURE_MAX=1024;VICTORY_TEXTURE_ROOM_PERCENT=75;VICTORY_TEXTURE_KEEP_PERCENT=60;VICTORY_CARD_WINDOWS_MB=768;VICTORY_CARD_WINDOWS_PERCENT=70;VICTORY_CARD_ROOM_FOR_TARGETS_MB=2560' }
         'workers2'   { 'VICTORY_PIPELINE_WORKERS=2' }
         'join12'     { 'VICTORY_JOIN_PARTS=12' }
         'join8'      { 'VICTORY_JOIN_PARTS=8' }
