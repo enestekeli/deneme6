@@ -463,7 +463,7 @@ pub(crate) fn compute_vram_policy(
             } else {
                 2560
             },
-            card_windows_percent: if tight_host_ram { 82 } else { 89 },
+            card_windows_percent: if tight_host_ram { 82 } else { 70 },
             windows_bar_mb: if series_s { 4096 } else { 3072 },
             windows_bar_percent: if tight_host_ram { 85 } else { 90 },
             pool_reclaim_percent: if tight_host_ram { 86 } else { 92 },
