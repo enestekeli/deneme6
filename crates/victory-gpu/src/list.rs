@@ -1065,6 +1065,17 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+/// The subresource index of a copy location of type 0, from the first 8
+/// bytes of its union. `D3D12_TEXTURE_COPY_LOCATION` keeps the index (a
+/// UINT) in a union with a placed footprint, whose first member is a UINT64
+/// offset: the 4 bytes after the index are padding the title never sets, so
+/// only the low 32 bits are the index. Refusing the copy when the padding
+/// is not zero dropped the title's own read-backs (`defc1a28`).
+#[cfg(any(windows, test))]
+fn title_subresource(union_head: u64) -> u32 {
+    union_head as u32
+}
+
 #[cfg(windows)]
 fn note_copy_refused(why: &'static str) {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1235,10 +1246,7 @@ extern "system" fn copy_texture_region(
             note_copy_refused("invalid destination texture copy kind");
             return;
         }
-        let Ok(title_sub) = u32::try_from(dst.footprint.offset) else {
-            note_copy_refused("destination subresource index overflow");
-            return;
-        };
+        let title_sub = title_subresource(dst.footprint.offset);
         let Some(dst_sub) = crate::resource::copy_subresource(dst.resource, to, title_sub) else {
             note_copy_refused("destination mip or plane not held by host");
             return;
@@ -1286,8 +1294,9 @@ extern "system" fn copy_texture_region(
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            let Some(src_sub) = (src.kind == 0).then(|| u32::try_from(src.footprint.offset).ok())
-                .flatten().and_then(|sub| crate::resource::copy_subresource(src.resource, texture, sub))
+            let Some(src_sub) = (src.kind == 0)
+                .then(|| title_subresource(src.footprint.offset))
+                .and_then(|sub| crate::resource::copy_subresource(src.resource, texture, sub))
             else {
                 note_copy_refused("source mip or plane not held by host");
                 return;
@@ -1427,8 +1436,7 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let sub = u32::try_from(src.footprint.offset).ok()
-        .and_then(|sub| crate::resource::copy_subresource(src.resource, texture, sub))
+    let sub = crate::resource::copy_subresource(src.resource, texture, title_subresource(src.footprint.offset))
         .ok_or("source readback mip or plane not held")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
@@ -2596,6 +2604,17 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Titles leave the padding after a type-0 location's subresource index
+    /// unset: the index is the low half whatever the high half holds.
+    #[test]
+    fn subresource_index_ignores_the_union_padding() {
+        assert_eq!(title_subresource(0), 0);
+        assert_eq!(title_subresource(5), 5);
+        assert_eq!(title_subresource(0x0000_7ff8_0000_0003), 3);
+        assert_eq!(title_subresource(0xdead_beef_0000_0000), 0);
+        assert_eq!(title_subresource(u64::MAX), u32::MAX);
+    }
 
     #[test]
     fn trim_count_keeps_the_floor_and_the_step() {
