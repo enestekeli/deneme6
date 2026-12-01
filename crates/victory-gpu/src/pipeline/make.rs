@@ -36,6 +36,7 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    completion: (Mutex<()>, Condvar),
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -86,6 +87,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: (Mutex::new(()), Condvar::new()),
             key: digest.to_hex()[..32].to_owned(),
             key_bytes,
             used: AtomicBool::new(false),
@@ -99,7 +101,13 @@ impl Pending {
     /// Marks this pipeline as permanently unavailable without waking any worker.
     pub(super) fn mark_failed(&self) {
         self.queue_state.store(MAKING, Ordering::Relaxed);
-        let _ = self.made.set(None);
+        if self.made.set(None).is_ok() { self.notify_completion(); }
+    }
+
+    fn notify_completion(&self) {
+        let (lock, done) = &self.completion;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
     }
 
     fn make(&self) {
@@ -118,13 +126,7 @@ impl Pending {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
-            let _ = self.made.set(made);
-        }
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if WAITERS.load(Ordering::Relaxed) > 0 {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            if self.made.set(made).is_ok() { self.notify_completion(); }
         }
     }
 }
@@ -336,17 +338,11 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{}", super::known::format_bad_entry(&p.key, &fingerprint, &reason));
         }
     }
-    let _ = p.made.set(None);
+    if p.made.set(None).is_ok() { p.notify_completion(); }
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         queue.slow_now = queue.slow_now.saturating_sub(1);
         AVAILABLE_ANY.notify_one();
-    }
-    std::sync::atomic::fence(Ordering::SeqCst);
-    if WAITERS.load(Ordering::Relaxed) > 0 {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
     }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         drained();
@@ -384,11 +380,6 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-/// Number of threads currently waiting in [`wait`]; avoids taking `DONE`'s
-/// mutex when early-started pipelines finish with nobody waiting.
-static WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -574,8 +565,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    WAITERS.fetch_add(1, Ordering::SeqCst);
+    let (lock, done) = &p.completion;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -585,7 +575,6 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    WAITERS.fetch_sub(1, Ordering::AcqRel);
     let waited = started.elapsed().min(left);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
