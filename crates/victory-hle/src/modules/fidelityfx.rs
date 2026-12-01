@@ -251,7 +251,15 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
         && matches!(mode.as_str(), "1" | "4")
     {
-        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+        // ML (4) on a card the driver does not give it (RX 6000/7000 may lack it): FSR 3 FG instead.
+        let made = victory_gpu::external::use_frame_generation(dir, mode == "4").or_else(|why| {
+            if mode != "4" {
+                return Err(why);
+            }
+            tracing::warn!("FidelityFX frame generation 4: {why}; trying FSR 3 frame generation");
+            victory_gpu::external::use_frame_generation(dir, false)
+        });
+        match made {
             Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
             Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
         }
@@ -378,6 +386,8 @@ fn fsr_3_1_patch(name: &str) -> Option<u32> {
 fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
     // `VICTORY_FSR_VERSION=3`: FSR 3.1 even where 4 is offered (launcher's Upscaler row).
     let want_3 = std::env::var("VICTORY_FSR_VERSION").is_ok_and(|v| v.trim() == "3");
+    // (Which upscalers the driver offers this card: on RX 7000 / RX 6000 FSR 4 comes with 2026 drivers.)
+    tracing::info!(offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), want_3, "FidelityFX: upscalers offered for this card");
     if !want_3 && let Some(at) = offered.iter().position(|(_, name)| is_fsr_4_1_2(name)) {
         return Ok(offered.into_iter().nth(at).unwrap());
     }
