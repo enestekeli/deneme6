@@ -2392,6 +2392,8 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let mut lock_checks = 0usize;
+    let mut stale_checks = 0usize;
+    let mut stale_bytes = 0u64;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
@@ -2406,7 +2408,21 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        // AMD 2dc89da: reclaim idle placed copies whose original memory is gone.
+        // Preserve the existing pressure sweep limits and ownership checks.
+        let stale = idle_ms > 5_000 && stale_checks < 1024
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, 5_000, IDLE_FRAMES)
+            && !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            && {
+                stale_checks += 1;
+                !crate::texture::committed(r.data().cast_const(), 1)
+            };
+        let idle_here = if stale { 5_000 } else { idle_ms };
+        if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
             continue;
         }
         lock_checks += 1;
@@ -2417,7 +2433,8 @@ pub(crate) fn let_go_idle() {
                 None
             } else {
                 let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                    crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
+                        && (!stale || !crate::texture::committed(r.data().cast_const(), 1))
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
                 });
@@ -2434,6 +2451,7 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if stale { stale_bytes += host.bytes; }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2459,6 +2477,9 @@ pub(crate) fn let_go_idle() {
                 PRESSURE_STREAK.store(next, Relaxed);
             }
         }
+    }
+    if stale_bytes > 0 {
+        tracing::info!(stale_bytes, stale_checks, "sweep: reclaimed stale placed textures");
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
