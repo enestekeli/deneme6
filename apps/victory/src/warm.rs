@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,6 +20,17 @@ const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+
+// Refusals are not crashes: allow one retry per driver/translator fingerprint.
+fn refused_keys(text: &str, fingerprint: &str) -> HashSet<String> {
+    let mut counts = HashMap::new();
+    for line in text.lines() {
+        if let Some((of, key)) = line.split_once(' ') && of == fingerprint {
+            *counts.entry(key).or_insert(0usize) += 1;
+        }
+    }
+    counts.into_iter().filter(|&(_, n)| n >= 2).map(|(key, _)| key.to_owned()).collect()
+}
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -61,6 +72,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // journal once; keep the actual shader and driver caches.
     let done_file = dir.join("warm-done-v2.txt");
     let bad_file = dir.join(known::WARM_BAD_FILE);
+    let refused_file = dir.join("warm-refused.txt");
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
@@ -71,12 +83,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             done.insert(key);
         }
     }
-    let bad: HashSet<String> = if known::bad_list_disabled() {
+    let mut bad: HashSet<String> = if known::bad_list_disabled() {
         HashSet::new()
     } else {
         let text = std::fs::read_to_string(&bad_file).unwrap_or_default();
         known::parse_bad_keys(&text, &fingerprint)
     };
+    if !known::bad_list_disabled() {
+        bad.extend(refused_keys(&std::fs::read_to_string(&refused_file).unwrap_or_default(), &fingerprint));
+    }
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
@@ -99,6 +114,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    let refused_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&refused_file)?);
     run_batches(
         &all,
         jobs,
@@ -118,7 +134,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             if there {
                 let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
             } else {
-                let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, "no host pipeline"));
+                let _ = writeln!(lock(&refused_out), "{fingerprint} {}", keys[n]);
             }
         },
         |n, why| {
@@ -311,6 +327,13 @@ mod tests {
             .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()?)
+    }
+
+    #[test]
+    fn refusal_requires_two_reports_under_the_same_fingerprint() {
+        let text = "old a\nnew a\nnew b\nnew b\nold c\nold c\n";
+        assert_eq!(refused_keys(text, "new"), HashSet::from(["b".to_owned()]));
+        assert_eq!(refused_keys(text, "old"), HashSet::from(["c".to_owned()]));
     }
 
     #[test]
