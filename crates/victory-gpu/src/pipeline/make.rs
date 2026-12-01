@@ -511,6 +511,17 @@ fn compute_late_budget() -> Duration {
     })
 }
 
+/// The frame whose budget a waiter of frame `frame` takes from, when the
+/// budget belongs to frame `held` (`u64::MAX`: none yet). A waiter of an
+/// older frame than the budget's must not reset that newer frame's budget
+/// (VIctory-xmem PR #98), nor go without a wait: returning dropped its draw
+/// or dispatch, and a once-only pass (the head blend shapes of
+/// [`wait`]'s critical compute) stays undone. It takes from the newer
+/// frame's budget instead, as the review of #98 proposed.
+fn charged_frame(held: u64, frame: u64) -> u64 {
+    if held != u64::MAX && frame < held { held } else { frame }
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let compute = p.compute && !compute_budget().is_zero();
@@ -549,21 +560,17 @@ fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
     static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
     let spent_of = &SPENT[bucket];
-    let left = {
+    let (left, charged) = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // MAX is the uninitialized sentinel. A stale reader must not reset
-        // the budget of a newer frame (VIctory-xmem PR #98).
-        if spent.0 != u64::MAX && frame < spent.0 {
-            return;
-        }
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
+        let charged = charged_frame(spent.0, frame);
+        if spent.0 != charged {
+            *spent = (charged, Duration::ZERO);
         }
         let left = budget.saturating_sub(spent.1);
         if shared {
             spent.1 += left;
         }
-        left
+        (left, charged)
     };
     if left.is_zero() {
         return;
@@ -600,7 +607,7 @@ fn wait(p: &Pending, frame: u64) {
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
+        if spent.0 == charged {
             if shared {
                 spent.1 = spent.1.saturating_sub(left - waited);
             } else {
@@ -866,6 +873,17 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A waiter of an older frame takes from the newer frame's budget: it
+    /// neither resets it nor goes without a wait.
+    #[test]
+    fn a_stale_waiter_takes_from_the_newer_frames_budget() {
+        assert_eq!(charged_frame(u64::MAX, 7), 7);
+        assert_eq!(charged_frame(7, 7), 7);
+        assert_eq!(charged_frame(7, 8), 8);
+        assert_eq!(charged_frame(8, 7), 8);
+        assert_eq!(charged_frame(0, 0), 0);
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
