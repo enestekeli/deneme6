@@ -894,8 +894,9 @@ fn sweep() {
     });
     let host_pressure = crate::residency::refresh() || shared_pressure;
     if host_pressure {
-        trim_spare_chunks();
-        trim_upload_pool(0);
+        // Preserve reusable list uploads under soft pressure; emergency reclaim still clears them.
+        if crate::residency::critical_commit() { trim_spare_chunks(); }
+        trim_upload_pool(upload_pool_budget());
         trim_preludes();
         send::trim();
         card_steps::trim();
@@ -3072,9 +3073,9 @@ struct UploadPool {
 static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool { kept: Vec::new(), bytes: 0 });
 
 fn upload_pool_budget() -> u64 {
-    if crate::residency::critical_commit() || crate::residency::pressured() {
+    if crate::residency::critical_commit() {
         0
-    } else if crate::residency::limited_host_ram() {
+    } else if crate::residency::limited_host_ram() || crate::residency::pressured() {
         64 << 20
     } else {
         128 << 20
