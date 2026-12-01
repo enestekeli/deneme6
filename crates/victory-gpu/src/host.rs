@@ -290,6 +290,14 @@ fn reclaim_cooldown(force: bool, futile: bool, commit: u64) -> u64 {
     }
 }
 static FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Until when physical-RAM and local-VRAM conditions ([`other_memory_pressure`])
+/// are at most elevated, after a proactive reclaim that gave back neither
+/// physical memory nor card memory. Our pools are not what fills the PC's RAM
+/// on a 16 GB PC (the title's pages, the driver's), so a sweep cannot end such
+/// a condition: kept at level 2, one ran every ~260 ms, each emptied the idle
+/// lists and the upload pool and the recording threads made them again
+/// (19,534 lists in ~5 minutes; commit 2570 MB before, 2572 MB after).
+static OTHER_FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 static IN_EMERGENCY: AtomicBool = AtomicBool::new(false);
 static CACHED_COMMIT_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -364,9 +372,33 @@ pub(crate) fn current_pressure_level() -> u8 {
         return 2;
     }
     let (commit, shared_pct) = sample_pressure(false);
-    let futile = now_ms() < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
+    let now = now_ms();
+    let futile = now < FUTILE_UNTIL_MS.load(Ordering::Relaxed);
     let base = soften_futile(classify_pressure(commit, 100, u64::from(shared_pct)), commit, shared_pct, futile);
-    base.max(other_memory_pressure(CACHED_PHYSICAL_BYTES.load(Ordering::Relaxed), commit, CACHED_LOCAL_PCT.load(Ordering::Relaxed)))
+    let other = other_memory_pressure(
+        CACHED_PHYSICAL_BYTES.load(Ordering::Relaxed),
+        commit,
+        CACHED_LOCAL_PCT.load(Ordering::Relaxed),
+    );
+    base.max(soften_other(other, now < OTHER_FUTILE_UNTIL_MS.load(Ordering::Relaxed)))
+}
+
+/// `level` (of [`other_memory_pressure`]) lowered to elevated while
+/// reclaiming has just proved futile for it ([`OTHER_FUTILE_UNTIL_MS`]).
+fn soften_other(level: u8, futile: bool) -> u8 {
+    if futile { level.min(1) } else { level }
+}
+
+/// Whether a reclaim gave back less than [`FUTILE_RECLAIM_BYTES`] of
+/// physical memory and under 2 points of the card's budget. Unknown
+/// physical figures (`u64::MAX`) count as nothing given back.
+fn other_reclaim_futile(physical_before: u64, physical_after: u64, local_before_pct: u32, local_after_pct: u32) -> bool {
+    let freed = if physical_before == u64::MAX || physical_after == u64::MAX {
+        0
+    } else {
+        physical_after.saturating_sub(physical_before)
+    };
+    freed < FUTILE_RECLAIM_BYTES && local_before_pct.saturating_sub(local_after_pct) < 2
 }
 
 /// `level` lowered to elevated when only commit (not shared GPU memory, not
@@ -5133,10 +5165,14 @@ impl Host {
         list
     }
 
-    /// Proactively reclaim idle memory when free commit falls below 2.5 GiB
-    /// or Shared GPU usage exceeds 88%, skipping if reclaimed recently.
+    /// Proactively reclaim idle memory, from a thread that records or makes
+    /// lists: only below the commit floor ([`FLOOR_COMMIT_BYTES`]), where an
+    /// allocation is about to fail. Above it the once-a-second sweep
+    /// reclaims under emergency pressure; a sweep inline here held the
+    /// recording thread and emptied the pools that thread was about to
+    /// fill again.
     pub(crate) fn maybe_emergency_reclaim(&self, reason: &str) {
-        if current_pressure_level() >= 2 {
+        if current_pressure_level() >= 2 && sample_pressure(false).0 < FLOOR_COMMIT_BYTES {
             self.emergency_reclaim(false, reason);
         }
     }
@@ -5182,12 +5218,30 @@ impl Host {
         let _guard = FlagGuard;
         let (commit_before, shared_before_pct) = sample_pressure(true);
         let commit_before_mb = if commit_before == u64::MAX { 0 } else { commit_before >> 20 };
-        let drained = crate::list::drain_idle();
-        crate::list::thin::trim_backs(0);
-        trim_preludes_to(0);
-        trim_spare_chunks();
-        trim_batch_buffers();
-        trim_upload_pool(0);
+        let physical_before = CACHED_PHYSICAL_BYTES.load(Ordering::Relaxed);
+        let local_before_pct = CACHED_LOCAL_PCT.load(Ordering::Relaxed);
+        // Pools emptied only where an allocation failed or is about to (the
+        // commit floor). A proactive sweep trims them as the soft sweep
+        // does: emptied, the recording threads made every list, prelude and
+        // upload buffer again right after, and the commit came straight back.
+        let hard = force_settle || commit_before < FLOOR_COMMIT_BYTES;
+        let drained = if hard {
+            crate::list::drain_idle()
+        } else {
+            crate::list::trim_idle(128);
+            0
+        };
+        if hard {
+            crate::list::thin::trim_backs(0);
+            trim_preludes_to(0);
+            trim_spare_chunks();
+            trim_batch_buffers();
+            trim_upload_pool(0);
+        } else {
+            crate::list::thin::trim_backs(64);
+            trim_preludes();
+            trim_upload_pool(upload_pool_budget());
+        }
         send::trim();
         card_steps::trim();
         crate::shadow::trim_snapshots();
@@ -5223,6 +5277,20 @@ impl Host {
             let futile = commit_after_mb.saturating_sub(commit_before_mb) < FUTILE_RECLAIM_BYTES >> 20
                 && shared_before_pct.saturating_sub(shared_pct) < 2;
             PROACTIVE_FUTILE.store(futile, Ordering::Relaxed);
+            // Physical RAM and the card's budget likewise
+            // ([`OTHER_FUTILE_UNTIL_MS`]).
+            let physical_after = CACHED_PHYSICAL_BYTES.load(Ordering::Relaxed);
+            let local_pct = CACHED_LOCAL_PCT.load(Ordering::Relaxed);
+            if other_reclaim_futile(physical_before, physical_after, local_before_pct, local_pct) {
+                let was = OTHER_FUTILE_UNTIL_MS.swap(now + FUTILE_BACKOFF_MS, Ordering::Relaxed);
+                if was <= now {
+                    tracing::info!(
+                        physical_after_mb = physical_after >> 20,
+                        local_pct,
+                        "reclaim freed neither RAM nor card memory: low RAM or a full card alone is no emergency for 10 s"
+                    );
+                }
+            }
         }
         // Cooldown starts at completion: a slow sweep must not immediately
         // trigger another one.
@@ -13552,6 +13620,24 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::other_memory_pressure(u64::MAX, u64::MAX, 0), 0);
         assert_eq!(super::memory_percent(4894, 8207), Some(167));
         assert_eq!(super::memory_percent(0, 8207), None);
+    }
+
+    /// A reclaim that freed neither RAM nor card memory caps physical and
+    /// local conditions at elevated for the backoff, so they no longer
+    /// trigger a sweep every 250 ms; real relief keeps them as they are.
+    #[test]
+    fn futile_reclaim_softens_physical_and_local_pressure() {
+        let mib = 1u64 << 20;
+        assert_eq!(super::soften_other(2, true), 1);
+        assert_eq!(super::soften_other(2, false), 2);
+        assert_eq!(super::soften_other(1, true), 1);
+        assert_eq!(super::soften_other(0, true), 0);
+        // fsr-only run: ~100 MB free before and after.
+        assert!(super::other_reclaim_futile(100 * mib, 108 * mib, 98, 98));
+        assert!(!super::other_reclaim_futile(100 * mib, 400 * mib, 98, 98));
+        assert!(!super::other_reclaim_futile(100 * mib, 100 * mib, 112, 104));
+        assert!(super::other_reclaim_futile(u64::MAX, u64::MAX, 98, 97));
+        assert!(super::other_reclaim_futile(400 * mib, 100 * mib, 98, 99));
     }
 
     #[test]
