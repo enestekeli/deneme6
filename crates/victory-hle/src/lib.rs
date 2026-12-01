@@ -20,6 +20,8 @@ pub use victory_gpu::frames_begun;
 pub use victory_gpu::cpu_mirror_files;
 
 pub mod modules;
+#[cfg(windows)]
+pub mod rehydrate_prep;
 mod registry;
 pub mod runtime;
 
