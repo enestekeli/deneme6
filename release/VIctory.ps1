@@ -152,7 +152,8 @@ function Get-Tier($hw, $s) {
     $e.VICTORY_LIST_IDLE_MOST = 128; $e.VICTORY_LIST_IDLE_TRIM_S = 30
     $e.VICTORY_LATE_WAIT_LISTS = 128; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
     $e.VICTORY_STAGING_IDLE_MS = 1000; $e.VICTORY_WINDOW_IDLE_MS = 2000; $e.VICTORY_SEND_SPARE_MB = 24
-    $e.VICTORY_READ_KEEP_MB = 8; $e.VICTORY_SCRATCH_SPARE_MB = 8
+    $e.VICTORY_READ_KEEP_MB = 8; $e.VICTORY_SCRATCH_SPARE_MB = 64
+    $e.VICTORY_CARD_WINDOW_IDLE_MS = 30000
     # CPU: worker threads by core count (6-core parts keep 2 pipeline workers, the game needs the rest).
     $t = $hw.Threads
     $e.VICTORY_PIPELINE_WORKERS = [math]::Max(2, [math]::Min(6, [int]($t / 4)))
@@ -214,7 +215,7 @@ function Get-Tier($hw, $s) {
     # smaller textures, native output instead of FSR to 4K, tight pools.
     if ($s.Performance -eq 'On') {
         $e.VICTORY_TEXTURE_MAX = 512; $e.VICTORY_FSR_4K = '0'
-        $e.VICTORY_SEND_SPARE_MB = 24; $e.VICTORY_SCRATCH_SPARE_MB = 8; $e.VICTORY_STAGING_MAX_MB = 96
+        $e.VICTORY_SEND_SPARE_MB = 24; $e.VICTORY_SCRATCH_SPARE_MB = 64; $e.VICTORY_STAGING_MAX_MB = 96
         $e.VICTORY_READ_KEEP_MB = 8; $e.VICTORY_LIST_IDLE_MOST = 128
         # On Series X the PC upscaler only runs as FSR to 4K, so with it off there is no FSR and no frame gen.
         if ($console -eq 'series-x' -and $up -ne 'Off') {
