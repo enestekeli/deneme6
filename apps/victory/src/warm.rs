@@ -239,9 +239,12 @@ fn child(mut process: Child, expected: &[usize], mut each: impl FnMut(usize, f64
     let mut made = 0;
     let mut protocol_error = None;
     let status = std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
+        let watchdog = s.spawn(|| {
+            loop {
+                std::thread::park_timeout(Duration::from_millis(500));
+                if over.load(Ordering::Acquire) {
+                    return;
+                }
                 if lock(&heard).elapsed() > LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
@@ -275,7 +278,8 @@ fn child(mut process: Child, expected: &[usize], mut each: impl FnMut(usize, f64
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        over.store(true, Ordering::Relaxed);
+        over.store(true, Ordering::Release);
+        watchdog.thread().unpark();
         status
     });
     if let Some(error) = protocol_error {
