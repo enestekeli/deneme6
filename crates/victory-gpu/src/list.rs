@@ -1685,6 +1685,82 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     let _ = (this, dst, src, len);
 }
 
+/// `ClearUnorderedAccessViewUint(gpu, cpu, resource, values, count, rects)`
+/// (0x1a8). Not carried out yet: counted, and the first clear of each
+/// resource shape is logged with its values ([`note_uav_clear`]), so that
+/// the clear can be made for what titles really clear (counters, exposure,
+/// history resets of the title's own FidelityFX passes). The slot used to
+/// answer E_NOTIMPL from a method that returns nothing.
+extern "system" fn clear_uav_uint(
+    _: This,
+    _gpu: u64,
+    _cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    _rects: *const Rect,
+) {
+    // SAFETY: the title passes four values (null is tolerated).
+    note_uav_clear(resource, false, unsafe { values.as_ref() }.copied().unwrap_or_default(), count);
+}
+
+/// `ClearUnorderedAccessViewFloat` (0x1b0), as [`clear_uav_uint`].
+extern "system" fn clear_uav_float(
+    _: This,
+    _gpu: u64,
+    _cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    _rects: *const Rect,
+) {
+    // SAFETY: the title passes four values (null is tolerated).
+    let values = unsafe { values.as_ref() }.copied().unwrap_or_default().map(f32::to_bits);
+    note_uav_clear(resource, true, values, count);
+}
+
+/// Unordered access clears asked for and not carried out, since the start.
+static UAV_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts an unordered access clear the host does not do yet; logs the first
+/// of each resource shape (dimension, format, size), at most 32 shapes, and
+/// the count at every power of two.
+fn note_uav_clear(resource: This, float: bool, values: [u32; 4], rects: u32) {
+    let n = UAV_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    {
+        static SEEN: std::sync::Mutex<Vec<(i32, i32, u64, u32, u16)>> = std::sync::Mutex::new(Vec::new());
+        if let Some(texture) = crate::resource::host_resource(resource) {
+            // SAFETY: a live host resource.
+            let d = unsafe { texture.GetDesc() };
+            let shape = (d.Dimension.0, d.Format.0, d.Width, d.Height, d.DepthOrArraySize);
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 32 && !seen.contains(&shape) {
+                seen.push(shape);
+                drop(seen);
+                tracing::warn!(
+                    dimension = d.Dimension.0,
+                    format = d.Format.0,
+                    width = d.Width,
+                    height = d.Height,
+                    depth_or_array = d.DepthOrArraySize,
+                    float,
+                    values = ?values,
+                    rects,
+                    "unordered access clear not carried out (first of this resource shape)"
+                );
+            }
+        } else if n == 1 {
+            tracing::warn!(?resource, float, "unordered access clear of a resource with no host copy");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (resource, float, values, rects);
+    if n.is_power_of_two() {
+        tracing::info!(count = n, "unordered access clears not carried out since the start");
+    }
+}
+
 /// `DriverHintX(feature, value)`: no hints for the host.
 extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
@@ -2479,7 +2555,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2520,6 +2596,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8 (counted, not done yet)
+    (54, clear_uav_float as *const ()),           // 0x1b0 (counted, not done yet)
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
