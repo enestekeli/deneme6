@@ -179,18 +179,15 @@ static PERMIT_ESCAPES: AtomicU64 = AtomicU64::new(0);
 
 struct WorkPermit;
 
-// Bounded admission only for work that must allocate another back list.
-// Existing recordings may be required by the submitter to release memory.
+// Bounded admission only for work that must allocate another back list,
+// and only in an emergency (cap 1). Existing recordings may be required by
+// the submitter to release memory. At cap two (elevated pressure, which a
+// full card alone keeps up for whole sessions) there is no wait: 4 ms there
+// delayed every new group even while the GPU was idle (7,168 waits in one
+// minute of a 16 GB session, at least 28.7 s), as the wait before phase 39
+// had found. Under an emergency the wait is as short as it was then.
 fn admission_wait_ms(cap: usize, needs_back: bool) -> u64 {
-    if !needs_back {
-        0
-    } else {
-        match cap {
-            1 => 16,
-            2 => 4,
-            _ => 0,
-        }
-    }
+    if needs_back && cap == 1 { 2 } else { 0 }
 }
 
 impl WorkPermit {
@@ -204,7 +201,7 @@ impl WorkPermit {
                 .unwrap_or_else(|e| e.into_inner());
             active = guard;
         }
-        let escape = needs_back && *active >= cap;
+        let escape = wait_ms != 0 && *active >= cap;
         *active += 1;
         let count = *active;
         drop(active);
@@ -1021,10 +1018,10 @@ mod tests {
     }
 
     #[test]
-    fn pressure_admission_delays_only_new_back_lists() {
+    fn pressure_admission_delays_only_new_back_lists_in_an_emergency() {
         assert_eq!(super::admission_wait_ms(usize::MAX, true), 0);
-        assert_eq!(super::admission_wait_ms(2, true), 4);
-        assert_eq!(super::admission_wait_ms(1, true), 16);
+        assert_eq!(super::admission_wait_ms(2, true), 0);
+        assert_eq!(super::admission_wait_ms(1, true), 2);
         assert_eq!(super::admission_wait_ms(1, false), 0);
         assert_eq!(super::admission_wait_ms(2, false), 0);
     }
