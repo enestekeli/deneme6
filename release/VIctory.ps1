@@ -105,7 +105,6 @@ $Base = [ordered]@{
     VICTORY_BURY_LAG = 4; VICTORY_SNAPSHOT_POOL = 32; VICTORY_MEMORY_MAP = 0; VICTORY_FILE_PHYSICAL = 'auto'
     VICTORY_STAGING_BAR = 0; VICTORY_SEND_BAR = 0
     VICTORY_VIEW_HEAP_BITS = 22          # hazza: larger descriptor heap so dense scenes never refuse draws
-    VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3'   # RDNA4 driver crash in one hair-shadow shader
     VICTORY_KBM_PC = 1; VICTORY_PANEL = 1
     # Game buffers used in place on the card instead of copied back every frame (far less copy
     # time per frame), FSR 4 Performance, title-thread fill.
@@ -129,6 +128,9 @@ function Get-Tier($hw, $s) {
     # Keep the adapter used by the runtime consistent with the hardware tier.
     # Manual advanced switches can still override this in normal GUI runs.
     if ($hw.Gen -in @('RDNA2','RDNA3','RDNA4') -and $hw.Gpu) { $e.VICTORY_D3D12_ADAPTER = $hw.Gpu }
+    # RDNA4 driver crash in one hair-shadow shader: left out there only. Other cards draw it
+    # (left out everywhere before, so RX 6000/7000 lost that hair shadow for nothing).
+    if ($hw.Gen -eq 'RDNA4') { $e.VICTORY_SKIP_PIPELINES = '240cb516c1af0bc3' }
     $q = $s.Quality
     if ($q -eq 'Auto') { $q = if ($hw.VramGB -ge 16) { 'High' } elseif ($hw.VramGB -ge 12) { 'Medium' } else { 'Low' } }
     switch ($q) {
