@@ -2,7 +2,7 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','texture1024','medium-legacy-room','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
+    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','texture1024','medium-legacy-room','submit-profile','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
     [ValidateRange(0,3600)][int]$BenchmarkDurationSeconds = 0,
     [string]$RuntimeRoot,
@@ -572,6 +572,7 @@ if ($BenchmarkCase) {
         'texture512' { 'VICTORY_TEXTURE_MAX=512' }
         'texture1024' { 'VICTORY_TEXTURE_MAX=1024' }
         'medium-legacy-room' { 'VICTORY_TEXTURE_MAX=1024;VICTORY_TEXTURE_ROOM_PERCENT=75;VICTORY_TEXTURE_KEEP_PERCENT=60;VICTORY_CARD_WINDOWS_MB=768;VICTORY_CARD_WINDOWS_PERCENT=70;VICTORY_CARD_ROOM_FOR_TARGETS_MB=2560' }
+        'submit-profile' { 'VICTORY_PHASE2_PROFILE=1' }
         'workers2'   { 'VICTORY_PIPELINE_WORKERS=2' }
         'join12'     { 'VICTORY_JOIN_PARTS=12' }
         'join8'      { 'VICTORY_JOIN_PARTS=8' }

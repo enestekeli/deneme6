@@ -32,6 +32,7 @@ Use a reproducible save and route; run three baseline trials and three trials of
 | texture512 | Lower texture resolution ceiling (verify picture quality) |
 | texture1024 | The Medium texture ceiling before it became 2048 (A/B for the new default) |
 | medium-legacy-room | The Medium texture room/keep/targets/windows caps before the 12 GB policy took over (A/B for the new default) |
+| submit-profile | Same settings as baseline with the per-stage profiler (VICTORY_PHASE2_PROFILE=1): where the submitting thread's preparing goes, before it is split up. A diagnostic run, not an FPS verdict |
 | ram-cache64 | Reduce the staging allocation ceiling from 96 to 64 MiB (may slow streaming) |
 | vram-keep68 | Keep idle textures until 68% rather than 60% of local budget (may increase commit) |
 | vram-room80 | Admit textures to 80% rather than 75% of local budget (watch shared GPU memory) |
