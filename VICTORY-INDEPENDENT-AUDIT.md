@@ -919,6 +919,21 @@ Kalan Faz 1 maddeleri: S-01'in gerçek uygulaması; `copy_resource`'ta farklı h
 3. Önce `-BenchmarkCase baseline` ile exe karşılaştırması. Ardından aday exe ile `texture1024` ve `medium-legacy-room` vakaları, yeni Medium varsayılanına karşı.
 4. Karşılaştırılacaklar: oynanış karelerinde ortalama FPS, medyan/p95/p99, >100 ms karelerde geçen süre, "emergency GPU/commit reclaim finished" sayısı, heartbeat'teki `available_physical_mib`/`available_commit_mib`/`shared_mb`, "thin recording admission above pressure cap" sayısı, readback `made=Ok` sayısı, "unordered access clear not carried out" satırları.
 
+### 13.1 İlk A/B sonuçları (2026-12-02, kısa seri)
+Aynı sahne (her koşudan önce aynı save), `baseline` vakası, 330 s süreç ömrü. Pencere: ilk ≥1000 çizimli kareden 30 s sonra başlayıp koşu sonuna kadar. Arka planda ~10 GB'lık başka uygulamalar açıktı (Claude, Brave, Edge, ChatGPT, Steam…), iki exe için de aynı.
+
+| Koşu | Exe | Ortalama FPS | Medyan ms | p99 ms | >100 ms süre | Geri okuma | Kabul beklemesi (log satırı) |
+|---|---|---:|---:|---:|---:|---|---:|
+| 1 | taban `8b7e00f1` | 12,53 | 66,7 | 338 | %28,8 | 0 OK / 16 hata | 96 |
+| 2 | aday (Faz 1 + sayaç) | 15,31 | 48,4 | 320 | %29,8 | 17 OK / 0 hata | 0 |
+| 3 | taban `8b7e00f1` | 13,73 | 62,6 | 276 | %30,4 | 0 OK / 16 hata | 102 |
+| 4 | aday | — | — | — | — | — | — (koşu ~30 s sonra dışarıdan kapandı, sayılmadı) |
+
+- Aday tek koşu, bu yüzden **kesin sonuç değil**. Medyan kare süresi tabanın iki koşusundan da belirgin düşük (48 ms; tabanda 63–67 ms). Takılma süresi değişmedi (~%30).
+- Bu koşularda hiç acil temizlik olmadı (boş commit ≥5,5 GB); V-02 burada devreye girmedi. Farkın olası kaynağı V-03 (tabanda log satırı başına 1024, yani ~100 bin kabul beklemesi) ve V-01.
+- Yeni sayaç, adayda oynanışta: gönderim thread'i karede ~37,8 ms çalışıyor. ~11,7 ms hat boş (oyun gönderim vermemiş; Present kilit adımı adayı), ~9,6 ms bellek değeri bekleniyor, ~4,2 ms liste çevirisi bekleniyor. Bölme yalnız hazırlığa değil bu beklemelere de bakmalı (`SUBMIT_FRAMES=2`, bellek değeri beklemeleri için GPU sırası kısayolu).
+- `submit-profile`, `texture1024`, `medium-legacy-room` koşulmadı.
+
 ## Ek A — İstenen 20 inceleme alanının eşlemesi
 | # | Alan | Bölüm / bulgular |
 |---|---|---|
