@@ -67,6 +67,11 @@ pub(super) trait Work: Send {
     fn can_take_along(&self) -> bool {
         true
     }
+    /// What it stands at when it is the oldest entry and nothing in the line
+    /// can go ([`STOOD`]).
+    fn stands_at(&self) -> usize {
+        STOOD_OTHER
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -327,14 +332,20 @@ impl<W: Work> Lane<W> {
                         self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
                         break;
                     }
+                    // What the line stands at while this thread waits
+                    // ([`STOOD`]): nothing given yet, or its oldest entry.
+                    let stood = state.items.front().map_or(STOOD_EMPTY, |e| e.what.stands_at());
+                    let from = Instant::now();
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                         self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+                        STOOD[stood].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
                     } else {
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         self.sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+                        STOOD[stood].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
                         if out.timed_out() {
                             break;
                         }
@@ -682,6 +693,15 @@ impl Work for Job {
         }
     }
 
+    fn stands_at(&self) -> usize {
+        match self {
+            Job::Wait(..) => STOOD_FENCE,
+            Job::Value(..) => STOOD_VALUE,
+            Job::Lists(..) => STOOD_LISTS,
+            _ => STOOD_OTHER,
+        }
+    }
+
     fn can_take_along(&self) -> bool {
         let (most, most_lists) = crate::host::joins();
         most >= 2
@@ -868,6 +888,20 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+
+/// Since the last frame-rate line: microseconds our thread stood with nothing
+/// it could do, by what the line stood at ([`Work::stands_at`]): nothing in
+/// it (the title had given nothing yet), its oldest entry a queue's wait for
+/// a fence, a wait for a memory value, lists still being translated
+/// ([`crate::list::thin`]), or anything else. The card waits for this thread
+/// for some of that time; which part says where the time goes before a
+/// submission's preparing is split up.
+static STOOD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const STOOD_EMPTY: usize = 0;
+const STOOD_FENCE: usize = 1;
+const STOOD_VALUE: usize = 2;
+const STOOD_LISTS: usize = 3;
+const STOOD_OTHER: usize = 4;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1207,12 +1241,30 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    let stood: Vec<f64> = STOOD.iter().map(|s| s.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
+    tracing::info!(
+        "the thread that prepares submissions stood, per frame: {:.1} ms with nothing in the line, {:.1} ms at a fence \
+         wait, {:.1} ms at a memory value, {:.1} ms at lists still being translated, {:.1} ms at anything else",
+        stood[STOOD_EMPTY],
+        stood[STOOD_FENCE],
+        stood[STOOD_VALUE],
+        stood[STOOD_LISTS],
+        stood[STOOD_OTHER]
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// The line's oldest entry names what our thread stood at: a queue's
+    /// fence wait as such, a signal (which always goes) as anything else.
+    #[test]
+    fn a_fence_wait_is_what_the_line_stands_at() {
+        assert_eq!(Job::Wait(0, 1).stands_at(), STOOD_FENCE);
+        assert_eq!(Job::Signal(0, 1).stands_at(), STOOD_OTHER);
+    }
 
     type Log = Arc<Mutex<Vec<String>>>;
 
