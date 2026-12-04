@@ -3555,6 +3555,12 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
+/// A wakeup is not proof of GPU completion: device removal also wakes
+/// fence events and GetCompletedValue then returns UINT64_MAX.
+fn fence_wait_confirmed(status: u32, completed: u64, target: u64, removed: bool) -> bool {
+    status == 0 && completed != u64::MAX && completed >= target && !removed
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -3572,7 +3578,18 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{fence_wait_confirmed, flagged_pieces, landable};
+
+    #[test]
+    fn fence_wakeup_is_not_completion_on_failure_or_removal() {
+        assert!(fence_wait_confirmed(0, 7, 7, false));
+        assert!(fence_wait_confirmed(0, 9, 7, false));
+        assert!(!fence_wait_confirmed(0, 6, 7, false));
+        assert!(!fence_wait_confirmed(0, u64::MAX, 7, false));
+        assert!(!fence_wait_confirmed(0, 9, 7, true));
+        assert!(!fence_wait_confirmed(u32::MAX, 9, 7, false));
+        assert!(!fence_wait_confirmed(258, 9, 7, false));
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -6217,7 +6234,11 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    let status = WaitForSingleObject(event, INFINITE);
+                    let completed = fence.GetCompletedValue();
+                    if !fence_wait_confirmed(status.0, completed, sent, self.device.GetDeviceRemovedReason().is_err()) {
+                        fail(format_args!("copy-queue fetch did not complete (wait={status:?}, expected fence {sent}, got {completed})"));
+                    }
                     fetchguard::fetched(sent);
                     return Ok((behind, 0));
                 }
@@ -6234,7 +6255,11 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                let status = WaitForSingleObject(event, INFINITE);
+                let completed = fence.GetCompletedValue();
+                if !fence_wait_confirmed(status.0, completed, sent, self.device.GetDeviceRemovedReason().is_err()) {
+                    fail(format_args!("drawing-queue fetch did not complete (wait={status:?}, expected fence {sent}, got {completed})"));
+                }
                 Ok((after, ahead))
             })()
         };
@@ -6548,7 +6573,11 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    let status = WaitForSingleObject(self.event, INFINITE);
+                    let completed = self.fence.GetCompletedValue();
+                    if !fence_wait_confirmed(status.0, completed, *submitted, self.device.GetDeviceRemovedReason().is_err()) {
+                        fail(format_args!("synchronous readback did not complete (wait={status:?}, expected fence {submitted}, got {completed})"));
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6889,10 +6918,7 @@ impl Host {
                 // Only a successful wait on a real fence value may retire work.
                 let completed = unsafe { self.fence.GetCompletedValue() };
                 let removed = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
-                let finished = wait.as_ref().is_ok_and(|status| status.0 == 0)
-                    && completed != u64::MAX
-                    && completed >= *submitted
-                    && !removed;
+                let finished = wait.as_ref().is_ok_and(|status| fence_wait_confirmed(status.0, completed, *submitted, removed));
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -7503,11 +7529,15 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        let status = WaitForSingleObject(self.event, INFINITE);
+                        let completed = self.fence.GetCompletedValue();
+                        if !fence_wait_confirmed(status.0, completed, *submitted, self.device.GetDeviceRemovedReason().is_err()) {
+                            fail(format_args!("host submission did not complete (wait={status:?}, expected fence {submitted}, got {completed})"));
+                        }
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => fail(format_args!("host submission could not be waited for ({e})")),
                 }
             }
             // With timing on each group is one of `runs` (and the compare
