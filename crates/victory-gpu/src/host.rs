@@ -1138,39 +1138,48 @@ fn bury(finished: u64) {
     {
         return;
     }
-    let pair = WAKE.get_or_init(|| {
-        let pair = (Mutex::new(0u64), std::sync::Condvar::new());
-        let _ = std::thread::Builder::new()
-            .name("victory-bury".into())
-            .spawn(|| {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                // SAFETY: sets only this background worker's priority.
-                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                let Some((lock, cv)) = WAKE.get() else {
-                    return;
-                };
-                let mut done_up_to = 0u64;
-                loop {
-                    let target = {
-                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            let latest = TARGET.load(Ordering::Acquire);
-                            if latest > done_up_to {
-                                *g = latest;
-                                break latest;
-                            }
-                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    // Publish the shared state before the worker can see it. The old
+    // initializer could start the worker before WAKE was set.
+    let pair = WAKE.get_or_init(|| (Mutex::new(0u64), std::sync::Condvar::new()));
+    static WORKER: OnceLock<bool> = OnceLock::new();
+    let running = *WORKER.get_or_init(|| {
+        match std::thread::Builder::new().name("victory-bury".into()).spawn(move || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            // SAFETY: changes only this worker's priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            let (lock, cv) = pair;
+            let mut done_up_to = 0u64;
+            loop {
+                let target = {
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let latest = TARGET.load(Ordering::Acquire);
+                        if latest > done_up_to {
+                            *g = latest;
+                            break latest;
                         }
-                    };
-                    done_up_to = target;
-                    let _ = std::panic::catch_unwind(|| bury_now(target));
-                }
-            });
-        pair
+                        // TARGET is updated before a best-effort notification.
+                        // A timed wake covers a notification lost at the transition.
+                        g = cv.wait_timeout(g, std::time::Duration::from_millis(100))
+                            .unwrap_or_else(|e| e.into_inner()).0;
+                    }
+                };
+                let _ = std::panic::catch_unwind(|| bury_now(target));
+                done_up_to = target;
+            }
+        }) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "background retirement worker could not start; using synchronous retirement");
+                false
+            }
+        }
     });
-    if let Ok(mut g) = pair.0.try_lock()
+    if !running {
+        bury_now(finished);
+    } else if let Ok(mut g) = pair.0.try_lock()
         && finished > *g
     {
         *g = finished;

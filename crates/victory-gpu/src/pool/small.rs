@@ -3,7 +3,7 @@
 //!
 //! After ProjectLeonida/mandy 0a2c75d84 and b759677d8 (NotRexed), which took it from
 //! trustno1-coder/VIctory-NVIDIA 95509b9 (GPL-3.0): upload and shared buffers of up to 4 MiB cut
-//! from 64 MiB heaps. (The shared buffers of `VICTORY_BUFFER_POOL`, [`crate::pooled`], come from
+//! from 64 MiB heaps. (The separate shared-buffer pool in the reference fork comes from
 //! MiniVI and are off by default; this pool takes them first when it is on, and covers upload
 //! buffers, which that one does not.)
 //!
