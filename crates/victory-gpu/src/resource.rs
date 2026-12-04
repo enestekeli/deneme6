@@ -2000,7 +2000,45 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    let remaining = most.saturating_sub(targets);
+    // Partial adaptation of xmem #216: do not permanently surrender the
+    // reserve on this 12 GiB Windows tier. Keep 256 MiB of growth headroom
+    // and restore the normal reserve when targets change substantially.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RESERVE_RELEASE").is_some_and(|v| v == "1"))
+        || !crate::host::world_entered()
+        || most == 0
+        || remaining <= (256 << 20)
+    {
+        return remaining;
+    }
+    static STATE: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+    let now = crate::host::now_ms().max(1);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.1 == 0 || state.0.abs_diff(targets) >= (64 << 20) {
+        *state = (targets, now);
+    }
+    settled_target_reserve(most, targets, now.saturating_sub(state.1))
+}
+
+#[cfg(any(windows, test))]
+fn settled_target_reserve(most: u64, targets: u64, stable_ms: u64) -> u64 {
+    let remaining = most.saturating_sub(targets);
+    if stable_ms >= 20_000 && targets >= most / 2 {
+        remaining.min(256 << 20)
+    } else {
+        remaining
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn target_reserve_releases_only_after_stable_growth() {
+    let mib = 1u64 << 20;
+    assert_eq!(settled_target_reserve(1280*mib, 700*mib, 19_999), 580*mib);
+    assert_eq!(settled_target_reserve(1280*mib, 700*mib, 20_000), 256*mib);
+    assert_eq!(settled_target_reserve(1280*mib, 300*mib, 20_000), 980*mib);
+    assert_eq!(settled_target_reserve(1280*mib, 1400*mib, 20_000), 0);
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
