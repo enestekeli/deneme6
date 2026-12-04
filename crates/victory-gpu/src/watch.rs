@@ -501,18 +501,99 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     j
 }
 
-fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
+// Bounded read mirror, inspired by Foxhound #527. A missing or collided
+// slot is never proof of cleanliness. The exclusive writer's epoch protects
+// the tag/value pair and the entire journal transaction.
+const MIRROR_SLOTS: usize = 1 << 16;
+struct MirrorSlot {
+    tag: std::sync::atomic::AtomicU64,
+    write: std::sync::atomic::AtomicU64,
+}
+impl MirrorSlot {
+    const fn new() -> Self {
+        Self { tag: std::sync::atomic::AtomicU64::new(0), write: std::sync::atomic::AtomicU64::new(0) }
+    }
+    fn put(&self, page: usize, write: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.write.store(write, SeqCst);
+        self.tag.store(page as u64 + 1, SeqCst);
+    }
+    fn get(&self, page: usize) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.tag.load(SeqCst) == page as u64 + 1).then(|| self.write.load(SeqCst))
+    }
+}
+static JOURNAL_MIRROR: [MirrorSlot; MIRROR_SLOTS] = [const { MirrorSlot::new() }; MIRROR_SLOTS];
+static MIRROR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn journal_mirror_on() -> bool {
+    if cfg!(test) { return false; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOURNAL_MIRROR").is_some_and(|v| v == "1")
+        && !port_journal() && std::env::var_os("VICTORY_AB").is_none())
+}
+fn mirror_slot(page: usize) -> &'static MirrorSlot {
+    &JOURNAL_MIRROR[(page ^ (page >> 16)) & (MIRROR_SLOTS - 1)]
+}
+struct JournalMut(std::sync::RwLockWriteGuard<'static, Journal>, bool);
+impl JournalMut {
+    fn new(g: std::sync::RwLockWriteGuard<'static, Journal>) -> Self {
+        let mirror = journal_mirror_on();
+        if mirror { MIRROR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        Self(g, mirror)
+    }
+    fn note_mirrored(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let before = self.0.notes.note(page, parts, now);
+        if self.1 { mirror_slot(page).put(page, before.max(now)); }
+        before
+    }
+}
+impl std::ops::Deref for JournalMut {
+    type Target = Journal;
+    fn deref(&self) -> &Journal { &self.0 }
+}
+impl std::ops::DerefMut for JournalMut {
+    fn deref_mut(&mut self) -> &mut Journal { &mut self.0 }
+}
+impl Drop for JournalMut {
+    fn drop(&mut self) {
+        if self.1 { MIRROR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
+}
+fn mirror_clean(start: usize, end: usize, first: usize, taken: &[u64], ranged: u64) -> Option<bool> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !journal_mirror_on() { return None; }
+    let seq = MIRROR_SEQ.load(SeqCst);
+    if seq & 1 != 0 || !published(start, end) { return None; }
+    let mut clean = true;
+    for (i, &at) in taken.iter().enumerate() {
+        let write = mirror_slot(first + i).get(first + i)?;
+        if write > at.max(ranged) { clean = false; break; }
+    }
+    (published(start, end) && MIRROR_SEQ.load(SeqCst) == seq).then_some(clean)
+}
+#[cfg(test)]
+#[test]
+fn mirror_collision_never_means_clean() {
+    let slot = MirrorSlot::new();
+    assert_eq!(slot.get(0), None);
+    slot.put(0, 3);
+    assert_eq!(slot.get(0), Some(3));
+    slot.put(65536, 9);
+    assert_eq!(slot.get(0), None);
+    assert_eq!(slot.get(65536), Some(9));
+}
+fn journal_mut() -> JournalMut {
     port7_count(P7_ALONE, 1);
     if let Ok(j) = JOURNAL.try_write() {
         crate::phase2_prof::note_lock_contended(crate::phase2_prof::lock::L_WATCH_JW, 0);
-        return j;
+        return JournalMut::new(j);
     }
     let began = std::time::Instant::now();
     let j = waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()));
     let us = began.elapsed().as_micros() as u64;
     crate::phase2_prof::note_lock_contended(crate::phase2_prof::lock::L_WATCH_JW, us);
     port7_waited(P7_ALONE_WAITS, began);
-    j
+    JournalMut::new(j)
 }
 
 /// Renderer port #7 (`VICTORY_PORT_JOURNAL=1`, off by default; read here,
@@ -918,7 +999,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     j.ahead.set(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
-        j.notes.note(page, parts, now);
+        j.note_mirrored(page, parts, now);
     }
 }
 
@@ -1230,7 +1311,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
-        j.notes.note(page, parts, now);
+        j.note_mirrored(page, parts, now);
     }
     j.kept = !ahead.is_empty();
     j.ahead.set(ahead);
@@ -1349,11 +1430,11 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // until the next asking copy the pages again.
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.notes.note(page, WHOLE, now);
+        j.note_mirrored(page, WHOLE, now);
     }
     for (_, others) in elsewhere(at, len) {
         for other in others {
-            j.notes.note(other / PAGE, WHOLE, now);
+            j.note_mirrored(other / PAGE, WHOLE, now);
         }
     }
 }
@@ -1502,7 +1583,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
-            j.notes.note(page, parts, now);
+            j.note_mirrored(page, parts, now);
         }
         (now, j.notes.range(first, last))
     };
@@ -1529,15 +1610,14 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+    let Some(taken) = first.checked_sub(base).and_then(|from| last.checked_sub(base).and_then(|to| copied.get(from..to))) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    if ranged == 0 && taken.iter().any(|&at| at == 0) { return false; }
+    if known && let Some(clean) = mirror_clean(start, end, first, taken, ranged) { return clean; }
+    let j = journal();
+    if !known && !j.ahead.holds(first, last) { return false; }
+    j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -2846,10 +2926,10 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             let now = next_asking();
             noted = now;
             for (block, parts) in blocks {
-                before.push((block, j.notes.note(block, parts, now)));
+                before.push((block, j.note_mirrored(block, parts, now)));
             }
             for other in others() {
-                j.notes.note(other, WHOLE, now);
+                j.note_mirrored(other, WHOLE, now);
             }
         }
     }
