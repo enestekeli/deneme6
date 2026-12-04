@@ -7239,9 +7239,15 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // Begin the write-watch kernel pass before card-step planning.
-        // Only use early answers on a late path with no flights initially:
-        // copy-back or a synchronous sweep can otherwise change title bytes.
-        let asked_first = if late && crate::watch::first() && !flying() && sweep_async() {
+        // An overlapping relay landing can change title memory, so keep
+        // its sequence and re-ask if a landing was active or completed.
+        // A synchronous sweep is excluded because it can change memory
+        // without a relay sequence advance.
+        let asked_first = if late && crate::watch::first() && sweep_async() {
+            let (landed_before, was_settling) = {
+                let l = line();
+                (l.landed_seq, l.settling)
+            };
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
             for list in runs {
                 for step in &list.deferred().copies {
@@ -7256,7 +7262,7 @@ impl Host {
                     }
                 }
             }
-            Some(crate::watch::ask_first(spans.into_values().collect()))
+            Some((crate::watch::ask_first(spans.into_values().collect()), landed_before, was_settling))
         } else {
             None
         };
@@ -7423,9 +7429,13 @@ impl Host {
             stage.next("submit: asking the write watch");
             {
                 let _p2_wask = crate::phase2_prof::span(crate::phase2_prof::t::SUB_WATCH_ASK);
-                if let Some(first) = asked_first {
+                if let Some((first, landed_before, was_settling)) = asked_first {
                     first.wait();
-                    if behind {
+                    let landed_during = {
+                        let l = line();
+                        was_settling || l.settling || l.landed_seq != landed_before
+                    };
+                    if landed_during {
                         crate::watch::ask_once(&ranges);
                     } else {
                         crate::watch::ask_more(&ranges);
