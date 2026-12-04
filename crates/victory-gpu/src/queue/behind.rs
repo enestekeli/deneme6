@@ -123,6 +123,13 @@ pub(super) trait Work: Send {
     fn marked(&mut self, _mark: u64) {}
 }
 
+/// Experimental cross-queue batching. The default retains the existing
+/// single-queue scheduler until same-route Windows testing is complete.
+fn cross_queue_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CROSS_QUEUE_JOIN").is_some_and(|v| v == "1"))
+}
+
 struct Entry<W> {
     number: u64,
     queue: usize,
@@ -138,7 +145,7 @@ struct State<W> {
     next: u64,
     /// The queue whose entry is being done now (it is no longer in `items`;
     /// what that queue is given stays behind it all the same).
-    running: Option<usize>,
+    running: Vec<usize>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -184,7 +191,7 @@ impl<W: Work> Lane<W> {
             state: Mutex::new(State {
                 items: VecDeque::new(),
                 next: 0,
-                running: None,
+                running: Vec::new(),
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -239,7 +246,7 @@ impl<W: Work> Lane<W> {
     /// in between.
     pub(super) fn push_behind(&self, queue: usize, always: bool, what: W, now: impl FnOnce()) {
         let mut state = self.lock();
-        if always || state.running == Some(queue) || state.items.iter().any(|e| e.queue == queue) {
+        if always || state.running.contains(&queue) || state.items.iter().any(|e| e.queue == queue) {
             Self::put(&mut state, queue, what, 0);
         } else {
             now();
@@ -277,7 +284,7 @@ impl<W: Work> Lane<W> {
             folded.iter().for_each(W::settle);
             state = self.lock();
         }
-        if state.items.is_empty() && state.running.is_none() {
+        if state.items.is_empty() && state.running.is_empty() {
             return;
         }
         state.asked += 1;
@@ -431,7 +438,7 @@ impl<W: Work> Lane<W> {
             if let Some(idx) = fast_idx
                 && let Some(entry) = state.items.remove(idx)
             {
-                state.running = Some(entry.queue);
+                state.running.push(entry.queue);
                 let floor = state.floor(entry.queue);
                 fast_pick = Some((entry, floor));
             }
@@ -466,7 +473,7 @@ impl<W: Work> Lane<W> {
             let Some(entry) = state.items.remove(at) else {
                 return false;
             };
-            state.running = Some(entry.queue);
+            state.running.push(entry.queue);
             let floor = state.floor(entry.queue);
             (entry, forced, floor)
         };
@@ -485,7 +492,7 @@ impl<W: Work> Lane<W> {
             } else {
                 let notify = {
                     let mut state = self.lock();
-                    state.running = None;
+                    state.running.clear();
                     state.runs = state.runs - old_runs + new_runs;
                     let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
                     Self::insert_parts(&mut state.items, at, number, queue, mark, parts);
@@ -506,26 +513,51 @@ impl<W: Work> Lane<W> {
                 floor = floor.max(later);
             }
         }
+        let cross = cross_queue_join();
+        let mut queues = vec![entry.queue];
+        let mut current = entry.queue;
+        let mut blocked = Vec::new();
         while runs > 0 && !forced && entry.what.can_take_along() {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
+                // Never join across a Present boundary in cross-queue mode.
+                let boundary = if cross {
+                    state.items.iter().find(|e| e.number < limit && e.what.shows())
+                        .map_or(limit, |e| e.number)
+                } else { limit };
+                let at = (!blocked.contains(&current))
+                    .then(|| state.items.iter().position(|e| e.queue == current && e.number < boundary))
+                    .flatten()
+                    .or_else(|| {
+                        if !cross { return None; }
+                        let mut seen = Vec::new();
+                        state.items.iter().position(|e| {
+                            if e.number >= boundary || seen.contains(&e.queue) { return false; }
+                            seen.push(e.queue);
+                            !blocked.contains(&e.queue)
+                        })
+                    });
                 match at {
-                    // Presents can never be taken along with a submission: avoid
-                    // removing and re-inserting them in the deque.
                     Some(at) if state.items[at].what.shows() => None,
-                    Some(at) => state.items.remove(at).map(|e| (at, e)),
+                    Some(at) => {
+                        let next = state.items.remove(at).expect("selected queue entry");
+                        // push_behind must not bypass any queue represented
+                        // by the batch, including a candidate under inspection.
+                        if !state.running.contains(&next.queue) {
+                            state.running.push(next.queue);
+                        }
+                        Some((at, next))
+                    }
                     None => None,
                 }
             };
-            let Some((at, next)) = next else {
-                break;
-            };
+            let Some((at, next)) = next else { break; };
             if next.what.folded() {
                 let free = match next.what.met_fast() {
                     Some(v) => v,
                     None => next.what.ask().is_none_or(|ask| W::met(&ask)),
                 };
+                let q = next.queue;
                 if free {
                     let (number, queue, old_runs, nmark) =
                         (next.number, next.queue, usize::from(next.what.runs()), next.mark);
@@ -534,10 +566,16 @@ impl<W: Work> Lane<W> {
                     let mut state = self.lock();
                     state.runs = state.runs - old_runs + new_runs;
                     Self::insert_parts(&mut state.items, at, number, queue, nmark, parts);
+                    if !queues.contains(&q) { state.running.retain(|&v| v != q); }
                     continue;
                 }
-                self.lock().items.insert(at, next);
-                break;
+                let mut state = self.lock();
+                state.items.insert(at, next);
+                if !queues.contains(&q) { state.running.retain(|&v| v != q); }
+                drop(state);
+                if !cross { break; }
+                blocked.push(q);
+                continue;
             }
             let Entry { number, queue, what, mark: theirs } = next;
             let waits = what.ask().is_some() && what.raises();
@@ -545,17 +583,22 @@ impl<W: Work> Lane<W> {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    if !queues.contains(&queue) { queues.push(queue); }
+                    current = queue;
+                    blocked.clear();
                     if waits {
                         let later = W::mark_later();
-                        if later != 0 {
-                            self.lock().raise(queue, later);
-                            floor = floor.max(later);
-                        }
+                        if later != 0 { self.lock().raise(queue, later); }
                     }
+                    floor = floor.max(self.lock().floor(queue));
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
-                    break;
+                    let mut state = self.lock();
+                    state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                    if !queues.contains(&queue) { state.running.retain(|&v| v != queue); }
+                    drop(state);
+                    if !cross { break; }
+                    blocked.push(queue);
                 }
             }
         }
@@ -565,7 +608,7 @@ impl<W: Work> Lane<W> {
         entry.what.go(forced);
         let notify = {
             let mut state = self.lock();
-            state.running = None;
+            state.running.clear();
             state.presents -= usize::from(shows);
             state.runs -= runs;
             state.waiters > 0
@@ -1520,7 +1563,7 @@ mod tests {
         assert_eq!(value(f), 0);
         assert!(log.lock().unwrap().is_empty());
         // A fence behind a submission being done (no longer in the line).
-        while lane.lock().running.is_none() {
+        while lane.lock().running.is_empty() {
             std::thread::yield_now();
         }
         lane.push(1, [T::Run("second", log.clone())]);
