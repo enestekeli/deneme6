@@ -3558,6 +3558,7 @@ unsafe impl Send for LateGroup {}
 /// Under the submission lock: at most one group has not acknowledged its
 /// CPU send. Its flight already owns all resources until the GPU fence.
 static PENDING_SEND: Mutex<Option<(crate::submit_handoff::Receipt, bool)>> = Mutex::new(None);
+static RELAY_COPY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn wait_late_sent() {
     let mut pending = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner());
@@ -3577,7 +3578,8 @@ fn wait_late_slots() {
 }
 
 fn ordered_sender() -> Option<&'static Mutex<crate::submit_handoff::Handoff<LateGroup>>> {
-    if !relay_exact() || !relay_copy() || !send::own() || !std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1") {
+    if !relay_exact() || !relay_copy() || !RELAY_COPY_READY.load(Ordering::Acquire)
+        || !send::own() || !std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1") {
         return None;
     }
     static SENDER: OnceLock<Option<Mutex<crate::submit_handoff::Handoff<LateGroup>>>> = OnceLock::new();
@@ -4603,7 +4605,10 @@ fn relay_worker() {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
     };
-    let mut fetch: Option<RelayFetch> = None;
+    // Establish the actual copy queue before allowing a future fence to
+    // enter the line. A driver refusing COPY keeps the synchronous path.
+    let mut fetch: Option<RelayFetch> = if relay_copy() { host.make_relay_fetch() } else { None };
+    RELAY_COPY_READY.store(fetch.as_ref().is_some_and(|f| f.queue.is_some()), Ordering::Release);
     loop {
         let next = {
             let mut line = line();
@@ -6218,6 +6223,7 @@ impl Host {
         land::spent(land::stat::GATHER, gathering);
         if fetch.is_none() {
             *fetch = self.make_relay_fetch();
+            RELAY_COPY_READY.store(fetch.as_ref().is_some_and(|f| f.queue.is_some()), Ordering::Release);
         }
         // The copy queue only for copies nothing in the air writes; a
         // submission sent meanwhile that writes one waits for the fetch
