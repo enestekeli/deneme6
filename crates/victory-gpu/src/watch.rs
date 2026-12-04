@@ -528,7 +528,8 @@ static MIRROR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 fn journal_mirror_on() -> bool {
     if cfg!(test) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOURNAL_MIRROR").is_some_and(|v| v == "1")
+    *ON.get_or_init(|| (std::env::var_os("VICTORY_JOURNAL_MIRROR").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_LOCK_FREE_WATCH").is_some_and(|v| v == "1"))
         && !port_journal() && std::env::var_os("VICTORY_AB").is_none())
 }
 fn mirror_slot(page: usize) -> &'static MirrorSlot {
@@ -1671,6 +1672,30 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+/// A shadow's conservative lower bound covers all pages of this range.
+/// Try the atomic journal mirror without acquiring any lock; a collision,
+/// missing page, unpublished block or writer epoch always falls back.
+pub(crate) fn nothing_new_min(start: usize, end: usize, min_taken: u64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if min_taken == 0 || start >= end { return false; }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if journal_mirror_on() && published(start, end) {
+        let seq = MIRROR_SEQ.load(SeqCst);
+        if seq & 1 == 0
+            && (first..last).all(|page| mirror_slot(page).get(page).is_some_and(|write| write <= min_taken))
+            && published(start, end)
+            && MIRROR_SEQ.load(SeqCst) == seq
+        {
+            return true;
+        }
+    }
+    // The minimum still avoids the per-shadow copied and range locks.
+    let known = published(start, end);
+    let j = journal();
+    if !known && !j.ahead.holds(first, last) { return false; }
+    j.notes.each(first, last, |_, write| write <= min_taken)
+}
+
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
