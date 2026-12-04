@@ -3570,7 +3570,8 @@ fn wait_late_sent() {
 }
 
 fn wait_late_slots() {
-    if PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, slots)| *slots) {
+    let pending_slots = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, slots)| *slots);
+    if pending_slots {
         // Previous group has descriptor writes outstanding. Do not let the
         // next producer prepare or overwrite any of those slots.
         wait_late_sent();
@@ -7267,7 +7268,7 @@ impl Host {
         let defer_slots = late && sync_heaps
             && std::env::var_os("VICTORY_OFF_LINE").is_some_and(|v| v == "1")
             && ordered_sender().is_some();
-        let mut own = if late {
+        let own = if late {
             let _p2_own_cs = crate::phase2_prof::span(crate::phase2_prof::t::SUB_OWN_CARD_STEPS);
             self.card_steps(runs, defer_slots)
         } else {
@@ -7594,7 +7595,7 @@ impl Host {
         }
         // When off-line slot writes are owned by the sender, it performs
         // make_waiting immediately after those writes.
-        let slots = own.as_mut().and_then(card_steps::Taken::take_slots);
+        let slots = own.as_ref().and_then(card_steps::Taken::take_slots);
         if slots.is_none() {
             let _p2_mw = crate::phase2_prof::span(crate::phase2_prof::t::SUB_MAKE_WAITING);
             crate::descriptor::make_waiting();
