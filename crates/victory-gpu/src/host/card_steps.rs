@@ -915,7 +915,7 @@ pub(super) struct Taken {
     own: Own,
     steps: Vec<(usize, Vec<u64>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
-    slots: Option<Slots>,
+    slots: Mutex<Option<Slots>>,
 }
 
 /// Owned slot writes; no guest pointers are dereferenced by the sender.
@@ -950,8 +950,8 @@ impl Slots {
 }
 
 impl Taken {
-    pub(super) fn take_slots(&mut self) -> Option<Slots> {
-        self.slots.take()
+    pub(super) fn take_slots(&self) -> Option<Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     pub(super) fn list(&self) -> &HostList {
@@ -1320,7 +1320,7 @@ impl Host {
             own,
             steps: taken_steps,
             copied,
-            slots,
+            slots: Mutex::new(slots),
         }))
     }
 
