@@ -1231,6 +1231,75 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     spent.end();
 }
 
+/// Begin the kernel write-watch pass beside the submission's first steps.
+pub(crate) fn first() -> bool {
+    // The unit-test gate is thread-local; keep test submissions on their
+    // original thread. The worker is only used by serialized runtime submits.
+    if cfg!(test) { return false; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+}
+
+pub(crate) struct AskedFirst(std::sync::mpsc::Receiver<()>);
+
+impl AskedFirst {
+    pub(crate) fn wait(self) {
+        if self.0.recv().is_err() {
+            crate::host::fail(format_args!("early write-watch worker stopped"));
+        }
+    }
+}
+
+/// A single reusable worker; no unbounded queue or thread per submission.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = (Vec<(usize, usize)>, std::sync::mpsc::Sender<()>);
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Job>>> = std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(1);
+        std::thread::Builder::new().name("victory-ask".into()).spawn(move || {
+            for (ranges, done) in rx {
+                // Do not continue after a panic partway through a kernel
+                // reset: dirty pages might have been reset but not noted.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges))).is_err() {
+                    crate::host::fail(format_args!("early write-watch worker panicked"));
+                }
+                let _ = done.send(());
+            }
+        }).ok().map(|_| tx)
+    });
+    let (done, receipt) = std::sync::mpsc::channel();
+    let job = (ranges, done);
+    let job = if let Some(worker) = worker {
+        match worker.send(job) {
+            Ok(()) => return AskedFirst(receipt),
+            Err(e) => e.0,
+        }
+    } else { job };
+    ask_once(&job.0);
+    let _ = job.1.send(());
+    AskedFirst(receipt)
+}
+
+/// Complete a standing early asking with ranges added by the card steps.
+/// Use the indexed Ahead coverage rather than scanning every held range.
+pub(crate) fn ask_more(ranges: &[(usize, usize)]) {
+    if !once() { return; }
+    let held = {
+        let j = journal();
+        j.kept.then(|| Ahead { ranges: j.ahead.ranges.clone(), most: j.ahead.most.clone() })
+    };
+    let Some(held) = held else {
+        ask_once(ranges);
+        return;
+    };
+    if ranges.iter().any(|&(start, end)| {
+        start < end && !published(start, end) && !refused_as_view(start, end)
+            && !held.holds(start / PAGE, end.div_ceil(PAGE))
+    }) {
+        ask_rest(ranges, false);
+    }
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
