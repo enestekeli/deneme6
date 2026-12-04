@@ -7181,6 +7181,28 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Begin the write-watch kernel pass before card-step planning.
+        // Only use early answers on a late path with no flights initially:
+        // copy-back or a synchronous sweep can otherwise change title bytes.
+        let asked_first = if late && crate::watch::first() && !flying() && sweep_async() {
+            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, address, len) = step
+                        && shadow.asked_ahead()
+                    {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = address.saturating_add(*len);
+                        let span = spans.entry(key).or_insert((*address, end));
+                        span.0 = span.0.min(*address);
+                        span.1 = span.1.max(end);
+                    }
+                }
+            }
+            Some(crate::watch::ask_first(spans.into_values().collect()))
+        } else {
+            None
+        };
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -7341,7 +7363,16 @@ impl Host {
             stage.next("submit: asking the write watch");
             {
                 let _p2_wask = crate::phase2_prof::span(crate::phase2_prof::t::SUB_WATCH_ASK);
-                crate::watch::ask_once(&ranges);
+                if let Some(first) = asked_first {
+                    first.wait();
+                    if behind {
+                        crate::watch::ask_once(&ranges);
+                    } else {
+                        crate::watch::ask_more(&ranges);
+                    }
+                } else {
+                    crate::watch::ask_once(&ranges);
+                }
             }
             #[cfg(feature = "diagnostics")]
             split.part(0);
