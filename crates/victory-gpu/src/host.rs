@@ -866,19 +866,20 @@ fn sweep_async() -> bool {
 /// Wakes the background sweep thread without blocking the submitting thread.
 fn schedule_sweep_async() {
     static WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
-    let pair = WAKE.get_or_init(|| {
-        let pair = (Mutex::new(false), std::sync::Condvar::new());
-        let _ = std::thread::Builder::new()
+    static WORKER: OnceLock<bool> = OnceLock::new();
+    // Publish the pair before starting the worker. Previously the worker
+    // could run inside WAKE's initializer, see None and exit forever.
+    let pair = WAKE.get_or_init(|| (Mutex::new(false), std::sync::Condvar::new()));
+    let started = *WORKER.get_or_init(|| {
+        match std::thread::Builder::new()
             .name("victory-sweep".into())
-            .spawn(|| {
+            .spawn(move || {
                 use windows_sys::Win32::System::Threading::{
                     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                let Some((lock, cv)) = WAKE.get() else {
-                    return;
-                };
+                let (lock, cv) = pair;
                 loop {
                     let mut due = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*due {
@@ -888,9 +889,17 @@ fn schedule_sweep_async() {
                     drop(due);
                     let _ = std::panic::catch_unwind(sweep);
                 }
-            });
-        pair
+            }) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "background sweep worker could not start");
+                false
+            }
+        }
     });
+    if !started {
+        return;
+    }
     if let Ok(mut due) = pair.0.try_lock() {
         *due = true;
         pair.1.notify_one();
@@ -4313,6 +4322,7 @@ fn land() {
 /// value while the submitting thread waits for that thread would never
 /// see it.
 fn late_helper() {
+    relay_priority();
     crate::cores::keep_on_fast_cores("victory-late-wait");
     let Some(host) = host() else {
         return;
@@ -4459,7 +4469,20 @@ struct RelayFetch {
 /// the card, or for a flight. It takes neither the submission lock nor
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues hold are left to [`late_helper`].
+fn relay_priority() {
+    // Adapted from xmem #369. Separate switch for A/B on a 6-core host.
+    if std::env::var_os("VICTORY_RELAY_PRIORITY").is_some_and(|v| v == "1") {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: changes the calling thread only.
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
+        tracing::info!(ok, "relay/late helper priority requested");
+    }
+}
+
 fn relay_worker() {
+    relay_priority();
     crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
         return;
