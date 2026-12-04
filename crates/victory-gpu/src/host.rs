@@ -3049,6 +3049,17 @@ impl CardPlan {
 }
 
 /// What a submission does for copies in the card's memory.
+// Owned snapshot of preparation for the future ordered sender. For now
+// card_before and card_record execute consecutively under the same locks.
+struct CardTake {
+    declared: Vec<Declared>,
+    looked: Vec<crate::picked::Range>,
+    sent_as: u64,
+    dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    own: Option<send::Own>,
+}
+
 struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
@@ -5597,8 +5608,8 @@ impl Host {
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        let looked: Vec<crate::picked::Range> =
+            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_QUEUE_ORDER, &QUEUE_ORDER));
@@ -5642,9 +5653,6 @@ impl Host {
             let copies = declared.iter().map(|d| d.0.id()).chain(looked.iter().map(|l| l.0.id())).chain(dirty.iter().map(|d| d.0.id()));
             fetchguard::writing(&self.queue, copies.collect())
         });
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
-        let mut looks = None;
-        let mut up = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() {
@@ -5654,6 +5662,27 @@ impl Host {
             None
         };
         taking.end();
+        let take = CardTake { declared, looked, sent_as, dirty, whole, own };
+        self.card_record(take, work, order, writes, flown)
+    }
+
+    /// Record the already captured card upload and compare plan. This is
+    /// intentionally synchronous in this commit: fetchguard can put a fetch
+    /// on the drawing queue, so moving it to a sender before fixing that
+    /// queue-order dependency is unsafe on this Windows fork.
+    fn card_record(
+        &self,
+        take: CardTake,
+        work: &mut CardWork,
+        order: Option<std::sync::MutexGuard<'_, u64>>,
+        writes: Option<fetchguard::Writes>,
+        flown: bool,
+    ) -> Option<CardPlan> {
+        use std::sync::Arc;
+        let CardTake { declared, looked, sent_as, dirty, whole, own } = take;
+        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut looks = None;
+        let mut up = None;
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5835,7 +5864,7 @@ impl Host {
                 }
             }
         }
-        for (shadow, from, len) in looked {
+        for (shadow, from, len) in &looked {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
