@@ -3030,10 +3030,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
-    if !came.is_empty() {
+    // xmem #334: bound exclusive lock holds during large remaps.
+    // Keep opt-in until concurrent fault/remap tests pass on Windows.
+    static CHUNKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let chunked = *CHUNKED.get_or_init(|| std::env::var_os("VICTORY_GUARD_CHUNKED").is_some_and(|v| v == "1"));
+    let per_hold = if chunked { 256 } else { came.len().max(1) };
+    for part in came.chunks(per_hold) {
         // (Changes no block's protection: the sets of what is where.)
         let mut g = guards_timed();
-        for &(block, view) in came {
+        for &(block, view) in part {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
