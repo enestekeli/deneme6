@@ -1,5 +1,5 @@
 //! Bounded, ordered CPU handoff primitive for the future D3D12 sender.
-//! Compiled in tests only until queue/fence ownership is integrated.
+//! Shared by CPU-only tests and the optional ordered final-group sender.
 //! A receipt means the worker finished its CPU send operation, NOT that
 //! the GPU has completed the commands. A rejected job is never executed.
 //! The caller must drain earlier receipts before executing any fallback.
@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 #[derive(Debug, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     Send(String),
     Panicked,
     Stopped,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Rejected<T> {
+pub(crate) enum Rejected<T> {
     Full(T),
     TooLarge(T),
     Closed(T),
@@ -46,26 +46,26 @@ struct Job<T> {
     done: mpsc::Sender<Result<(), Failure>>,
 }
 
-struct Receipt(mpsc::Receiver<Result<(), Failure>>);
+pub(crate) struct Receipt(mpsc::Receiver<Result<(), Failure>>);
 
 impl Receipt {
-    fn wait(self) -> Result<(), Failure> {
+    pub(crate) fn wait(self) -> Result<(), Failure> {
         self.0.recv().unwrap_or(Err(Failure::Stopped))
     }
 }
 
 /// One producer, one worker. Both limits include the job being executed.
 /// Bytes refer to the owned CPU handoff payload, not GPU-resident memory.
-struct Handoff<T> {
+pub(crate) struct Handoff<T> {
     tx: mpsc::SyncSender<Job<T>>,
     budget: Arc<Mutex<Budget>>,
     max_jobs: usize,
     max_bytes: u64,
-    worker: JoinHandle<()>,
+    _worker: JoinHandle<()>,
 }
 
 impl<T: Send + 'static> Handoff<T> {
-    fn new(
+    pub(crate) fn new(
         max_jobs: usize,
         max_bytes: u64,
         mut run: impl FnMut(T) -> Result<(), String> + Send + 'static,
@@ -97,10 +97,10 @@ impl<T: Send + 'static> Handoff<T> {
                 }
             }
         })?;
-        Ok(Self { tx, budget, max_jobs, max_bytes, worker })
+        Ok(Self { tx, budget, max_jobs, max_bytes, _worker: worker })
     }
 
-    fn try_push(&mut self, payload: T, bytes: u64) -> Result<Receipt, Rejected<T>> {
+    pub(crate) fn try_push(&mut self, payload: T, bytes: u64) -> Result<Receipt, Rejected<T>> {
         let reservation = {
             let mut budget = self.budget.lock().unwrap_or_else(|e| e.into_inner());
             if budget.failed {
@@ -126,9 +126,10 @@ impl<T: Send + 'static> Handoff<T> {
 
     /// Drain accepted jobs and join. The eventual GPU integration must not
     /// call this while holding a lock or fence dependency the worker needs.
+    #[cfg(test)]
     fn shutdown(self) -> thread::Result<()> {
         drop(self.tx);
-        self.worker.join()
+        self._worker.join()
     }
 }
 
