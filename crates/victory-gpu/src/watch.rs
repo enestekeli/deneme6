@@ -3201,6 +3201,12 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
     let mut all = true;
+    // xmem #428: elsewhere omits pages above MANY_VIEWS. They cannot
+    // be clean while any of their other mappings remains writable.
+    for page in crate::inplace::shown_in_many_views(from * BLOCK, to * BLOCK) {
+        all = false;
+        g.clean.remove(page / BLOCK);
+    }
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
@@ -5492,6 +5498,8 @@ mod tests {
             crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert!(!guards().clean.contains(one / BLOCK), "many-view block must not be clean");
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]), "uncovered aliases must be checked again");
         assert!(writable(two), "another view of it is left alone");
         // SAFETY: the guarded view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
