@@ -233,6 +233,7 @@ struct Api {
     query: CallFn,
     dispatch: CallFn,
     legacy_providers: Option<Providers>,
+    ml_providers: Option<Providers>,
 }
 
 #[derive(Clone, Copy)]
@@ -242,6 +243,8 @@ struct Providers {
 }
 
 static API: OnceLock<Api> = OnceLock::new();
+// Selected native provider pair, not the user's requested version.
+static SELECTED_VERSION: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether frame generation is actively doubling frames on the presenter right now.
@@ -262,11 +265,7 @@ pub(crate) fn hud_status() -> (u8, u64) {
 /// For the F3 overlay: the frame generation loaded (3 analytical, 4 ML), 0
 /// when none is.
 pub(crate) fn loaded_version() -> u8 {
-    match api() {
-        Some(api) if api.legacy_providers.is_none() => 4,
-        Some(_) => 3,
-        None => 0,
-    }
+    SELECTED_VERSION.load(Ordering::Acquire) as u8
 }
 
 fn provider_version_key(name: &[u8]) -> [u32; 3] {
@@ -343,26 +342,26 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
     };
     // SAFETY: the API's query export, with its signature.
     let query = unsafe { std::mem::transmute::<*const c_void, CallFn>(find(c"ffxQuery")?) };
-    let legacy_providers = if ml {
-        // ML frame generation is the driver's, for some GPUs only (RX 9000): the DLL loads on
-        // any, and without this check an RX 7000 found out only when the swap chain was made,
-        // then ran with frame generation waiting for good. Refused here, the caller falls back
-        // to Frame Generation 3.
+    // Retain the analytical pair even when ML is selected, so a clean
+    // ML proxy refusal can fall back without loading the DLL a second time.
+    let legacy_providers = find_provider(query, CREATE, null_mut(), b"3.")
+        .zip(find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."))
+        .map(|(generator, swapchain)| Providers { generator, swapchain });
+    let ml_providers = if ml {
         let device = crate::host::host().map(|h| h.device.as_raw()).unwrap_or(null_mut());
-        if device.is_null()
-            || find_provider(query, CREATE, device, b"4.0.2").is_none()
-            || find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0").is_none()
-        {
-            return Err("the GPU's driver does not offer ML frame generation (4.0.2 generator, 4.0.0 proxy)".into());
+        if device.is_null() { None } else {
+            find_provider(query, CREATE, device, b"4.0.2")
+                .zip(find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0"))
+                .map(|(generator, swapchain)| Providers { generator, swapchain })
         }
-        None
+    } else { None };
+    let selected = if ml_providers.is_some() { 4 } else if legacy_providers.is_some() {
+        if ml {
+            tracing::warn!("native ML generator/proxy pair unavailable; selecting analytical FG3");
+        }
+        3
     } else {
-        Some(Providers {
-            generator: find_provider(query, CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 provider")?,
-            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 swap chain provider")?,
-        })
+        return Err("no compatible native frame-generation provider pair".into());
     };
     // SAFETY: the API's exports, with their signatures.
     let api = unsafe {
@@ -373,9 +372,12 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
             query,
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
             legacy_providers,
+            ml_providers,
         }
     };
-    let _ = API.set(api);
+    API.set(api).map_err(|_| "frame-generation API already initialized".to_string())?;
+    SELECTED_VERSION.store(selected, Ordering::Release);
+    tracing::info!(requested_ml = ml, selected, "FidelityFX native frame-generation provider");
     Ok(path.display().to_string())
 }
 
@@ -389,7 +391,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn ml_enabled() -> bool {
-    api().is_some_and(|api| api.legacy_providers.is_none())
+    loaded_version() == 4
 }
 
 /// What frame generation needs of an upscaled frame (see
@@ -514,6 +516,7 @@ const HUDLESS_SLOTS: usize = 3;
 pub(crate) struct Presentation {
     api: &'static Api,
     generator_provider: u64,
+    ml: bool,
     proxy: Context,
     generator: Option<Box<Generator>>,
     key: Option<([u32; 2], [u32; 2], u32)>,
@@ -558,18 +561,40 @@ impl Presentation {
             tracing::warn!(format = desc.Format.0, "FidelityFX frame generation: only an RGBA8 swap chain; presenting without it");
             return None;
         }
-        let providers = if let Some(legacy) = api.legacy_providers {
-            legacy
-        } else {
-            let (Some(generator), Some(swapchain)) = (
-                find_provider(api.query, CREATE, device.as_raw(), b"4.0.2"),
-                find_provider(api.query, SWAPCHAIN_CREATE, device.as_raw(), b"4.0.0"),
-            ) else {
-                tracing::warn!("FidelityFX frame generation: the GPU did not offer the 4.0.2 generator and 4.0.0 proxy; off");
-                return None;
-            };
-            Providers { generator, swapchain }
-        };
+        let try_ml = loaded_version() == 4;
+        if try_ml && let Some(providers) = api.ml_providers {
+            match Self::create_provider(api, factory, device, queue, hwnd, desc, providers, true) {
+                Ok(result) => return Some(result),
+                Err(true) => {
+                    // An output object may already exist: do not create a
+                    // second proxy for this window in the same attempt.
+                    return None;
+                }
+                Err(false) => tracing::warn!("native ML proxy refused; trying analytical FG3"),
+            }
+        }
+        let providers = api.legacy_providers?;
+        match Self::create_provider(api, factory, device, queue, hwnd, desc, providers, false) {
+            Ok(result) => {
+                SELECTED_VERSION.store(3, Ordering::Release);
+                Some(result)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Error true means a proxy/output was made (or its ownership is
+    /// uncertain); never attempt a second provider on that window here.
+    fn create_provider(
+        api: &'static Api,
+        factory: &IDXGIFactory2,
+        _device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+        providers: Providers,
+        ml: bool,
+    ) -> Result<(IDXGISwapChain3, Self), bool> {
         let mut version = Version { header: header(SWAPCHAIN_VERSION), version: 4 << 22 };
         let mut provider = ProviderOverride {
             header: Header { kind: OVERRIDE_VERSION, next: &mut version.header },
@@ -585,26 +610,31 @@ impl Presentation {
             factory: factory.as_raw(),
             queue: queue.as_raw(),
         };
-        let proxy = Context::create(api, &mut args.header)
-            .inspect_err(|code| tracing::warn!(code, "FidelityFX frame generation: no proxy swap chain; presenting without it"))
-            .ok()?;
+        let proxy = match Context::create(api, &mut args.header) {
+            Ok(proxy) => proxy,
+            Err(code) => {
+                tracing::warn!(code, ml, "FidelityFX frame generation: proxy creation refused");
+                return Err(!output.is_null());
+            }
+        };
         if output.is_null() {
-            return None;
+            return Err(true);
         }
         // SAFETY: the SDK returned an owned IDXGISwapChain4 reference.
-        let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
+        let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().map_err(|_| true)?;
         let (proxy_id, proxy_provider) = proxy.provider();
-        let expected = if api.legacy_providers.is_none() { proxy_provider == "4.0.0" } else { proxy_provider.starts_with("3.") };
+        let expected = if ml { proxy_provider == "4.0.0" } else { proxy_provider.starts_with("3.") };
         if proxy_id != providers.swapchain || !expected {
             tracing::warn!(provider = proxy_provider, proxy_id, requested = providers.swapchain, "FidelityFX frame generation: unexpected proxy provider; off");
-            return None;
+            return Err(true);
         }
         tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
-        Some((
+        Ok((
             swap_chain,
             Self {
                 api,
                 generator_provider: providers.generator,
+                ml,
                 proxy,
                 generator: None,
                 key: None,
@@ -790,14 +820,14 @@ impl Presentation {
             self.disable(chain);
             return false;
         }
-        if ml_enabled() {
+        if self.ml {
             camera::clear();
         }
         let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
             self.disable(chain);
             return false;
         };
-        let pose = if ml_enabled() {
+        let pose = if self.ml {
             if self.missing_camera_warning.observe(input.pose.is_some()) {
                 tracing::warn!(
                     upscales = camera::WARNING_AFTER_UPSCALES,
@@ -903,7 +933,7 @@ impl Presentation {
                 motion_scale = ?input.frame.motion_scale,
                 frame_time_ms = input.frame.frame_time_ms,
                 flags = format_args!("{flags:#x}"),
-                camera_pose = ml_enabled(),
+                camera_pose = self.ml,
                 "FidelityFX frame generation: inputs dispatched"
             );
         }
@@ -935,7 +965,7 @@ impl Presentation {
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
                 let (provider_id, provider) = context.provider();
-                let expected = if ml_enabled() { provider == "4.0.2" } else { provider.starts_with("3.") };
+                let expected = if self.ml { provider == "4.0.2" } else { provider.starts_with("3.") };
                 if expected && provider_id == self.generator_provider {
                     tracing::info!(provider, ?screen, ?render, "FidelityFX frame generation: generator for the upscaled frames");
                     self.generator = Some(Box::new(Generator { context, generated: AtomicU64::new(0), error: AtomicU32::new(0) }));
