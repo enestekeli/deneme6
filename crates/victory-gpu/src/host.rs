@@ -5527,9 +5527,14 @@ impl Host {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
+        let next = state.0 + 1;
+        // SAFETY: our queue and the clock's fence. Never publish a target
+        // that failed to enter the queue: the clock thread could wait forever.
+        if let Err(e) = unsafe { self.queue.Signal(&clock.fence, next) } {
+            tracing::warn!(error = %e, "card clock signal not queued");
+            return;
+        }
+        state.0 = next;
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -6249,8 +6254,8 @@ impl Host {
                 let after = *order;
                 let ahead = DRAW_SENT_FENCE.load(Ordering::Relaxed);
                 self.queue.Signal(&fence, sent)?;
-                drop(order);
                 self.card_sent();
+                drop(order);
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
@@ -7453,8 +7458,11 @@ impl Host {
                     }
                     self.queue.Signal(&self.fence, *submitted)
                 };
-                if order.is_some() && result.is_ok() {
-                    DRAW_SENT_FENCE.store(*submitted, Ordering::Relaxed);
+                if result.is_ok() {
+                    if order.is_some() {
+                        DRAW_SENT_FENCE.store(*submitted, Ordering::Relaxed);
+                    }
+                    self.card_sent();
                 }
                 drop(order);
                 result
@@ -7462,7 +7470,6 @@ impl Host {
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -7516,12 +7523,17 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                let order = relay().then(|| crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_QUEUE_ORDER, &QUEUE_ORDER));
                 self.queue.ExecuteCommandLists(group);
-                self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                if signalled.is_ok() {
+                    if order.is_some() {
+                        DRAW_SENT_FENCE.store(*submitted, Ordering::Relaxed);
+                    }
+                    self.card_sent();
+                }
+                drop(order);
+                let waited = signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
