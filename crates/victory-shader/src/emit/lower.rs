@@ -372,6 +372,8 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
+    /// Compute blocks reached by all lanes, for opt-in quad derivatives.
+    sample_grad_blocks: Vec<bool>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -450,6 +452,28 @@ struct Lower<'a> {
     trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+}
+
+// Adapted from Foxhound PR #591 (GPL-3.0). Opt-in on this older Windows fork.
+fn sample_grad_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_GRAD").is_some_and(|v| v == "1"))
+}
+
+fn whole_sample_quads(threads: [u32; 3]) -> bool {
+    let group = threads.iter().product::<u32>();
+    group >= 4 && group.is_multiple_of(4)
+}
+
+#[cfg(test)]
+#[test]
+fn compute_sample_requires_whole_quads() {
+    for threads in [[4, 1, 1], [2, 2, 1], [64, 1, 1]] {
+        assert!(whole_sample_quads(threads));
+    }
+    for threads in [[1, 1, 1], [6, 1, 1], [0, 1, 1]] {
+        assert!(!whole_sample_quads(threads));
+    }
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2271,6 +2295,13 @@ impl<'a> Lower<'a> {
             writes_uavs,
             src0: None,
             console_lanes,
+            sample_grad_blocks: if sample_grad_on() && x.native.stage == HwStage::Cs
+                && insts().any(|i| i.name().starts_with("image_sample"))
+            {
+                all_lane_blocks(x.st).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -5520,6 +5551,31 @@ impl<'a> Lower<'a> {
             111,
             &[],
         )
+    }
+
+    /// Explicit gradients from adjacent lanes of whole compute quads.
+    /// Keep level zero in divergent blocks and unsupported stages.
+    fn sample_gradients(&mut self, cs: &[V], n: usize) -> Option<Vec<V>> {
+        if self.s.pixel || self.s.mesh.is_some() || self.partial_active.is_some()
+            || !whole_sample_quads(self.s.threads?)
+            || !self.sample_grad_blocks.get(self.cur_ir).copied().unwrap_or(false)
+            || !(1..=3).contains(&n)
+        {
+            return None;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let f = self.s.t.f32;
+        let undef = self.s.m.undef(f);
+        let mut g = vec![undef; 6];
+        for axis in 0..2 {
+            for (k, &coord) in cs.iter().take(n).enumerate() {
+                let kind = self.s.m.i8(axis as u8);
+                let across = self.s.op(c, "quadOp.f32", Attr::NoUnwind, f, 123, &[coord, kind]);
+                g[axis * 3 + k] = self.s.m.bin(c, Bin::Sub, across, coord);
+            }
+        }
+        Some(g)
     }
 
     /// `x` of lane `src` (in this lane's quad) through quad reads, whose
@@ -12269,8 +12325,18 @@ impl<'a> Lower<'a> {
                 // shows the wrong mip.
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    // Keep the legacy path for programmable offsets and cube
+                    // seams until the RDNA3 gradient path is validated.
+                    if let Some(g) = (!offset_word && kind != 5)
+                        .then(|| self.sample_gradients(&cs, spatial)).flatten()
+                    {
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                    } else {
+                        args.push(self.s.m.f32(0));
+                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    }
                 }
                 60 => {
                     if offset_word {

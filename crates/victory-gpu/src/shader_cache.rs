@@ -150,6 +150,10 @@ fn build() -> [u8; BUILD_LEN] {
         if std::env::var_os("VICTORY_CONSTANT_TRIPS").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"\0VICTORY_CONSTANT_TRIPS=1\0");
         }
+        // Opt-in gradient translation gets its own cache namespace; off retains the old key.
+        if std::env::var_os("VICTORY_SAMPLE_GRAD").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"\0VICTORY_SAMPLE_GRAD=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
