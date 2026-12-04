@@ -118,30 +118,25 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept: 128 MiB on tight-RAM hosts (enough for two
-/// 64 MiB in-flight upload buffers without per-frame CreateCommittedResource
-/// thrashing), 768 MiB otherwise, or 256 MiB of the card's memory with
-/// [`on_card`]. `VICTORY_SEND_SPARE_MB` overrides it (`0`: none kept; `auto`
-/// or unset uses the scaled default).
+/// Spare (not in-flight) upload memory: 256 MiB on limited-RAM hosts or
+/// for card memory, 768 MiB otherwise. VICTORY_SEND_SPARE_MB overrides
+/// the normal ceiling. Critical pressure always wins.
 fn kept() -> u64 {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| crate::residency::env_override_u64("VICTORY_SEND_SPARE_MB"));
-    match asked {
+    kept_for(asked, on_card(), crate::residency::limited_host_ram())
+}
+
+fn kept_for(asked_mb: Option<u64>, card: bool, limited: bool) -> u64 {
+    match asked_mb {
         Some(mb) => mb.saturating_mul(1 << 20),
-        None if on_card() => 256 << 20,
-        None if crate::residency::limited_host_ram() => 256 << 20,
+        None if card || limited => 256 << 20,
         None => 768 << 20,
     }
 }
 
-/// [`kept`] for a limit asked in MiB and [`on_card`].
-#[cfg(test)]
-fn kept_for(asked_mb: Option<u64>, card: bool) -> u64 {
-    match asked_mb {
-        Some(mb) => mb.saturating_mul(1 << 20),
-        None if card => 256 << 20,
-        None => 768 << 20,
-    }
+fn return_limit(normal: u64, critical: bool) -> u64 {
+    if critical { 0 } else { normal }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -205,7 +200,9 @@ fn trim_to<T>(spare: &mut Vec<T>, limit: u64, size: impl Fn(&T) -> u64) -> Vec<T
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let limit = kept();
+    // Do not refill the spare pool while a critical trim is in effect.
+    // Live in-flight buffers still retire normally; only spare memory goes.
+    let limit = return_limit(kept(), crate::residency::critical_commit());
     let dropped = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.push(memory);
@@ -518,16 +515,30 @@ impl Own {
 mod tests {
     use super::*;
 
-    /// Unset, as before: 768 MiB, 256 MiB in the card's memory. An asked
-    /// limit wins.
     #[test]
-    fn kept_is_as_before_unless_asked() {
-        assert_eq!(kept_for(None, false), 768 << 20);
-        assert_eq!(kept_for(None, true), 256 << 20);
+    fn kept_covers_limited_ram_and_explicit_override() {
+        assert_eq!(kept_for(None, false, false), 768 << 20);
+        assert_eq!(kept_for(None, true, false), 256 << 20);
+        assert_eq!(kept_for(None, false, true), 256 << 20);
+        assert_eq!(kept_for(None, true, true), 256 << 20);
         for card in [false, true] {
-            assert_eq!(kept_for(Some(64), card), 64 << 20);
-            assert_eq!(kept_for(Some(0), card), 0);
+            for limited in [false, true] {
+                assert_eq!(kept_for(Some(64), card, limited), 64 << 20);
+                assert_eq!(kept_for(Some(0), card, limited), 0);
+            }
         }
+        assert_eq!(kept_for(Some(u64::MAX), false, false), u64::MAX);
+    }
+
+    #[test]
+    fn critical_return_never_repopulates_spare_pool() {
+        assert_eq!(return_limit(256 << 20, false), 256 << 20);
+        assert_eq!(return_limit(256 << 20, true), 0);
+        let mut spare = vec![64u64, 32, 16];
+        spare.push(8);
+        let dropped = trim_to(&mut spare, return_limit(256, true), |n| *n);
+        assert!(spare.is_empty());
+        assert_eq!(dropped.iter().sum::<u64>(), 120);
     }
 
     #[test]
