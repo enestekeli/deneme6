@@ -934,6 +934,7 @@ fn sweep() {
         s_budget > 0 && u128::from(s_used) * 100 >= u128::from(s_budget) * 70
     });
     let host_pressure = crate::residency::refresh() || shared_pressure;
+    send::trim_idle();
     if host_pressure {
         // Preserve reusable list uploads under soft pressure; emergency reclaim still clears them.
         if crate::residency::critical_commit() { trim_spare_chunks(); }
