@@ -110,6 +110,7 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    idle_since: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -154,6 +155,16 @@ fn on_card() -> bool {
 static ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DIRECT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Experimental smaller minimum; keep the existing 1 MiB baseline.
+fn minimum_send_size() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| if std::env::var_os("VICTORY_SEND_SMALL").is_some_and(|v| v == "1") { 64 << 10 } else { 1 << 20 })
+}
+
+fn idle_expired(now: u64, since: u64, age: u64) -> bool {
+    now.saturating_sub(since) >= age
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,7 +177,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame. At least 1 MiB (it was
     // 8: a submission sends ~0.4 MB on average, and every one in the air
     // held 8 MiB of shared memory, 434 of them = 3.4 GB in run t-trust3).
-    let size = size.max(1 << 20).next_power_of_two();
+    let size = size.max(minimum_send_size()).checked_next_power_of_two()?;
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -178,6 +189,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        idle_since: 0,
     })
 }
 
@@ -199,7 +211,8 @@ fn trim_to<T>(spare: &mut Vec<T>, limit: u64, size: impl Fn(&T) -> u64) -> Vec<T
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    memory.idle_since = crate::host::now_ms();
     // Do not refill the spare pool while a critical trim is in effect.
     // Live in-flight buffers still retire normally; only spare memory goes.
     let limit = return_limit(kept(), crate::residency::critical_commit());
@@ -224,6 +237,26 @@ pub(super) fn trim() {
             trim_to(&mut spare, limit, |m| m.size)
         }
     };
+    drop(dropped);
+}
+
+/// Periodically release only already-retired upload buffers that have
+/// been idle for at least 10 s. Driver releases stay outside SPARE.
+pub(super) fn trim_idle() {
+    if !std::env::var_os("VICTORY_SEND_SMALL").is_some_and(|v| v == "1") { return; }
+    let now = crate::host::now_ms();
+    let mut dropped = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < spare.len() {
+            if idle_expired(now, spare[i].idle_since, 10_000) {
+                dropped.push(spare.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
     drop(dropped);
 }
 
@@ -514,6 +547,13 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_expiry_never_uses_wrapping_time() {
+        assert!(!idle_expired(9_999, 0, 10_000));
+        assert!(idle_expired(10_000, 0, 10_000));
+        assert!(!idle_expired(10, 20, 10_000));
+    }
 
     #[test]
     fn kept_covers_limited_ram_and_explicit_override() {
