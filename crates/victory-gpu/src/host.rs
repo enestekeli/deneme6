@@ -10919,6 +10919,10 @@ impl Host {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        if let Some((buffer, data)) = crate::pool::small::buffer(&self.device, crate::pool::small::UPLOAD, size) {
+            if crate::tally::on() { crate::tally::made(&buffer, size, at); }
+            return Some((buffer, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -12252,6 +12256,10 @@ impl Host {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        if let Some((buffer, data)) = crate::pool::small::buffer(&self.device, crate::pool::small::SHARED, size) {
+            if crate::tally::on() { crate::tally::made(&buffer, size, at); }
+            return Some((buffer, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,

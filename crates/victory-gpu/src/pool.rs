@@ -28,6 +28,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+pub(crate) mod small;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -73,6 +74,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         let staging_limit = staging_spares(limit, host_pressure, critical);
         pool.reclaim(tick, staging_limit, true);
     }
+    if small::on() { small::room(tick, if host_pressure || critical { 0 } else { small::KEPT }); }
 }
 
 // Empty, fully rested blocks only: never release a live or resting piece.
@@ -482,7 +484,8 @@ pub(crate) fn texture_room() -> u64 {
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let small = small::blocks_bytes().iter().sum::<u64>() >> 20;
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20) + small]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
