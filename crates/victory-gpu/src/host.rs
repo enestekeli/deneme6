@@ -3534,6 +3534,11 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 
+/// Highest late-flight fence actually queued on the drawing queue. Reads
+/// and writes are ordered with QUEUE_ORDER, not with LINE publication.
+/// Keep the two counters separate: an upload ordinal is not a fence.
+static DRAW_SENT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
@@ -4530,6 +4535,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    drop(line);
+                    fail(format_args!("the relay fence reports device removal; refusing to retire uncompleted flights"));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -6185,17 +6194,14 @@ impl Host {
         let ((allocator, list), fence, event, sent) = (list, f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
         let _p2_fw = crate::phase2_prof::span(crate::phase2_prof::t::RL_FETCH_WAIT);
-        // The flights the fetch runs behind: those in the line by now have
-        // been given to the queue. On the copy queue, those landed here.
-        let ahead = match copy_queue {
-            Some(_) => 0,
-            None => line().target,
-        };
+        // The fence watermark for a drawing-queue fetch is sampled under
+        // the same queue-order lock as ExecuteCommandLists below. LINE
+        // may lag actual queue submission; a future split can lead it.
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
         let ran = unsafe {
-            (|| -> windows::core::Result<u64> {
+            (|| -> windows::core::Result<(u64, u64)> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
@@ -6213,26 +6219,27 @@ impl Host {
                     let _card = crate::timeline::card_wait(None);
                     WaitForSingleObject(event, INFINITE);
                     fetchguard::fetched(sent);
-                    return Ok(behind);
+                    return Ok((behind, 0));
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
+                let ahead = DRAW_SENT_FENCE.load(Ordering::Relaxed);
+                self.queue.Signal(&fence, sent)?;
                 drop(order);
                 self.card_sent();
-                self.queue.Signal(&fence, sent)?;
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
                 WaitForSingleObject(event, INFINITE);
-                Ok(after)
+                Ok((after, ahead))
             })()
         };
-        let after = match ran {
-            Ok(after) => after,
+        let (after, ahead) = match ran {
+            Ok(result) => result,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
         let us = waiting.elapsed().as_micros() as u64;
@@ -7408,7 +7415,10 @@ impl Host {
             // SAFETY: closed lists; the fence is ours.
             let signalled = {
                 let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
-                unsafe {
+                // A fallback fetch cannot split this ordered group or
+                // observe its fence before the signal is actually queued.
+                let order = relay().then(|| crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_QUEUE_ORDER, &QUEUE_ORDER));
+                let result = unsafe {
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
                         crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
@@ -7416,7 +7426,12 @@ impl Host {
                         from = to;
                     }
                     self.queue.Signal(&self.fence, *submitted)
+                };
+                if order.is_some() && result.is_ok() {
+                    DRAW_SENT_FENCE.store(*submitted, Ordering::Relaxed);
                 }
+                drop(order);
+                result
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]

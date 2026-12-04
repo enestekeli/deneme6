@@ -19,7 +19,7 @@ Branch base: 5671fc5406e965b1a6971faf67e37a022fb2f1f5. No measured gain claimed.
 The card upload snapshot and record stages are separated in source, but deliberately run consecutively under the existing locks. The upstream handoff is not yet enabled. Our fork differs from Foxhound: fetchguard::may_copy falls back to the drawing queue on overlapping in-flight writers. A published-but-unsent flight would invalidate the assumption that line.target is already on the drawing queue. A naive port can deadlock if a sender waits for a landing whose fallback fetch depends on that sender.
 
 Required before enabling:
-- Establish distinct published and actually signalled fence watermarks; never infer queue submission from line.target.
+- Done in the synchronous path: track DRAW_SENT_FENCE under QUEUE_ORDER, use it for drawing-queue fetches, and keep fetch/late-flight signals ordered with their command groups. The asynchronous publication path still needs implementation and dedicated ordering tests.
 - Keep CPU upload bytes owned per handoff, including fallback allocation failures. Do not read later CPU shadow bytes in the sender.
 - Resolve drawing-queue fetch fallback while preserving cross-queue hazard protection. No concurrent overlapping reads/writes.
 - Serialize all drawing-queue calls, including internal sync, present, fetch fallback, upload queue waits, stamps and signalling.
