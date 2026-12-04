@@ -88,6 +88,13 @@ fn warm_bad_fingerprint_override_again_and_help() {
         "{out_default}"
     );
 
+    // A refusal gets one retry; only the second refusal suppresses it
+    // for the current fingerprint. It must never enter the crash blacklist.
+    let out_retry = run_warm(root.path(), &cache, &[], &[]);
+    assert!(
+        out_retry.contains(&format!("4 pipelines known, 0 made before ({fp_base}), 2 bad; 2 to make")),
+        "{out_retry}"
+    );
     let out_repeat = run_warm(root.path(), &cache, &[], &[]);
     assert!(
         out_repeat.contains(&format!("4 pipelines known, 0 made before ({fp_base}), 4 bad; 0 to make")),
@@ -120,7 +127,11 @@ fn warm_bad_fingerprint_override_again_and_help() {
     let done = fs::read_to_string(pipelines.join("warm-done-v2.txt")).unwrap();
     assert!(done.is_empty(), "{done}");
     let bad = fs::read_to_string(pipelines.join("warm-bad.txt")).unwrap();
+    assert!(bad.contains(&fp_entry), "{bad}");
+    assert!(!bad.contains("no host pipeline"), "{bad}");
+    let refused = fs::read_to_string(pipelines.join("warm-refused.txt")).unwrap();
     for key in [&k_fp_bad, &k_fresh, &k_other] {
-        assert!(bad.lines().any(|line| line.starts_with(key.as_str()) && line.contains(&format!("fp={fp_new}")) && line.contains("no host pipeline")), "{bad}");
+        assert_eq!(refused.lines().filter(|line| *line == format!("{fp_new} {key}")).count(), 1, "{refused}");
     }
+    assert_eq!(refused.lines().filter(|line| *line == format!("{fp_base} {k_other}")).count(), 3, "{refused}");
 }

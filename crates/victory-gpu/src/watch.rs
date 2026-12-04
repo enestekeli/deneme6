@@ -1613,7 +1613,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| last.checked_sub(base).and_then(|to| copied.get(from..to))) else {
         return false;
     };
-    if ranged == 0 && taken.iter().any(|&at| at == 0) { return false; }
+    if ranged == 0 && taken.contains(&0) { return false; }
     if known && let Some(clean) = mirror_clean(start, end, first, taken, ranged) { return clean; }
     let j = journal();
     if !known && !j.ahead.holds(first, last) { return false; }
