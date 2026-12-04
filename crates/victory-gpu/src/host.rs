@@ -3540,9 +3540,9 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// Keep the two counters separate: an upload ordinal is not a fence.
 static DRAW_SENT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// First Windows SUBMIT_SPLIT stage: send an already-recorded command
-/// group on a separate thread while the producer gathers flight metadata.
-/// No flight is published until its send receipt succeeds.
+/// A closed command group. The producer publishes its complete hazard
+/// metadata before allowing the next submission to prepare. The next
+/// submission cannot queue its own upload/compare work until the receipt.
 struct LateGroup {
     lists: Vec<Option<ID3D12CommandList>>,
     cuts: Vec<usize>,
@@ -3555,19 +3555,49 @@ struct LateGroup {
 // producer until the group is sent and later retired at its GPU fence.
 unsafe impl Send for LateGroup {}
 
+/// Under the submission lock: at most one group has not acknowledged its
+/// CPU send. Its flight already owns all resources until the GPU fence.
+static PENDING_SEND: Mutex<Option<(crate::submit_handoff::Receipt, bool)>> = Mutex::new(None);
+
+fn wait_late_sent() {
+    let mut pending = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((receipt, _)) = pending.take() {
+        if let Err(e) = receipt.wait() {
+            fail(format_args!("ordered D3D12 sender failed: {e:?}"));
+        }
+    }
+}
+
+fn wait_late_slots() {
+    if PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, slots)| *slots) {
+        // Previous group has descriptor writes outstanding. Do not let the
+        // next producer prepare or overwrite any of those slots.
+        wait_late_sent();
+    }
+}
+
 fn ordered_sender() -> Option<&'static Mutex<crate::submit_handoff::Handoff<LateGroup>>> {
-    if !relay_exact() || !send::own() || !std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1") {
+    if !relay_exact() || !relay_copy() || !send::own() || !std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1") {
         return None;
     }
     static SENDER: OnceLock<Option<Mutex<crate::submit_handoff::Handoff<LateGroup>>>> = OnceLock::new();
     SENDER.get_or_init(|| {
-        // One outstanding group: the producer waits for its CPU send
-        // receipt before publishing the corresponding flight.
+        // A future GPU fence may be visible to the relay while the sender
+        // works. An error must be fatal immediately, not only when the
+        // producer next checks its receipt.
         match crate::submit_handoff::Handoff::new(1, 64 << 20, |group: LateGroup| {
-            let host = host().ok_or_else(|| "no host device for sender".to_string())?;
-            let result = host.dispatch_late_group(&group).map_err(|e| e.to_string());
-            crate::phase2_prof::flush_tls();
-            result
+            crate::queue::no_drain_here();
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let host = host().unwrap_or_else(|| fail(format_args!("no host device for ordered sender")));
+                if let Err(e) = host.dispatch_late_group(&group) {
+                    fail(format_args!("ordered D3D12 sender could not signal fence {}: {e}", group.target));
+                }
+                crate::phase2_prof::flush_tls();
+            }));
+            if sent.is_err() {
+                fail(format_args!("ordered D3D12 sender panicked"));
+            }
+            Ok(())
         }) {
             Ok(sender) => Some(Mutex::new(sender)),
             Err(error) => {
@@ -7181,6 +7211,14 @@ impl Host {
             let _p2_lock = crate::phase2_prof::span(crate::phase2_prof::t::SUB_LOCK_WAIT);
             crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_SUBMITTED, &self.submitted)
         };
+        // Synchronous and presenter-owned lists must not overtake a
+        // detached late group. For ordinary late work the producer can
+        // prepare beside the sender until its first drawing-queue upload.
+        if !late || !sync_heaps {
+            wait_late_sent();
+        } else {
+            wait_late_slots();
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7509,6 +7547,9 @@ impl Host {
             let declared = declared_writes(runs);
             (picked, declared)
         };
+        // card_before may enqueue upload commands; those must follow the
+        // previous group's drawing fence, even if CPU preparation overlapped.
+        wait_late_sent();
         let card = {
             let _p2_cb = crate::phase2_prof::span(crate::phase2_prof::t::SUB_CARD_BEFORE);
             self.card_before(&declared, &picked, flown)
@@ -7575,6 +7616,7 @@ impl Host {
             // The prepared group owns its list references; the caller keeps
             // the allocators, uploads and compare plan alive. While the sender
             // queues it, finish assembling the flight metadata.
+            let had_slots = slots.is_some();
             let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted, slots });
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
@@ -7585,11 +7627,17 @@ impl Host {
                 .iter()
                 .flat_map(|l| std::mem::take(&mut l.deferred().writes))
                 .collect();
-            // Keep the existing publication invariant: an unsent flight
-            // is never visible to LINE or to a fallback readback. The sender
-            // takes QUEUE_ORDER, not the submission mutex held by this thread.
             if let Some(receipt) = receipt {
-                if let Err(e) = receipt.wait() {
+                if sync_heaps {
+                    // Only detached title lists may outlive this call. Their
+                    // fully prepared CardPlan, references, write reservations
+                    // and resources are published by send_late before it drops
+                    // the submission lock. The relay waits the actual fence;
+                    // fallback fetches use DRAW_SENT_FENCE, not LINE.target.
+                    let mut pending = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner());
+                    assert!(pending.is_none(), "previous command group not drained");
+                    *pending = Some((receipt, had_slots));
+                } else if let Err(e) = receipt.wait() {
                     fail(format_args!("ordered D3D12 sender failed: {e:?}"));
                 }
             }
@@ -11909,6 +11957,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _p2_pres = crate::phase2_prof::span(crate::phase2_prof::t::SUB_PRESENT);
+        wait_late_sent();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
