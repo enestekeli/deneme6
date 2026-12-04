@@ -57,3 +57,19 @@ Sources: XMEM PRs #459, #503, #442, #458, #376; rdna2-3 commits 5b2585a and 1157
 Still outstanding: the upstream narrow pre/post-copy barriers depend on command-stage tracking not present here. The full SUBMIT_SPLIT producer/sender overlap across submissions remains unimplemented; only the final command-group dispatch overlaps CPU metadata preparation, with no unsent flight publication. The XMEM direct frame-generation presentation path (no proxy) and Linux-specific RADV/VKD3D/Proton changes are not ported. The native provider fallback does not imply ML support on RX 7700 XT.
 
 Verification deferred until code staging completes: build and test release/diagnostics on Windows, then baseline and one-switch-at-a-time same-route benchmarks at 1080p, FG off for native FPS, separate FG and visual comparison, record RAM/VRAM and DRED/device-loss logs. All commits in this follow-up are uncompiled at the time of writing.
+
+
+## December 5: submission, present, barriers and watch follow-up
+
+All switches remain opt-in. Native Windows code is staged, not built or tested.
+
+- SUBMIT_SPLIT (54df61c, 2333a96): detached title lists publish the complete flight and keep all resource ownership; the bounded sender queues the final group and signals the actual fence. The next producer may prepare until the first queue upload, then drains the prior CPU receipt. Requires relay stage 2, owned sends, RELAY_COPY=1 and an actual native copy queue. Presenter/synchronous paths drain before queueing. The earlier statement that no flight is published before CPU acknowledgment applies only to presenter-owned/non-detached paths now.
+- ASK_FIRST (428a8d4, 7f8df60, 9d2f8f): bounded persistent worker begins the write-watch query before card-step planning; the producer completes missing coverage using indexed ranges and reissues the whole query if the relay landing sequence changes or a landing is active. Synchronous sweep mode is excluded.
+- OFF_LINE (89b7cf1, 522caa7, dbfb574, 153847a): owned descriptor batches move to the final-group sender after the heap sync, before make_waiting and queue submission. Previous pending slot writes are drained before the next producer can change descriptors.
+- PRESENT_ASIDE (d1bd158): one native Present job, source planes retained, actual HRESULT, FG completion and frame meter handled on its worker. Requires the sender and late-free present slot; capture/probe and synchronous paths stay synchronous. Drawing-queue submission/fetch waits at the handoff boundary.
+- NARROW_COPY_BARRIERS (a7c4350): opt-in pre/copy-to-copy/post global buffer access scopes with OPTIONS12 check, legacy resource transitions retained. Outer execution scope remains ALL and shader-owned/ambiguous sources keep the full barrier; native per-stage dirty tracking is not yet ported.
+- LOCK_FREE_WATCH (0e520c7, 1dc2a8d): copied-page conservative minimum plus writer epoch permits the clean fast path to skip shadow locks and, when the journal mirror covers every page, the journal lock. Unfilled/partial pages, epoch changes, pending writes, collisions and missing entries fall back. Mirror remains incompatible with shared PORT_JOURNAL/A-B mode; the write and fault paths are not wholly lock-free.
+
+Reference provenance: Foxhound ee524485, 617f3e5, a46a66e, 1902202; XMEM 5b2585a. Adapted to this fork's existing Windows relay, descriptor batch and shadow APIs.
+
+Remaining relative to the complete upstream split: card_take/card_record recording and heap synchronization still execute on the producer; only the final dispatch is pipelined. Full per-list dirty-stage tracking and completely lock-free journal mutation/guard handling are not implemented. Present worker and pending-flight publication require native debug-layer validation, including copy-queue fallback, failure, resize and FG paths. No FPS improvement is asserted.
