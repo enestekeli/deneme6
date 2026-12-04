@@ -409,6 +409,26 @@ fn batches() -> u8 {
     })
 }
 
+// Adapted from xmem #445: a ray-tracing dispatch may read an in-place
+// argument record written after an earlier clamp. Opt in on this fork.
+fn rt_clamp_alone(kind: u32, in_place: bool, hashes: impl Iterator<Item = impl AsRef<str>>) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_CLAMP_ALONE").is_some_and(|v| v == "1"))
+        && kind == 2 && in_place && hashes.into_iter().any(|h| rt_trace_hash(h.as_ref()))
+}
+fn rt_trace_hash(hash: &str) -> bool {
+    ["0873f80dd84a3c5c", "e8c962358d862e3f", "afeea48bbb9913ad",
+     "a1b20bc47e3c9597", "17829ac71aab4e8d"].iter().any(|prefix| hash.starts_with(prefix))
+}
+
+#[cfg(test)]
+#[test]
+fn rt_clamp_recognizes_only_trace_hashes() {
+    assert!(rt_trace_hash("a1b20bc47e3c9597"));
+    assert!(rt_trace_hash("0873f80dd84a3c5c01234567"));
+    assert!(!rt_trace_hash("0000000000000000"));
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -5393,7 +5413,13 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let alone = rt_clamp_alone(kind, args.in_place(), p.stages.iter().map(|s| s.shader.hash.as_str()));
+        if alone {
+            self.batch = None;
+            self.window = None;
+            self.fenced = false;
+        }
+        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {

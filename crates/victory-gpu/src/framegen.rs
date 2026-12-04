@@ -269,6 +269,20 @@ pub(crate) fn loaded_version() -> u8 {
     }
 }
 
+fn provider_version_key(name: &[u8]) -> [u32; 3] {
+    let mut key = [0; 3];
+    for (i, part) in name.split(|&b| b == b'.').take(3).enumerate() {
+        key[i] = part.iter().take_while(|b| b.is_ascii_digit()).fold(0u32, |n, b| n.saturating_mul(10).saturating_add(u32::from(*b - b'0')));
+    }
+    key
+}
+#[cfg(test)]
+#[test]
+fn fg_provider_versions_compare_numerically() {
+    assert!(provider_version_key(b"3.1.10") > provider_version_key(b"3.1.6"));
+    assert!(provider_version_key(b"3.2.0") > provider_version_key(b"3.1.99"));
+}
+
 /// A provider for an effect. A null device enumerates the SDK's built-in
 /// providers. The actual DX12 device also exposes its driver providers.
 fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]) -> Option<u64> {
@@ -294,15 +308,13 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
     if unsafe { query(null_mut(), &mut versions.header) } != OK {
         return None;
     }
-    ids.into_iter().zip(names).take(count as usize).find_map(|(id, name)| {
-        if id == 0 || name.is_null() {
-            return None;
-        }
+    ids.into_iter().zip(names).take(count as usize).filter_map(|(id, name)| {
+        if id == 0 || name.is_null() { return None; }
         // SAFETY: the API returns static NUL-terminated version names.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         let matches = if version.ends_with(b".") { name.starts_with(version) } else { name == version };
-        matches.then_some(id)
-    })
+        matches.then(|| (provider_version_key(name), id))
+    }).max_by_key(|(key, _)| *key).map(|(_, id)| id)
 }
 
 /// Loads AMD's frame generation from `dir` (the FidelityFX SDK's

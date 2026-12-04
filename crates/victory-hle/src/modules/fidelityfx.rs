@@ -343,7 +343,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
     };
     // SAFETY: a version query naming the host device.
     let code = unsafe { query_fn(null_mut(), &mut query.header) };
-    if code != OK || count == 0 {
+    if code != OK || !(1..=256).contains(&count) {
         return Err(format!(
             "it offers no upscaler for the host GPU (code {code})"
         ));
@@ -361,7 +361,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
     }
     let mut offered = Vec::new();
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
-        if !name.is_null() {
+        if id != 0 && !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
@@ -444,7 +444,7 @@ fn host_state(state: u32) -> Option<u32> {
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
-    memory: *const c_void,
+    _memory: *const c_void,
 ) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
@@ -480,8 +480,10 @@ extern "C" fn ffxCreateContext(
         id: host.provider_id,
     });
     backend.header.next = &raw mut requested.header;
+    // Use the PC SDK's default allocator: a guest allocator descriptor is
+    // not a host ABI callback table (xmem #324).
     // SAFETY: a PC chain; the title's later descriptions live for the call.
-    let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
+    let code = unsafe { (host.create)(context, &mut upscale.header, null()) };
     if code != OK {
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
@@ -510,7 +512,7 @@ extern "C" fn ffxCreateContext(
             "FidelityFX created a different provider than the one requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
-        unsafe { (host.destroy)(context, memory) };
+        unsafe { (host.destroy)(context, null()) };
         return NO_PROVIDER;
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
@@ -537,7 +539,7 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_void) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -559,7 +561,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     // The guest releases a context after submitting its frames. The host
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
-    let code = unsafe { (host.destroy)(context, memory) };
+    let code = unsafe { (host.destroy)(context, null()) };
     if code == OK {
         *live = false;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());

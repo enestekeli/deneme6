@@ -2,7 +2,7 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','texture1024','medium-legacy-room','submit-profile','sample-grad','guard-chunked','storage4','storage6','storage8','relay-priority','copy-scoped','small-buffer-pool','journal-mirror','reserve-release','library-backoff','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
+    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','texture1024','medium-legacy-room','submit-profile','sample-grad','guard-chunked','storage4','storage6','storage8','relay-priority','copy-scoped','small-buffer-pool','journal-mirror','rt-clamp-alone','bvh-native','relay-copy','reserve-release','library-backoff','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
     [ValidateRange(0,3600)][int]$BenchmarkDurationSeconds = 0,
     [string]$RuntimeRoot,
@@ -582,6 +582,9 @@ if ($BenchmarkCase) {
         'copy-scoped' { 'VICTORY_COPY_SCOPED=1' }
         'small-buffer-pool' { 'VICTORY_SMALL_BUFFER_POOL=1' }
         'journal-mirror' { 'VICTORY_PORT_JOURNAL=0;VICTORY_JOURNAL_MIRROR=1' }
+        'rt-clamp-alone' { 'VICTORY_BVH_BUILDER=1;VICTORY_AMBIENT_RT=0;VICTORY_RT_CLAMP_ALONE=1' }
+        'bvh-native' { 'VICTORY_BVH_BUILDER=1;VICTORY_AMBIENT_RT=0' }
+        'relay-copy' { 'VICTORY_RELAY=2;VICTORY_RELAY_COPY=1;VICTORY_SEND_OWN=1' }
         'reserve-release' { 'VICTORY_RESERVE_RELEASE=1' }
         'library-backoff' { 'VICTORY_LIBRARY_SAVE_BUSY_S=180;VICTORY_LIBRARY_SAVE_PRESSURE_S=600' }
         'workers2'   { 'VICTORY_PIPELINE_WORKERS=2' }
