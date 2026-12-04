@@ -2828,7 +2828,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same | Kin::Moved | Kin::Sized => kin(&old, &view).kept(keep_shown()),
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
+                kin => (keep_shown_under_pressure() || crate::resource::room_lately()) && kin.kept(keep_shown()),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -4210,7 +4210,7 @@ impl HostHeap {
                     // Never drop an already-resident Same/Moved/Sized texture to NULL
                     // (pitch-black) on a transient `!room_lately()` dip — keeping the
                     // existing GPU texture costs zero extra VRAM.
-                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
+                    let room_ok = keep_shown_under_pressure() || matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
                     let kept = room_ok && eligible;
                     if !room_ok && eligible {
                         TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4246,7 +4246,7 @@ impl HostHeap {
                     let k = kin(&old, &view);
                     match k {
                         Kin::Same | Kin::Moved | Kin::Sized => k.kept(keep_shown()),
-                        _ => crate::resource::room_lately() && k.kept(keep_shown()),
+                        _ => (keep_shown_under_pressure() || crate::resource::room_lately()) && k.kept(keep_shown()),
                     }
                 });
                 if shown == 0 || !kept {
@@ -5729,6 +5729,11 @@ fn kin(old: &View, new: &View) -> Kin {
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
 /// same dimension.
+fn keep_shown_under_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_SHOWN_PRESSURE").is_some_and(|v| v == "1"))
+}
+
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {
