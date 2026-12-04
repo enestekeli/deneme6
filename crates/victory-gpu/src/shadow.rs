@@ -107,6 +107,22 @@ mod range_memo_tests {
     }
 }
 
+fn lock_free_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOCK_FREE_WATCH").is_some_and(|v| v == "1"))
+}
+
+// The copied mutex serializes writers. A reader sees an unchanged even
+// epoch or falls back to the original locked path.
+struct CopyEpoch<'a>(Option<&'a AtomicU64>);
+impl Drop for CopyEpoch<'_> {
+    fn drop(&mut self) {
+        if let Some(epoch) = self.0 {
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -126,6 +142,9 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    min_taken: AtomicU64,
+    copy_epoch: AtomicU64,
+    unfilled: std::sync::atomic::AtomicUsize,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
@@ -4014,6 +4033,9 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            min_taken: AtomicU64::new(0),
+            copy_epoch: AtomicU64::new(0),
+            unfilled: std::sync::atomic::AtomicUsize::new(pages as usize),
             ranged: Mutex::new(RangeMemo::new(range_memo_enabled(), len)),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -4709,11 +4731,13 @@ impl Shadow {
             drop(merging);
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let _epoch = self.copy_epoch_write();
                 for page in taken {
                     if let Some(at) = copied.get_mut(page - base) {
-                        *at = now;
+                        self.note_copy_stamp(at, now);
                     }
                 }
+                self.publish_copy_min(&copied);
             }
             under_ns(4, t);
             if over.into_inner() {
@@ -4904,6 +4928,38 @@ impl Shadow {
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    fn copy_epoch_write(&self) -> CopyEpoch<'_> {
+        let epoch = lock_free_watch().then_some(&self.copy_epoch);
+        if let Some(epoch) = epoch {
+            epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        CopyEpoch(epoch)
+    }
+
+    // Called with the copied mutex held and the writer epoch open.
+    fn note_copy_stamp(&self, stamp: &mut u64, now: u64) {
+        if lock_free_watch() {
+            match (*stamp == 0, now == 0) {
+                (true, false) => { self.unfilled.fetch_sub(1, Ordering::Relaxed); }
+                (false, true) => { self.unfilled.fetch_add(1, Ordering::Relaxed); }
+                _ => {}
+            }
+            // Never assume stamps advance monotonically when a delayed
+            // asking finishes. Lower the bound before publishing the stamp.
+            self.min_taken.fetch_min(now, Ordering::Relaxed);
+        }
+        *stamp = now;
+    }
+
+    fn publish_copy_min(&self, copied: &[u64]) {
+        if !lock_free_watch() { return; }
+        if self.unfilled.load(Ordering::Relaxed) != 0 {
+            self.min_taken.store(0, Ordering::Release);
+        } else if self.min_taken.load(Ordering::Relaxed) == 0 || copied.len() <= 64 {
+            self.min_taken.store(copied.iter().copied().min().unwrap_or(0), Ordering::Release);
+        }
+    }
+
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
@@ -4921,6 +4977,23 @@ impl Shadow {
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return false;
+        }
+        if lock_free_watch() && self.pending_count.load(Ordering::Acquire) == 0 {
+            let epoch = self.copy_epoch.load(Ordering::SeqCst);
+            let min = self.min_taken.load(Ordering::Acquire);
+            if epoch & 1 == 0 && min != 0
+                && crate::watch::nothing_new_min(from, to, min)
+                && self.copy_epoch.load(Ordering::SeqCst) == epoch
+                && self.pending_count.load(Ordering::Acquire) == 0
+            {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return true;
+            }
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
@@ -5033,6 +5106,7 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let _epoch = self.copy_epoch_write();
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -5059,7 +5133,7 @@ impl Shadow {
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
+                    self.note_copy_stamp(at, now);
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -5088,6 +5162,8 @@ impl Shadow {
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
             ranged.remember(from, to, now);
         }
+        // Publish only after the actual bytes have been taken.
+        self.publish_copy_min(&copied);
         bytes
     }
 
@@ -5811,12 +5887,15 @@ impl Shadow {
             return false;
         };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let _epoch = self.copy_epoch_write();
         let Some(at) = copied.get_mut(page) else {
             return false;
         };
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
         if held {
-            *at = (*at).max(now);
+            let next = (*at).max(now);
+            self.note_copy_stamp(at, next);
+            self.publish_copy_min(&copied);
         }
         held
     }
