@@ -3540,6 +3540,44 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// Keep the two counters separate: an upload ordinal is not a fence.
 static DRAW_SENT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// First Windows SUBMIT_SPLIT stage: send an already-recorded command
+/// group on a separate thread while the producer gathers flight metadata.
+/// No flight is published until its send receipt succeeds.
+struct LateGroup {
+    lists: Vec<Option<ID3D12CommandList>>,
+    cuts: Vec<usize>,
+    target: u64,
+}
+
+// SAFETY: D3D12 command-list interfaces are free-threaded. These are closed
+// lists, and their allocators and referenced resources remain owned by the
+// producer until the group is sent and later retired at its GPU fence.
+unsafe impl Send for LateGroup {}
+
+fn ordered_sender() -> Option<&'static Mutex<crate::submit_handoff::Handoff<LateGroup>>> {
+    if !relay_exact() || !send::own() || !std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1") {
+        return None;
+    }
+    static SENDER: OnceLock<Option<Mutex<crate::submit_handoff::Handoff<LateGroup>>>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        // One outstanding group: the producer waits for its CPU send
+        // receipt before publishing the corresponding flight.
+        match crate::submit_handoff::Handoff::new(1, 64 << 20, |group: LateGroup| {
+            let host = host().ok_or_else(|| "no host device for sender".to_string())?;
+            let result = host.dispatch_late_group(&group).map_err(|e| e.to_string());
+            crate::phase2_prof::flush_tls();
+            result
+        }) {
+            Ok(sender) => Some(Mutex::new(sender)),
+            Err(error) => {
+                tracing::warn!(%error, "ordered sender unavailable; using synchronous submission");
+                None
+            }
+        }
+    }).as_ref()
+}
+
+
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
@@ -7069,6 +7107,55 @@ impl Host {
         self.submit_with(runs, parts, late, true)
     }
 
+    fn dispatch_late_group(&self, group: &LateGroup) -> windows::core::Result<()> {
+        let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
+        // The relay fallback cannot split the command group or observe a
+        // fence before the signal is actually queued.
+        let order = relay().then(|| crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_QUEUE_ORDER, &QUEUE_ORDER));
+        let result = unsafe {
+            let mut from = 0;
+            for to in group.cuts.iter().copied().chain([group.lists.len()]) {
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
+                self.queue.ExecuteCommandLists(&group.lists[from..to]);
+                from = to;
+            }
+            self.queue.Signal(&self.fence, group.target)
+        };
+        if result.is_ok() {
+            if order.is_some() {
+                DRAW_SENT_FENCE.store(group.target, Ordering::Relaxed);
+            }
+            self.card_sent();
+        }
+        drop(order);
+        result
+    }
+
+    fn start_late_group(&self, group: LateGroup) -> Option<crate::submit_handoff::Receipt> {
+        use crate::submit_handoff::Rejected;
+        let group = if let Some(sender) = ordered_sender() {
+            // Only handoff-owned metadata is counted here. Live GPU resources
+            // are still governed by their flight and residency budgets.
+            let bytes = (group.lists.capacity() as u64)
+                .saturating_mul(size_of::<Option<ID3D12CommandList>>() as u64)
+                .saturating_add((group.cuts.capacity() as u64).saturating_mul(size_of::<usize>() as u64));
+            let accepted = sender.lock().unwrap_or_else(|e| e.into_inner()).try_push(group, bytes);
+            match accepted {
+                Ok(receipt) => return Some(receipt),
+                Err(Rejected::Full(group) | Rejected::TooLarge(group)) => group,
+                // A closed worker may have submitted part of a preceding
+                // group. Never silently retry after a sender failure.
+                Err(Rejected::Closed(_)) => fail(format_args!("ordered D3D12 sender stopped")),
+            }
+        } else {
+            group
+        };
+        if let Err(e) = self.dispatch_late_group(&group) {
+            fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+        }
+        None
+    }
+
     fn submit_with<'a>(
         &'a self,
         runs: &[&HostList],
@@ -7444,39 +7531,10 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = {
-                let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
-                // A fallback fetch cannot split this ordered group or
-                // observe its fence before the signal is actually queued.
-                let order = relay().then(|| crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_QUEUE_ORDER, &QUEUE_ORDER));
-                let result = unsafe {
-                    let mut from = 0;
-                    for to in cuts.into_iter().chain([lists.len()]) {
-                        crate::phase2_prof::inc(crate::phase2_prof::c::COM_EXEC_LISTS);
-                        self.queue.ExecuteCommandLists(&lists[from..to]);
-                        from = to;
-                    }
-                    self.queue.Signal(&self.fence, *submitted)
-                };
-                if result.is_ok() {
-                    if order.is_some() {
-                        DRAW_SENT_FENCE.store(*submitted, Ordering::Relaxed);
-                    }
-                    self.card_sent();
-                }
-                drop(order);
-                result
-            };
-            awake::sent(&self.device);
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
-            }
-            #[cfg(feature = "diagnostics")]
-            split.part(5);
+            // The prepared group owns its list references; the caller keeps
+            // the allocators, uploads and compare plan alive. While the sender
+            // queues it, finish assembling the flight metadata.
+            let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted });
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -7486,6 +7544,20 @@ impl Host {
                 .iter()
                 .flat_map(|l| std::mem::take(&mut l.deferred().writes))
                 .collect();
+            // Keep the existing publication invariant: an unsent flight
+            // is never visible to LINE or to a fallback readback. The sender
+            // takes QUEUE_ORDER, not the submission mutex held by this thread.
+            if let Some(receipt) = receipt {
+                if let Err(e) = receipt.wait() {
+                    fail(format_args!("ordered D3D12 sender failed: {e:?}"));
+                }
+            }
+            awake::sent(&self.device);
+            #[cfg(feature = "diagnostics")]
+            crate::timeline::sent(sending, *submitted, stamp);
+            stage.next("submit: noting what is in the air");
+            #[cfg(feature = "diagnostics")]
+            split.part(5);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
