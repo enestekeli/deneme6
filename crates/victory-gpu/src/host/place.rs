@@ -223,6 +223,48 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
+/// Experimental copy-to-copy dependency for native enhanced barriers.
+fn narrow_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_COPY_BARRIERS").is_some_and(|v| v == "1"))
+}
+
+/// A scratch buffer's first copy has completed its writes before a second
+/// copy reads it. Other resource transitions are still recorded explicitly.
+/// Retain the full barrier if the native driver does not advertise support.
+///
+/// # Safety
+/// The list is open; the caller has recorded the resource transitions.
+unsafe fn wait_copy_to_copy(host: &Host, list: &ID3D12GraphicsCommandList) {
+    static ENHANCED: OnceLock<bool> = OnceLock::new();
+    if narrow_copies() && *ENHANCED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        }.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    }) && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let barrier = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+        }];
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier.as_ptr() },
+            }]);
+        }
+    } else {
+        unsafe { wait_for_all(host, list) };
+    }
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
@@ -306,7 +348,7 @@ impl HostList {
                             transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                             transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
                         ]);
-                        wait_for_all(host, &self.list);
+                        wait_copy_to_copy(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -361,7 +403,7 @@ impl HostList {
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list);
+            wait_copy_to_copy(host, &self.list);
         }
         Some(between)
     }
