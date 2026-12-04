@@ -915,9 +915,45 @@ pub(super) struct Taken {
     own: Own,
     steps: Vec<(usize, Vec<u64>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    slots: Option<Slots>,
+}
+
+/// Owned slot writes; no guest pointers are dereferenced by the sender.
+/// The descriptor helper checks the heap is still live.
+pub(super) struct Slots {
+    between: ID3D12Resource,
+    gpu: u64,
+    ops: Vec<(usize, u32, u64, u32)>,
+    parts: usize,
+}
+
+// SAFETY: the D3D12 buffer is free-threaded; the batch has one owner.
+unsafe impl Send for Slots {}
+
+impl Slots {
+    pub(super) fn bytes(&self) -> u64 {
+        (self.ops.capacity() as u64).saturating_mul(size_of::<(usize, u32, u64, u32)>() as u64)
+    }
+
+    pub(super) fn write(&self) {
+        let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_CONST_SLOTS);
+        crate::land::each_under(self.parts, &|part| {
+            crate::descriptor::constant_slots_batch(&self.between, self.gpu, |set_slot| {
+                for &(heap, index, at, len) in &self.ops {
+                    if index as usize / 4 % self.parts == part {
+                        set_slot(heap, index, at, len);
+                    }
+                }
+            });
+        });
+    }
 }
 
 impl Taken {
+    pub(super) fn take_slots(&mut self) -> Option<Slots> {
+        self.slots.take()
+    }
+
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
     }
@@ -963,7 +999,7 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    pub(super) fn card_steps(&self, runs: &[&HostList], defer_slots: bool) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -996,7 +1032,7 @@ impl Host {
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, defer_slots)
         };
         crate::port_cbv::TRACE_US[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         match taken {
@@ -1012,7 +1048,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], defer_slots: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps, mut targets) = {
             let _p2_do = crate::phase2_prof::span(crate::phase2_prof::t::CS_DOES_OF);
@@ -1225,22 +1261,32 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 4 };
-        {
-            let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_CONST_SLOTS);
-            crate::land::each_under(parts, &|part| {
-                crate::descriptor::constant_slots_batch(&own.between, gpu, |set_slot| {
-                    for op in &ops {
-                        if let To::Slot(heap, index) = &op.to
-                            && *index as usize / 4 % parts == part
-                        {
-                            // (A heap that is gone: nothing can read the slot.)
-                            set_slot(*heap, *index, op.at, op.len as u32);
+        let slots = if defer_slots {
+            let ops: Vec<_> = ops.iter().filter_map(|op| match &op.to {
+                To::Slot(heap, index) => Some((*heap, *index, op.at, op.len as u32)),
+                _ => None,
+            }).collect();
+            let parts = if ops.len() < 256 { 1 } else { 4 };
+            Some(Slots { between: own.between.clone(), gpu, ops, parts })
+        } else {
+            let parts = if ops.len() < 256 { 1 } else { 4 };
+            {
+                let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_CONST_SLOTS);
+                crate::land::each_under(parts, &|part| {
+                    crate::descriptor::constant_slots_batch(&own.between, gpu, |set_slot| {
+                        for op in &ops {
+                            if let To::Slot(heap, index) = &op.to
+                                && *index as usize / 4 % parts == part
+                            {
+                                // (A heap that is gone: nothing can read the slot.)
+                                set_slot(*heap, *index, op.at, op.len as u32);
+                            }
                         }
-                    }
+                    });
                 });
-            });
-        }
+            }
+            None
+        };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         let fills = (ops.len() - copies) as u64;
         let bytes: u64 = ops.iter().map(|op| op.len as u64).sum();
@@ -1274,6 +1320,7 @@ impl Host {
             own,
             steps: taken_steps,
             copied,
+            slots,
         }))
     }
 
