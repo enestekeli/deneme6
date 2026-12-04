@@ -55,6 +55,9 @@ mod book;
 mod framegen;
 #[cfg(windows)]
 mod host;
+// CPU-only handoff tests; no runtime sender until D3D12 ordering is resolved.
+#[cfg(test)]
+mod submit_handoff;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
