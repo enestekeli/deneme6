@@ -5330,6 +5330,28 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        signature: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        if builder && !crate::pipeline::builder_runs() {
+            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let ran = self.execute_indirect_inner(list, signature, arguments, count);
+        // Direct dispatch already rests the builder on a binding failure.
+        // Indirect failures (missing argument/counter, clamp, signature,
+        // binding) also leave the next stages' input undefined.
+        if builder && !ran {
+            crate::pipeline::builder_rests("one of its indirect dispatches could not be recorded");
+        }
+        ran
+    }
+
+    fn execute_indirect_inner(
+        &mut self,
+        list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -5337,10 +5359,6 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         const DRAW: u32 = 0;

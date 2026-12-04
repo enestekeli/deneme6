@@ -453,22 +453,24 @@ impl Context {
         unsafe { (self.api.dispatch)(&mut { self.handle }, desc) }
     }
 
-    fn provider(&self) -> String {
+    fn provider(&self) -> (u64, String) {
         let mut q = ProviderVersion { header: header(PROVIDER_VERSION), id: 0, name: null() };
         // SAFETY: a provider query on our context.
         let code = unsafe { (self.api.query)(&mut { self.handle }, &mut q.header) };
         if code != OK || q.name.is_null() {
-            return String::new();
+            return (0, String::new());
         }
         // SAFETY: a NUL-terminated name the DLL keeps.
-        unsafe { CStr::from_ptr(q.name) }.to_string_lossy().into_owned()
+        (q.id, unsafe { CStr::from_ptr(q.name) }.to_string_lossy().into_owned())
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: owned, and no present is in flight when it is released.
-        unsafe { (self.api.destroy)(&mut self.handle, null()) };
+        if !self.handle.is_null() {
+            unsafe { (self.api.destroy)(&mut self.handle, null()) };
+        }
     }
 }
 
@@ -516,6 +518,8 @@ pub(crate) struct Presentation {
     generator: Option<Box<Generator>>,
     key: Option<([u32; 2], [u32; 2], u32)>,
     armed: bool,
+    // Fail closed for this proxy after a configure/dispatch failure.
+    blocked: bool,
     next_id: u64,
     continuous: u64,
     last_frame: u64,
@@ -589,9 +593,10 @@ impl Presentation {
         }
         // SAFETY: the SDK returned an owned IDXGISwapChain4 reference.
         let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
-        let proxy_provider = proxy.provider();
-        if api.legacy_providers.is_none() && proxy_provider != "4.0.0" {
-            tracing::warn!(provider = proxy_provider, "FidelityFX frame generation: unexpected ML proxy provider; off");
+        let (proxy_id, proxy_provider) = proxy.provider();
+        let expected = if api.legacy_providers.is_none() { proxy_provider == "4.0.0" } else { proxy_provider.starts_with("3.") };
+        if proxy_id != providers.swapchain || !expected {
+            tracing::warn!(provider = proxy_provider, proxy_id, requested = providers.swapchain, "FidelityFX frame generation: unexpected proxy provider; off");
             return None;
         }
         tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
@@ -604,6 +609,7 @@ impl Presentation {
                 generator: None,
                 key: None,
                 armed: false,
+                blocked: false,
                 next_id: 0,
                 continuous: 0,
                 last_frame: 0,
@@ -728,19 +734,24 @@ impl Presentation {
     /// Frame generation off for the coming presents (another size, or no
     /// upscaled frame): waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
-        if !self.armed {
-            return;
-        }
+        ACTIVE.store(false, Ordering::Relaxed);
+        if !self.armed { return; }
+        let mut disabled = true;
         if let Some(g) = &self.generator {
             let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
             let code = g.context.configure(&mut self.config(chain, false, [0; 2], empty));
-            if code != OK {
-                tracing::warn!(code, "FidelityFX frame generation: not switched off");
+            disabled = code == OK;
+            if !disabled {
+                tracing::warn!(code, "FidelityFX frame generation: not switched off; retaining callback context");
             }
         }
-        let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
-        self.armed = false;
-        ACTIVE.store(false, Ordering::Relaxed);
+        let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
+        if disabled && waited == OK {
+            self.armed = false;
+        } else {
+            self.blocked = true;
+            tracing::warn!(waited, disabled, "FidelityFX frame generation: proxy did not confirm disable and drain");
+        }
     }
 
     fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2], hudless: Resource) -> Configure {
@@ -775,6 +786,10 @@ impl Presentation {
         frame: u64,
         hudless: Option<&ID3D12Resource>,
     ) -> bool {
+        if self.blocked {
+            self.disable(chain);
+            return false;
+        }
         if ml_enabled() {
             camera::clear();
         }
@@ -803,7 +818,9 @@ impl Presentation {
         if self.key != Some(key) {
             self.renew(chain, device, key);
         }
+        if self.blocked { return false; }
         let Some(g) = &self.generator else { return false };
+        let was_armed = self.armed;
         let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
         let mut hudless_active = false;
         let hudless_res = match hudless.filter(|_| !self.hudless_disabled) {
@@ -818,6 +835,9 @@ impl Presentation {
             }
             None => empty,
         };
+        // Even a failed configure may have installed a callback. Mark
+        // the context as needing a drain before attempting configuration.
+        self.armed = true;
         let mut code = g.context.configure(&mut self.config(chain, true, display, hudless_res));
         if code != OK && hudless_active {
             tracing::warn!(code, "FidelityFX frame generation: configure with HUD-less failed; retrying without HUD-less");
@@ -827,10 +847,11 @@ impl Presentation {
         }
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
+            self.blocked = true;
             self.disable(chain);
             return false;
         }
-        let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
+        let reset = input.frame.reset || !was_armed || self.last_frame + 1 != frame;
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
@@ -862,6 +883,7 @@ impl Presentation {
         let code = g.context.dispatch(&mut prepare.header);
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: prepare failed");
+            self.blocked = true;
             self.disable(chain);
             return false;
         }
@@ -891,6 +913,7 @@ impl Presentation {
     /// A new generator for (display, render, flags).
     fn renew(&mut self, chain: &IDXGISwapChain3, device: &ID3D12Device, key: ([u32; 2], [u32; 2], u32)) {
         self.disable(chain);
+        if self.armed || self.blocked { return; }
         self.generator = None;
         self.key = Some(key);
         self.next_id = 0;
@@ -911,9 +934,9 @@ impl Presentation {
         let mut args = Create { header: Header { kind: CREATE, next: &mut provider.header }, flags, display: screen, max_render: render, format: RGBA8_UNORM };
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
-                let provider = context.provider();
+                let (provider_id, provider) = context.provider();
                 let expected = if ml_enabled() { provider == "4.0.2" } else { provider.starts_with("3.") };
-                if expected {
+                if expected && provider_id == self.generator_provider {
                     tracing::info!(provider, ?screen, ?render, "FidelityFX frame generation: generator for the upscaled frames");
                     self.generator = Some(Box::new(Generator { context, generated: AtomicU64::new(0), error: AtomicU32::new(0) }));
                 } else {
@@ -931,6 +954,7 @@ impl Presentation {
         let error = g.error.load(Ordering::Relaxed);
         if error != OK {
             tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
+            self.blocked = true;
             self.disable(chain);
         } else {
             let generated = g.generated.load(Ordering::Relaxed);
