@@ -9265,7 +9265,7 @@ impl HostList {
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -9310,7 +9310,7 @@ impl HostList {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -9652,6 +9652,38 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+}
+
+fn scoped_written_places(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    let end = at.checked_add(len)?;
+    // Bound both the walk and the alias list. Larger writes take the old path.
+    if len > (16 << 20) { return None; }
+    let aliases = crate::inplace::shown_anywhere_else(at, end, 256)?;
+    let mut ranges = Vec::with_capacity(aliases.len() + 1);
+    join_ranges(&mut ranges, std::iter::once((at, end)).chain(
+        aliases.into_iter().map(|page| (page, page.saturating_add(crate::watch::PAGE)))));
+    Some(ranges)
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_forget_resets_hot_cache_and_preserves_unaffected_ranges() {
+    let mut b = Batch::default();
+    b.ahead.insert(1, (100, 200));
+    b.ahead.insert(2, (200, 300));
+    b.ahead.insert(3, (400, 500));
+    b.last_ahead = (2, 200, 300);
+    b.forget_ahead(Some(&[(220, 240)]));
+    assert!(b.ahead.contains_key(&1));
+    assert!(!b.ahead.contains_key(&2));
+    assert!(b.ahead.contains_key(&3));
+    assert_eq!(b.last_ahead, (0, 0, 0));
+    b.forget_ahead(Some(&[(300, 400)]));
+    assert_eq!(b.ahead.len(), 2);
+    b.forget_ahead(None);
+    assert!(b.ahead.is_empty());
+    assert!(scoped_written_places(usize::MAX, 2).is_none());
+    assert!(scoped_written_places(0, 17 << 20).is_none());
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -10143,6 +10175,32 @@ impl Batch {
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
+    }
+
+    /// Scoped buffer refresh invalidation (Foxhound #552, after mandy).
+    /// Keep texture checks conservative and reset the one-slot cache even
+    /// when its entry survives. Unknown writes still use title_written.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_COPY_SCOPED").is_some_and(|v| v == "1"))
+            || !crate::watch::once()
+        {
+            self.title_written();
+            return;
+        }
+        self.flush();
+        self.textures.clear();
+        let places = scoped_written_places(at, len);
+        self.forget_ahead(places.as_deref());
+    }
+
+    fn forget_ahead(&mut self, places: Option<&[(usize, usize)]>) {
+        self.last_ahead = (0, 0, 0);
+        if let Some(places) = places {
+            self.ahead.retain(|_, (from, to)| !touches(places, *from, *to));
+        } else {
+            self.ahead.clear();
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the

@@ -2,7 +2,7 @@
 # Settings live in victory.ini beside this file; every run writes logs\run-<time>.log and settings-<time>.txt.
 param(
     [switch]$NoGui, [switch]$Warm,
-    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','texture1024','medium-legacy-room','submit-profile','sample-grad','guard-chunked','storage4','storage6','storage8','relay-priority','reserve-release','library-backoff','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
+    [ValidateSet('baseline','baseline-native','recovery-native','recovery-profile','recovery-map','recovery-file','recovery-align','recovery-readback-profile','recovery-range','recovery-wc-alias','recovery-wc-full','recovery-queue-evict','recovery-trips','recovery-depth1080','recovery-full-mips','recovery-serialized-profile','render-diagnostic','texture-sync-native','depth-native720','thin4','thin8','lane','pipeline24','heap','texture512','texture1024','medium-legacy-room','submit-profile','sample-grad','guard-chunked','storage4','storage6','storage8','relay-priority','copy-scoped','reserve-release','library-backoff','workers2','join12','join8','land2','helper','submit2','ram-cache64','vram-keep68','vram-room80','send-spare64','send-spare128','fsr-off','fg3','profile')][string]$BenchmarkCase,
     [switch]$BenchmarkUncapped,
     [ValidateRange(0,3600)][int]$BenchmarkDurationSeconds = 0,
     [string]$RuntimeRoot,
@@ -579,6 +579,7 @@ if ($BenchmarkCase) {
         'storage6' { 'VICTORY_DSTORAGE_WORKERS=6' }
         'storage8' { 'VICTORY_DSTORAGE_WORKERS=8' }
         'relay-priority' { 'VICTORY_RELAY_PRIORITY=1' }
+        'copy-scoped' { 'VICTORY_COPY_SCOPED=1' }
         'reserve-release' { 'VICTORY_RESERVE_RELEASE=1' }
         'library-backoff' { 'VICTORY_LIBRARY_SAVE_BUSY_S=180;VICTORY_LIBRARY_SAVE_PRESSURE_S=600' }
         'workers2'   { 'VICTORY_PIPELINE_WORKERS=2' }
