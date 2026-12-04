@@ -3547,6 +3547,7 @@ struct LateGroup {
     lists: Vec<Option<ID3D12CommandList>>,
     cuts: Vec<usize>,
     target: u64,
+    slots: Option<card_steps::Slots>,
 }
 
 // SAFETY: D3D12 command-list interfaces are free-threaded. These are closed
@@ -7108,6 +7109,10 @@ impl Host {
     }
 
     fn dispatch_late_group(&self, group: &LateGroup) -> windows::core::Result<()> {
+        if let Some(slots) = &group.slots {
+            slots.write();
+            crate::descriptor::make_waiting();
+        }
         let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
         // The relay fallback cannot split the command group or observe a
         // fence before the signal is actually queued.
@@ -7138,7 +7143,8 @@ impl Host {
             // are still governed by their flight and residency budgets.
             let bytes = (group.lists.capacity() as u64)
                 .saturating_mul(size_of::<Option<ID3D12CommandList>>() as u64)
-                .saturating_add((group.cuts.capacity() as u64).saturating_mul(size_of::<usize>() as u64));
+                .saturating_add((group.cuts.capacity() as u64).saturating_mul(size_of::<usize>() as u64))
+                .saturating_add(group.slots.as_ref().map_or(0, card_steps::Slots::bytes));
             let accepted = sender.lock().unwrap_or_else(|e| e.into_inner()).try_push(group, bytes);
             match accepted {
                 Ok(receipt) => return Some(receipt),
@@ -7208,9 +7214,12 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late {
+        let defer_slots = late && sync_heaps
+            && std::env::var_os("VICTORY_OFF_LINE").is_some_and(|v| v == "1")
+            && ordered_sender().is_some();
+        let mut own = if late {
             let _p2_own_cs = crate::phase2_prof::span(crate::phase2_prof::t::SUB_OWN_CARD_STEPS);
-            self.card_steps(runs)
+            self.card_steps(runs, defer_slots)
         } else {
             None
         };
@@ -7529,9 +7538,10 @@ impl Host {
             drop(heaps_synced);
             crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
         }
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        {
+        // When off-line slot writes are owned by the sender, it performs
+        // make_waiting immediately after those writes.
+        let slots = own.as_mut().and_then(card_steps::Taken::take_slots);
+        if slots.is_none() {
             let _p2_mw = crate::phase2_prof::span(crate::phase2_prof::t::SUB_MAKE_WAITING);
             crate::descriptor::make_waiting();
         }
@@ -7565,7 +7575,7 @@ impl Host {
             // The prepared group owns its list references; the caller keeps
             // the allocators, uploads and compare plan alive. While the sender
             // queues it, finish assembling the flight metadata.
-            let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted });
+            let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted, slots });
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
