@@ -6325,7 +6325,12 @@ impl Host {
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
-                let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                let order = loop {
+                    wait_aside_present();
+                    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                    if !PRESENT_BUSY.load(Ordering::Acquire) { break order; }
+                    drop(order);
+                };
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 let ahead = DRAW_SENT_FENCE.load(Ordering::Relaxed);
@@ -7145,6 +7150,7 @@ impl Host {
     }
 
     fn dispatch_late_group(&self, group: &LateGroup) -> windows::core::Result<()> {
+        wait_aside_present();
         if let Some(slots) = &group.slots {
             slots.write();
             crate::descriptor::make_waiting();
@@ -7555,6 +7561,7 @@ impl Host {
         };
         // card_before may enqueue upload commands; those must follow the
         // previous group's drawing fence, even if CPU preparation overlapped.
+        wait_aside_present();
         wait_late_sent();
         let card = {
             let _p2_cb = crate::phase2_prof::span(crate::phase2_prof::t::SUB_CARD_BEFORE);
@@ -11310,6 +11317,107 @@ struct Presenter {
     framegen: Option<crate::framegen::Presentation>,
 }
 
+// A single pending Present, with its source resources pinned until the
+// native call and the FG completion bookkeeping both return.
+struct AsidePresent {
+    frame: u64,
+    generated: bool,
+    _base: ID3D12Resource,
+    _overlay: Option<ID3D12Resource>,
+}
+unsafe impl Send for AsidePresent {}
+
+static PRESENT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRESENT_RECEIPT: Mutex<Option<crate::submit_handoff::Receipt>> = Mutex::new(None);
+
+fn wait_aside_present() {
+    let mut receipt = PRESENT_RECEIPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(receipt) = receipt.take() {
+        if let Err(e) = receipt.wait() {
+            fail(format_args!("native Present worker failed: {e:?}"));
+        }
+    }
+}
+
+fn aside_present_worker() -> Option<&'static Mutex<crate::submit_handoff::Handoff<AsidePresent>>> {
+    if !std::env::var_os("VICTORY_PRESENT_ASIDE").is_some_and(|v| v == "1")
+        || ordered_sender().is_none() {
+        return None;
+    }
+    static WORKER: OnceLock<Option<Mutex<crate::submit_handoff::Handoff<AsidePresent>>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        crate::submit_handoff::Handoff::new(1, 64 << 10, |job: AsidePresent| {
+            crate::queue::no_drain_here();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let host = host().unwrap_or_else(|| fail(format_args!("no host for Present worker")));
+                let mut presenter = host.presenter.lock().unwrap_or_else(|e| e.into_inner());
+                let p = presenter.as_mut().unwrap_or_else(|| fail(format_args!("presenter disappeared during asynchronous Present")));
+                finish_present(p, job.generated, job.frame);
+                drop(job);
+                crate::phase2_prof::flush_tls();
+            }));
+            if result.is_err() { fail(format_args!("native Present worker panicked")); }
+            PRESENT_BUSY.store(false, Ordering::Release);
+            Ok(())
+        }).ok().map(Mutex::new)
+    }).as_ref()
+}
+
+fn hand_aside_present(worker: &Mutex<crate::submit_handoff::Handoff<AsidePresent>>, job: AsidePresent) -> bool {
+    // Serialize publication against drawing-queue fetches that are about
+    // to enqueue work. The worker takes no submission lock.
+    let _order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut receipt = PRESENT_RECEIPT.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(receipt.is_none(), "previous Present not drained");
+    PRESENT_BUSY.store(true, Ordering::Release);
+    match worker.lock().unwrap_or_else(|e| e.into_inner()).try_push(job, size_of::<AsidePresent>() as u64) {
+        Ok(done) => { *receipt = Some(done); true }
+        Err(crate::submit_handoff::Rejected::Closed(_)) => fail(format_args!("native Present worker stopped")),
+        Err(_) => {
+            PRESENT_BUSY.store(false, Ordering::Release);
+            false
+        }
+    }
+}
+
+fn finish_present(p: &mut Presenter, generated: bool, frame: u64) -> bool {
+    let mut showing = crate::timeline::span("the host's Present");
+    let vsync = vsync_asked().unwrap_or(generated && !p.tearing);
+    // SAFETY: the presenter exclusively owns the swap chain; its copy is
+    // already on the drawing queue.
+    let mut status = unsafe {
+        if p.tearing && !vsync {
+            p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            p.swap_chain.Present(u32::from(vsync), DXGI_PRESENT(0))
+        }
+    };
+    const DXGI_ERROR_INVALID_CALL_CODE: i32 = 0x887A_0001u32 as i32;
+    if p.tearing && !vsync && status.0 == DXGI_ERROR_INVALID_CALL_CODE {
+        tracing::warn!("swap chain refused DXGI_PRESENT_ALLOW_TEARING; falling back to Present(0, 0)");
+        p.tearing = false;
+        status = unsafe { p.swap_chain.Present(0, DXGI_PRESENT(0)) };
+    }
+    if generated && let Some(fg) = &mut p.framegen {
+        if status.is_ok() {
+            fg.presented(&p.swap_chain, frame);
+        } else {
+            tracing::warn!(?status, frame, "FidelityFX frame generation: present failed; off");
+            fg.disable(&p.swap_chain);
+        }
+    }
+    showing.next("the frame meter");
+    if status == windows::Win32::Foundation::S_OK {
+        p.panel.frame(p.meter.line_due());
+    }
+    let presented = p.meter.record_present(p.hwnd, status);
+    if !presented && status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
+        p.meter.record_occluded(p.hwnd);
+    }
+    showing.end();
+    presented
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 /// Makes the frame meter's lines of every 5 s: on a thread of ours
@@ -11963,6 +12071,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _p2_pres = crate::phase2_prof::span(crate::phase2_prof::t::SUB_PRESENT);
+        wait_aside_present();
         wait_late_sent();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -11986,7 +12095,14 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
-        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut presenter = loop {
+            wait_aside_present();
+            let p = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            if !PRESENT_BUSY.load(Ordering::Acquire) { break p; }
+            // A concurrent caller published between the wait and lock.
+            // Release the presenter so the worker can finish.
+            drop(p);
+        };
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -12251,38 +12367,21 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
-            // With VICTORY_ALLOW_TEARING=1 (and VSync off), present without
-            // 60 Hz VSync quantization so frame-gen does not drop 30 -> 20 -> 15.
-            let vsync = vsync_asked().unwrap_or(generated && !p.tearing);
-            let mut status = if p.tearing && !vsync {
-                p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING)
-            } else {
-                p.swap_chain.Present(u32::from(vsync), DXGI_PRESENT(0))
-            };
-            const DXGI_ERROR_INVALID_CALL_CODE: i32 = 0x887A_0001u32 as i32;
-            if p.tearing && !vsync && status.0 == DXGI_ERROR_INVALID_CALL_CODE {
-                tracing::warn!("swap chain refused DXGI_PRESENT_ALLOW_TEARING; falling back to Present(0, 0)");
-                p.tearing = false;
-                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            }
-            if generated && let Some(fg) = &mut p.framegen {
-                if status.is_ok() {
-                    fg.presented(&p.swap_chain, frame);
-                } else {
-                    tracing::warn!(?status, frame, "FidelityFX frame generation: present failed; off");
-                    fg.disable(&p.swap_chain);
+            // Only the already-detached late present path can return
+            // before DXGI. Readback/probe presents retain their exact result.
+            if slot.is_some() && let Some(worker) = aside_present_worker() {
+                let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                wait_late_sent();
+                if hand_aside_present(worker, AsidePresent {
+                    frame, generated, _base: texture.clone(),
+                    _overlay: overlay.map(|(o, _)| o.clone()),
+                }) {
+                    // The worker records the actual HRESULT and frame count.
+                    // None means there is no synchronous black-frame probe.
+                    return None;
                 }
             }
-            showing.next("the frame meter");
-            if status == windows::Win32::Foundation::S_OK {
-                p.panel.frame(p.meter.line_due());
-            }
-            let presented = p.meter.record_present(p.hwnd, status);
-            if !presented && status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED {
-                p.meter.record_occluded(p.hwnd);
-            }
-            showing.end();
+            let presented = finish_present(p, generated, frame);
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
