@@ -3517,6 +3517,8 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
     if !aliased.is_empty() {
         let one = open_one_view();
+        #[cfg(feature = "diagnostics")]
+        let mut cleared_aliases = 0u64;
         for block in aliased {
             g.aliased.remove(block);
             let others: Vec<usize> = match given {
@@ -3529,7 +3531,13 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                 crate::descriptor::host::remapped(other * BLOCK, BLOCK);
                 if one {
                     // Before the first can be written.
-                    g.clean.remove(other);
+                    // Count the actual clean-to-dirty transition, not repeated aliases.
+                    let was_clean = g.clean.remove(other);
+                    #[cfg(feature = "diagnostics")]
+                    if was_clean && !(first..last).contains(&other) {
+                        cleared_aliases += 1;
+                    }
+                    let _ = was_clean;
                     PUBLISHED.clear(other);
                     continue;
                 }
@@ -3540,7 +3548,10 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
             }
         }
         #[cfg(feature = "diagnostics")]
-        ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
+        ALIASES[1].fetch_add(
+            if one { cleared_aliases } else { (blocks.len() - here) as u64 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     unguard(g, &blocks);
     here
