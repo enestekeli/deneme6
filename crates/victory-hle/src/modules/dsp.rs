@@ -9,16 +9,16 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! The transforms themselves are not computed: the hardware takes impulse
-//! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! Experimental mono convolution uses the coprocessor's partitioned
+//! response layout. The baseline and unsupported layouts remain silent.
+// Adapted from lobomfz/VIctory-xmem 11575d5 (GPL-3.0-or-later).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+mod convolve;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -61,6 +61,7 @@ pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    convolver: Option<Box<convolve::Convolver>>,
     status: Box<Status>,
 }
 
@@ -130,6 +131,64 @@ fn valid(desc: &StreamDesc) -> bool {
     shape && (options & STEREO_OPTIONS == 0 || channels == 2)
 }
 
+type IrKey = (usize, usize, u64, u64);
+type IrCache = HashMap<IrKey, convolve::Parts>;
+static IR_CACHE: Mutex<Option<IrCache>> = Mutex::new(None);
+const IR_CACHE_BYTES: usize = 16 << 20;
+const IR_CACHE_ENTRIES: usize = 64;
+const MAX_IR_FLOATS: usize = 1 << 18;
+
+fn convolve_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_some_and(|v| v == "1"))
+}
+
+fn parts_bytes(parts: &convolve::Parts) -> usize {
+    parts.iter().map(|(re, im)| (re.len() + im.len()) * size_of::<f32>()).sum()
+}
+
+/// Cache only immutable spectra, not each stream's mutable overlap state.
+fn convolver(desc: &StreamDesc) -> Option<Box<convolve::Convolver>> {
+    if !convolve_enabled() { return None; }
+    let (kind, frames, channels, floats, ir) =
+        (desc.kind, desc.frames, desc.channels, desc.ir_floats as usize, desc.ir);
+    if kind != CONVOLUTION || channels != 1 || ir.is_null()
+        || (ir as usize) % align_of::<f32>() != 0
+        || floats == 0 || floats > MAX_IR_FLOATS {
+        return None;
+    }
+    // SAFETY: the guest's activation description names its readable IR.
+    let data = unsafe { std::slice::from_raw_parts(ir, floats) };
+    let block = frames as usize;
+    let key = convolve::layout_key(data, block)?;
+    let fft = convolve::Fft::shared(2 * block);
+    let cached = {
+        let cache = IR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.as_ref().and_then(|map| map.get(&key).cloned())
+    };
+    let parts = if let Some(parts) = cached {
+        parts
+    } else {
+        // Keep FFT work outside the global cache lock.
+        let response = convolve::response(data, block, &fft)?;
+        let parts = convolve::prepare_parts(&response, block, &fft);
+        let mut cache = IR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(&key) {
+            Arc::clone(existing)
+        } else {
+            let used: usize = map.values().map(parts_bytes).sum();
+            if map.len() < IR_CACHE_ENTRIES && parts_bytes(&parts) <= IR_CACHE_BYTES.saturating_sub(used) {
+                map.insert(key, Arc::clone(&parts));
+            }
+            parts
+        }
+    };
+    let convolver = convolve::Convolver::from_parts(parts, block, fft);
+    tracing::debug!(frames, floats, partitions = convolver.partitions(), "audio DSP convolution");
+    Some(Box::new(convolver))
+}
+
 pub extern "system" fn XDspActivate(
     dsp: *mut Dsp,
     desc: *const StreamDesc,
@@ -168,6 +227,7 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
+        convolver: convolver(desc),
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -195,7 +255,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes one block using the experimental convolution, or silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -208,8 +268,21 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        if let Some(convolver) = stream.convolver.as_mut() {
+            // Stage into reusable memory first; input and output may alias.
+            let input = convolver.input_buf();
+            if command.input.is_null() {
+                input.fill(0.0);
+            } else {
+                // SAFETY: one mono block; the input borrow ends before output.
+                input.copy_from_slice(unsafe { std::slice::from_raw_parts(command.input, samples) });
+            }
+            let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+            convolver.process_buffered(output);
+        } else {
+            // SAFETY: the title's output buffer holds one block.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
