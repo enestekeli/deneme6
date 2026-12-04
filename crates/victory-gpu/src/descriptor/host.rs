@@ -1275,27 +1275,27 @@ impl TextureQueue {
         if w.mapped > 0 { 2 } else if w.looks > 0 { 1 } else { 0 }
     }
 
-    fn index_waiting(&mut self, index: u32, w: &Waiting, add: bool) {
+    fn index_waiting(by_due: &mut std::collections::BTreeSet<(u64, u32)>, kinds: &mut [u64; 3], index: u32, w: &Waiting, add: bool) {
         let kind = Self::kind(w);
         if add {
-            self.by_due.insert((w.due, index));
-            self.kinds[kind] += 1;
+            let inserted = by_due.insert((w.due, index));
+            debug_assert!(inserted);
+            kinds[kind] += 1;
         } else {
-            self.by_due.remove(&(w.due, index));
-            self.kinds[kind] -= 1;
+            let removed = by_due.remove(&(w.due, index));
+            debug_assert!(removed);
+            kinds[kind] -= 1;
         }
     }
 
     fn insert(&mut self, index: u32, waiting: Waiting) {
         // Replacing a generation invalidates any old full-card hold.
         self.held.remove(&index);
-        let old = self.slots.remove(&index);
-        if let Some(ref w) = old {
-            self.index_waiting(index, w, false);
+        if let Some(w) = self.slots.get(&index) {
+            Self::index_waiting(&mut self.by_due, &mut self.kinds, index, w, false);
         }
-        self.index_waiting(index, &waiting, true);
-        self.slots.insert(index, waiting);
-        if old.is_none() {
+        Self::index_waiting(&mut self.by_due, &mut self.kinds, index, &waiting, true);
+        if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
     }
@@ -1303,7 +1303,7 @@ impl TextureQueue {
     fn take_out(&mut self, index: u32) -> bool {
         self.held.remove(&index);
         if let Some(w) = self.slots.remove(&index) {
-            self.index_waiting(index, &w, false);
+            Self::index_waiting(&mut self.by_due, &mut self.kinds, index, &w, false);
             self.queued.set(index, false);
             true
         } else {
@@ -1482,12 +1482,22 @@ impl TextureQueue {
     }
 
     fn edit_wait(&mut self, index: u32, write: u64, edit: impl FnOnce(&mut Waiting)) -> bool {
-        if self.same(index, write).is_none() { return false; }
-        let mut w = self.slots.remove(&index).expect("checked slot");
-        self.index_waiting(index, &w, false);
-        edit(&mut w);
-        self.index_waiting(index, &w, true);
-        self.slots.insert(index, w);
+        let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
+            return false;
+        };
+        let old_due = w.due;
+        let old_kind = Self::kind(w);
+        edit(w);
+        if old_due != w.due {
+            let removed = self.by_due.remove(&(old_due, index));
+            let inserted = self.by_due.insert((w.due, index));
+            debug_assert!(removed && inserted);
+        }
+        let new_kind = Self::kind(w);
+        if old_kind != new_kind {
+            self.kinds[old_kind] -= 1;
+            self.kinds[new_kind] += 1;
+        }
         true
     }
 
@@ -1596,6 +1606,40 @@ impl TextureQueue {
     fn census(&self, frame: u64) -> [u64; 5] {
         self.due_and_census(frame, false).1
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_texture_queue_matches_full_scan_under_mixed_updates() {
+    let mut q = TextureQueue::default();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for frame in 1..4000u64 {
+        for _ in 0..4 {
+            let index = next(300) as u32;
+            let write = q.slots.get(&index).map_or(0, |w| w.write);
+            match next(12) {
+                0 | 1 => q.written(index, frame, frame + next(3), next(4) == 0),
+                2 => q.later(index, write, frame, 1 + next(64)),
+                3 => q.hold(index, write, frame + next(20)),
+                4 => { let _ = q.room(frame); }
+                5 => q.retry(index, write, frame + next(20)),
+                6 => q.partly(index, write, frame + next(8), 1 + next(4096)),
+                7 => q.recheck(index, write, frame + next(40), TextureRecheck::default()),
+                8 => q.changed(index, frame, frame + next(5)),
+                9 => q.done(index, write),
+                10 => q.remove(index),
+                _ => q.done(index, write.wrapping_add(1)),
+            }
+        }
+        q.check_due_index(frame + next(3));
+    }
+    q.check_due_index(u64::MAX);
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
