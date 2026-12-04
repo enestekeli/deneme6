@@ -106,6 +106,33 @@ pub(super) fn writing(drawing: &ID3D12CommandQueue, mut copies: Vec<u64>) -> Wri
     Writes(copies)
 }
 
+/// Does a writer outside the landing group still own any requested copy?
+/// A future split sender must keep reservations visible until the actual
+/// GPU work has completed, not just until its command lists are prepared.
+fn has_other_writers(
+    writers: &HashMap<u64, u32>,
+    copies: &[u64],
+    ours: &HashMap<u64, u32>,
+) -> bool {
+    copies.iter().any(|id| {
+        writers.get(id).copied().unwrap_or(0) > ours.get(id).copied().unwrap_or(0)
+    })
+}
+
+fn landing_counts<'a>(copies: &[u64], landing: impl Iterator<Item = &'a [u64]>) -> HashMap<u64, u32> {
+    let mut ours = HashMap::new();
+    for writes in landing {
+        for id in writes {
+            // The fetch cares only about its own copies, not all of the
+            // buffers written by the landing flights.
+            if copies.binary_search(id).is_ok() {
+                *ours.entry(*id).or_insert(0) += 1;
+            }
+        }
+    }
+    ours
+}
+
 /// A fetch of `copies` (each may come several times) for the flights whose
 /// plans' counts are `landing`: whether it may go to the copy queue. If so it
 /// is named here, with the value it will signal on `fence`; else a
@@ -120,18 +147,10 @@ pub(super) fn may_copy<'a>(
     let mut copies: Vec<u64> = copies.collect();
     copies.sort_unstable();
     copies.dedup();
-    let mut ours: HashMap<u64, u32> = HashMap::new();
-    for writes in landing {
-        for id in writes.copies() {
-            *ours.entry(*id).or_insert(0) += 1;
-        }
-    }
+    let ours = landing_counts(&copies, landing.map(Writes::copies));
     let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let guard = guard.get_or_insert_with(Guard::default);
-    let others = copies
-        .iter()
-        .any(|id| guard.writers.get(id).copied().unwrap_or(0) > ours.get(id).copied().unwrap_or(0));
-    if others {
+    if has_other_writers(&guard.writers, &copies, &ours) {
         STATS[1].fetch_add(1, Relaxed);
         return false;
     }
@@ -157,6 +176,37 @@ pub(super) fn fetched(value: u64) {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+
+    #[test]
+    fn pending_writer_outside_landing_blocks_only_overlapping_fetches() {
+        // Two landing flights own 10; another (potentially only prepared)
+        // writer owns 10 and 30. An unrelated writer must not block 20.
+        let writers = HashMap::from([(10, 3), (20, 1), (30, 1), (40, 4)]);
+        let a = [10, 20];
+        let b = [10];
+        let copies = [10, 20];
+        let ours = landing_counts(&copies, [a.as_slice(), b.as_slice()].into_iter());
+        assert_eq!(ours, HashMap::from([(10, 2), (20, 1)]));
+        assert!(has_other_writers(&writers, &copies, &ours));
+        assert!(!has_other_writers(&writers, &[20], &ours));
+        assert!(has_other_writers(&writers, &[30], &ours));
+        assert!(!has_other_writers(&writers, &[50], &ours));
+        assert!(!has_other_writers(&writers, &[], &ours));
+        let completed = HashMap::from([(10, 2), (20, 1), (40, 4)]);
+        assert!(!has_other_writers(&completed, &copies, &ours));
+    }
+
+    #[test]
+    fn landing_counts_ignore_unrequested_copies_and_count_each_flight() {
+        let a = [1, 2, 3, 5];
+        let b = [2, 4, 5];
+        assert_eq!(
+            landing_counts(&[2, 5, 9], [a.as_slice(), b.as_slice()].into_iter()),
+            HashMap::from([(2, 2), (5, 2)])
+        );
+        assert!(landing_counts(&[], [a.as_slice()].into_iter()).is_empty());
+        assert!(landing_counts(&[2], std::iter::empty()).is_empty());
+    }
 
     /// Counts come and go with the submissions; a fetch of a copy a
     /// submission in the air writes is refused, of one only landing
