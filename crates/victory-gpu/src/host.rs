@@ -3151,6 +3151,7 @@ struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
+    compare_record: Option<CompareRecording>,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -3631,7 +3632,47 @@ static DRAW_SENT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// A closed command group. The producer publishes its complete hazard
 /// metadata before allowing the next submission to prepare. The next
 /// submission cannot queue its own upload/compare work until the receipt.
+/// Immutable compare inputs. The plan reserves result offsets and keeps the
+/// prelude until the signalled flight lands; the sender need not take CARD_WORK
+/// or consult mutable shadow metadata to record these dispatches.
+struct CompareRecording {
+    prelude: Prelude,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    differs: ID3D12Resource,
+    jobs: Vec<(ID3D12Resource, ID3D12Resource, crate::shadow::CardSpan, u32, u32, u32)>,
+}
+
+impl CompareRecording {
+    fn record(self) -> windows::core::Result<()> {
+        let _p2_cmp = crate::phase2_prof::span(crate::phase2_prof::t::CB_COMPARE);
+        let (allocator, list) = &self.prelude;
+        // SAFETY: allocator and list are exclusively reserved by this
+        // flight, which cannot retire until the sender signals its fence.
+        unsafe {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+            crate::phase2_prof::inc(crate::phase2_prof::c::COM_BARRIER);
+            list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetComputeRootUnorderedAccessView(3, self.differs.GetGPUVirtualAddress());
+            for (buffer, before, span, size, at, mode) in &self.jobs {
+                list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                crate::phase2_prof::inc(crate::phase2_prof::c::COM_DISPATCH);
+                crate::phase2_prof::inc(crate::phase2_prof::c::CB_COMPARE_PASSES);
+                crate::phase2_prof::inc_by(crate::phase2_prof::c::CB_COMPARE_BYTES, u64::from(span.pieces) * 65536);
+                card_pass(list, span, *size, *at, *mode);
+                CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+            }
+            list.Close()
+        }
+    }
+}
+
 struct LateGroup {
+    compare_record: Option<CompareRecording>,
     lists: Vec<Option<ID3D12CommandList>>,
     cuts: Vec<usize>,
     target: u64,
@@ -5818,7 +5859,7 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, defer_compare: bool) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5883,7 +5924,7 @@ impl Host {
         };
         taking.end();
         let take = CardTake { declared, looked, sent_as, dirty, whole, own };
-        self.card_record(take, work, order, writes, flown)
+        self.card_record(take, work, order, writes, flown, defer_compare)
     }
 
     /// Record the already captured card upload and compare plan. This is
@@ -5897,6 +5938,7 @@ impl Host {
         order: Option<std::sync::MutexGuard<'_, u64>>,
         writes: Option<fetchguard::Writes>,
         flown: bool,
+        defer_compare: bool,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake { declared, looked, sent_as, dirty, whole, own } = take;
@@ -6044,6 +6086,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
+            compare_record: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,
@@ -6103,53 +6146,25 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let _p2_cmp = crate::phase2_prof::span(crate::phase2_prof::t::CB_COMPARE);
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
-            let (allocator, list) = &check;
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    crate::phase2_prof::inc(crate::phase2_prof::c::COM_BARRIER);
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
-                        crate::phase2_prof::inc(crate::phase2_prof::c::COM_DISPATCH);
-                        crate::phase2_prof::inc(crate::phase2_prof::c::CB_COMPARE_PASSES);
-                        crate::phase2_prof::inc_by(crate::phase2_prof::c::CB_COMPARE_BYTES, u64::from(r.span.pieces) * 65536);
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    list.Close()?;
-                    list.cast()
-                })()
+            let jobs = plan.ranges.iter().filter(|r| r.compared).filter_map(|r| {
+                let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                    return None;
+                };
+                Some((r.shadow.buffer.clone(), before.clone(), r.span, size as u32, r.at,
+                    if flown && !r.picked { 2 } else { 1 }))
+            }).collect();
+            let recording = CompareRecording {
+                prelude: check.clone(), root: work.root.clone(), pso: work.pso.clone(),
+                differs: work.differs.0.clone(), jobs,
             };
-            match recorded {
-                Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+            plan.check = Some(check.1.cast().unwrap_or_else(|e| fail(format_args!("compare list interface unavailable ({e})"))));
+            if defer_compare {
+                plan.compare_record = Some(recording);
+            } else if let Err(e) = recording.record() {
+                fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})"));
             }
             plan.lists.push((true, check));
         }
@@ -7284,6 +7299,9 @@ impl Host {
 
     fn dispatch_late_group(&self, mut group: LateGroup) -> windows::core::Result<()> {
         wait_aside_present();
+        if let Some(compare) = group.compare_record.take() {
+            compare.record()?;
+        }
         let deferred = group.heaps.is_some() || group.slots.is_some();
         if let Some(heaps) = group.heaps.take() {
             heaps.wait();
@@ -7325,7 +7343,10 @@ impl Host {
             let bytes = (group.lists.capacity() as u64)
                 .saturating_mul(size_of::<Option<ID3D12CommandList>>() as u64)
                 .saturating_add((group.cuts.capacity() as u64).saturating_mul(size_of::<usize>() as u64))
-                .saturating_add(group.slots.as_ref().map_or(0, card_steps::Slots::bytes));
+                .saturating_add(group.slots.as_ref().map_or(0, card_steps::Slots::bytes))
+                .saturating_add(group.compare_record.as_ref().map_or(0, |c| {
+                    (c.jobs.capacity() as u64).saturating_mul(size_of::<(ID3D12Resource, ID3D12Resource, crate::shadow::CardSpan, u32, u32, u32)>() as u64)
+                }));
             let accepted = sender.lock().unwrap_or_else(|e| e.into_inner()).try_push(group, bytes);
             match accepted {
                 Ok(receipt) => return Some(receipt),
@@ -7712,9 +7733,9 @@ impl Host {
         // previous group's drawing fence, even if CPU preparation overlapped.
         wait_aside_present();
         wait_late_sent();
-        let card = {
+        let mut card = {
             let _p2_cb = crate::phase2_prof::span(crate::phase2_prof::t::SUB_CARD_BEFORE);
-            self.card_before(&declared, &picked, flown)
+            self.card_before(&declared, &picked, flown, late && ordered_sender().is_some())
         };
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -7774,7 +7795,8 @@ impl Host {
             // the allocators, uploads and compare plan alive. While the sender
             // queues it, finish assembling the flight metadata.
             let had_slots = slots.is_some() || heaps.is_some();
-            let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted, slots, heaps });
+            let compare_record = card.as_mut().and_then(|c| c.compare_record.take());
+            let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted, slots, heaps, compare_record });
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
