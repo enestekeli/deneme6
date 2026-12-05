@@ -1053,6 +1053,7 @@ pub(crate) struct Direct {
     provider: u64,
     ml: bool,
     key: Option<([u32; 2], [u32; 2], u32)>,
+    scene: Option<ID3D12Resource>,
     output: Option<ID3D12Resource>,
     next_id: u64,
     last_frame: Option<u64>,
@@ -1066,7 +1067,7 @@ impl Direct {
         let ml = loaded_version() == 4 && api.ml_providers.is_some();
         let provider = if ml { api.ml_providers? } else { api.legacy_providers? };
         Some(Self { api, context: None, provider: provider.generator, ml, key: None,
-            output: None, next_id: 0, last_frame: None, blocked: false })
+            scene: None, output: None, next_id: 0, last_frame: None, blocked: false })
     }
 
     pub(crate) fn skipped(&mut self) {
@@ -1090,6 +1091,7 @@ impl Direct {
         use windows::Win32::Graphics::Direct3D12::*;
         // Every earlier direct command list was waited for by the host.
         self.context = None;
+        self.scene = None;
         self.output = None;
         self.key = None;
         self.last_frame = None;
@@ -1102,23 +1104,28 @@ impl Direct {
         let Ok(context) = Context::create(self.api, &mut args.header) else { return false; };
         let (id, name) = context.provider();
         if id != self.provider || if self.ml { name != "4.0.2" } else { !name.starts_with("3.") } { return false; }
-        let mut output: Option<ID3D12Resource> = None;
-        let result = unsafe {
-            device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                D3D12_HEAP_FLAG_NONE,
-                &D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: u64::from(display[0]), Height: display[1],
-                    DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                    ..Default::default()
-                },
-                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, None, &mut output)
+        let texture = |flags| {
+            let mut output: Option<ID3D12Resource> = None;
+            let result = unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: u64::from(display[0]), Height: display[1],
+                        DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: flags,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, None, &mut output)
+            };
+            result.ok().and(output)
         };
-        if result.is_err() || output.is_none() { return false; }
+        let Some(scene) = texture(D3D12_RESOURCE_FLAG_NONE) else { return false; };
+        let Some(output) = texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) else { return false; };
         self.context = Some(context);
-        self.output = output;
+        self.scene = Some(scene);
+        self.output = Some(output);
         self.key = Some(key);
         tracing::info!(provider = name, ?display, ?render, "native direct FG generator, no swapchain proxy");
         true
@@ -1176,19 +1183,34 @@ impl Direct {
         self.next_id += 1;
         self.last_frame = Some(frame);
         let output = self.output.as_ref()?.clone();
+        let owned_scene = self.scene.as_ref()?.clone();
         let read_state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-        if source_state != read_state { unsafe { list.list.ResourceBarrier(&[crate::host::transition(scene, source_state, read_state)]) }; }
+        // Copy the compatible title plane into a typed, owned SDK input.
+        // The SDK never receives a typeless or title-owned scene resource.
+        let mut before = vec![crate::host::transition(&owned_scene, read_state, D3D12_RESOURCE_STATE_COPY_DEST)];
+        if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            before.push(crate::host::transition(scene, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        unsafe {
+            list.list.ResourceBarrier(&before);
+            list.list.CopyResource(&owned_scene, scene);
+            let mut after = vec![crate::host::transition(&owned_scene, D3D12_RESOURCE_STATE_COPY_DEST, read_state)];
+            if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                after.push(crate::host::transition(scene, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state));
+            }
+            list.list.ResourceBarrier(&after);
+        }
         list.keep(scene);
+        list.keep(&owned_scene);
         list.keep(&output);
         let resource = |r: &ID3D12Resource, usage| Resource { resource: r.as_raw(),
             description: [2, RGBA8_UNORM, display[0], display[1], 1, 1, 0, usage],
             state: FFX_COMPUTE_READ | (1 << 3) };
         let mut dispatch = Generate { header: header(DIRECT_DISPATCH), list: list.list.as_raw(),
-            color: resource(scene, 0), output: [resource(&output, 1 << 1), empty, empty, empty],
+            color: resource(&owned_scene, 0), output: [resource(&output, 1 << 1), empty, empty, empty],
             count: 1, reset, transfer: 0, luminance: [0.0, 0.0],
             rect: [0, 0, display[0] as i32, display[1] as i32], id };
         let code = g.dispatch(&mut dispatch.header);
-        if source_state != read_state { unsafe { list.list.ResourceBarrier(&[crate::host::transition(scene, read_state, source_state)]) }; }
         if code != OK {
             tracing::warn!(code, "native direct FG dispatch failed");
             self.blocked = true; return None;
