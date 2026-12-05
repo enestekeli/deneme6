@@ -2737,6 +2737,33 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    #[cfg(windows)]
+    #[test]
+    fn count_batch_nested_scope_accumulates_on_same_thread() {
+        assert!(COUNT_BATCH.get().is_none());
+        let outer = CountBatch::begin();
+        count_add(2, 3);
+        {
+            let _inner = CountBatch::begin();
+            count_add(5, 7);
+        }
+        assert_eq!(COUNT_BATCH.get(), Some([7, 10]));
+        // Avoid publishing synthetic counters to the parallel test suite.
+        COUNT_BATCH.set(None);
+        drop(outer);
+        assert!(COUNT_BATCH.get().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn target_handle_stack_preserves_overflow_order() {
+        let mut handles = crate::draw::Few::<u64, 8>::default();
+        for i in 0..17 {
+            handles.push(128 * i);
+        }
+        assert_eq!(&*handles, (0..17).map(|i| 128 * i).collect::<Vec<_>>());
+    }
+
     /// Titles leave the padding after a type-0 location's subresource index
     /// unset: the index is the low half whatever the high half holds.
     #[test]
