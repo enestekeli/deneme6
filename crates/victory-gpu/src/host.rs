@@ -3722,10 +3722,10 @@ static RELAY_COPY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 
 fn wait_late_sent() {
     let mut pending = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((receipt, _)) = pending.take() {
-        if let Err(e) = receipt.wait() {
-            fail(format_args!("ordered D3D12 sender failed: {e:?}"));
-        }
+    if let Some((receipt, _)) = pending.take()
+        && let Err(e) = receipt.wait()
+    {
+        fail(format_args!("ordered D3D12 sender failed: {e:?}"));
     }
 }
 
@@ -7761,10 +7761,10 @@ impl Host {
         // OFF_LINE moves the wait for an existing heap-sync round onto
         // the same sender as deferred descriptor writes. Do not start a
         // later producer while those descriptor operations remain pending.
-        if !defer_slots {
-            if let Some(heaps) = heaps.take() {
-                heaps.wait();
-            }
+        if !defer_slots
+            && let Some(heaps) = heaps.take()
+        {
+            heaps.wait();
         }
         let slots = own.as_ref().and_then(card_steps::Taken::take_slots);
         if slots.is_none() && heaps.is_none() {
@@ -11524,10 +11524,10 @@ static PRESENT_RECEIPT: Mutex<Option<crate::submit_handoff::Receipt>> = Mutex::n
 
 fn wait_aside_present() {
     let mut receipt = PRESENT_RECEIPT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(receipt) = receipt.take() {
-        if let Err(e) = receipt.wait() {
-            fail(format_args!("native Present worker failed: {e:?}"));
-        }
+    if let Some(receipt) = receipt.take()
+        && let Err(e) = receipt.wait()
+    {
+        fail(format_args!("native Present worker failed: {e:?}"));
     }
 }
 
