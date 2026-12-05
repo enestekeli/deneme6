@@ -51,6 +51,7 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    Alpha,
     /// Gives reflection rays that found nothing the sky probe's light
     /// (`sr_tracing:CS_RayMiss`). Without rays that is every reflection: the
     /// open sky at full strength in eyes and on wet or glossy surfaces even
@@ -67,6 +68,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if has(b"CS_RayMiss_de6b91a6") {
         Some(Role::Reflect)
     } else {
@@ -82,6 +85,7 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 /// Where the ray-miss program writes the light of missed reflection rays
 /// (float RGB; its only image store).
 pub(crate) const REFLECT: (u8, u32) = (1, 104);
@@ -128,6 +132,16 @@ pub(crate) fn on() -> bool {
 
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+// Opt-in for this fork: preserve its existing lighting baseline.
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| alpha_from(&std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default()))
+}
+
+fn alpha_from(set: &str) -> f32 {
+    set.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -617,6 +631,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     if role == Role::Reflect && (constant > 0.0 || reflect() == 0.0) {
         return false;
     }
@@ -648,7 +665,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         4.0
     };
     words[9] = most.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
@@ -679,7 +696,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
@@ -696,6 +713,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alpha_setting_rejects_invalid_values() {
+        for s in ["", "0", "-1", "nan", "inf"] { assert_eq!(alpha_from(s), 0.0); }
+        assert_eq!(alpha_from(" 1 "), 1.0);
+        assert_eq!(role(b"CS_SpatialFilterAlpha_08e7839f_Wrapped"), Some(Role::Alpha));
+    }
 
     #[test]
     fn settings() {
