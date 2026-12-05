@@ -1067,6 +1067,16 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Nonblocking publication guard: prevents a new host submission while
+/// switching descriptor-visible generations. Never wait on this lock from
+/// inside a resource or descriptor lock.
+pub(crate) fn idle_submission_guard() -> Option<std::sync::MutexGuard<'static, u64>> {
+    let host = made_host()?;
+    let guard = host.submitted.try_lock().ok()?;
+    let (started, finished) = submissions();
+    (started == finished).then_some(guard)
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
