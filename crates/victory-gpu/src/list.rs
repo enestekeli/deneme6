@@ -429,7 +429,7 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
         }
     }
     let window = trim_ms();
-    if window == 0 {
+    if window == 0 || crate::host::keep_host_buffers() {
         return;
     }
     // What none took in the window goes, the longest idle first (the bottom
