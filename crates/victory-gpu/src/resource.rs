@@ -1622,6 +1622,12 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     same.then_some(other)
 }
 
+#[cfg(windows)]
+pub(crate) fn private_alias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PRIVATE").is_some_and(|v| v == "1"))
+}
+
 /// Whether host copies are made on first use. On by default;
 /// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
 /// as before.
@@ -1699,9 +1705,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         const TEXTURE_2D: u32 = 3;
         // XMEM #550, first-use case only. A source target that becomes
         // known later needs a separate descriptor-safe replacement path.
-        static PRIVATE_ALIAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let private_alias = *PRIVATE_ALIAS.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PRIVATE").is_some_and(|v| v == "1"))
-            && alias_of(this).is_some();
+        let private_alias = private_alias_on() && alias_of(this).is_some();
         let mut tiled = None;
         let mut texture = None;
         let shape_fits = fills(&r.desc)
