@@ -4159,6 +4159,7 @@ impl HostHeap {
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
+            && !self.alias_null_slot(index, &view)
         {
             return Some(view);
         }
@@ -4182,7 +4183,7 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        if shown != key || self.alias_null_slot(index, &view) {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4304,6 +4305,26 @@ impl HostHeap {
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// A null descriptor may have the correct record key, but not the
+    /// host allocation that appeared later. Retry only recognized aliases;
+    /// live descriptors with a retained allocation are never rewritten here.
+    fn alias_null_slot(&self, index: u32, view: &View) -> bool {
+        if self.sampler || !crate::resource::private_alias_on()
+            || self.kept_raw.get(index as usize).is_none_or(|raw| raw.load(std::sync::atomic::Ordering::Acquire) != 0)
+        {
+            return false;
+        }
+        match view {
+            View::Shader(t, _) => crate::resource::alias_of(*t as crate::object::This).is_some(),
+            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                crate::resource::alias_candidate_at(at)
+                    && crate::resource::placed_known(at, resource).is_some_and(|t| crate::resource::alias_of(t).is_some())
+            }
+            _ => false,
+        }
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
