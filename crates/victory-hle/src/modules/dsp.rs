@@ -153,7 +153,7 @@ fn convolver(desc: &StreamDesc) -> Option<Box<convolve::Convolver>> {
     let (kind, frames, channels, floats, ir) =
         (desc.kind, desc.frames, desc.channels, desc.ir_floats as usize, desc.ir);
     if kind != CONVOLUTION || channels != 1 || ir.is_null()
-        || (ir as usize) % align_of::<f32>() != 0
+        || !(ir as usize).is_multiple_of(align_of::<f32>())
         || floats == 0 || floats > MAX_IR_FLOATS {
         return None;
     }
