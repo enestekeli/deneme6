@@ -3268,6 +3268,10 @@ struct Deferred {
 }
 
 impl Deferred {
+    fn first_alias_generation(&mut self, destination: u64, source: u64) -> bool {
+        self.alias_generations.insert(destination, source) != Some(source)
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -9622,7 +9626,7 @@ impl HostList {
     /// already used in this recording. Switching back to an older source
     /// must also copy again.
     pub(crate) fn first_alias_generation(&self, destination: u64, source: u64) -> bool {
-        self.deferred().alias_generations.insert(destination, source) != Some(source)
+        self.deferred().first_alias_generation(destination, source)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
