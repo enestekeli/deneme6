@@ -3341,7 +3341,21 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             let mut changed_in_place = false;
-            if let Some(mut checked) = host.texture_slot_checked(index, write) {
+            // A source registered after the view's first upload changes
+            // its ownership even when title bytes and fingerprints do not.
+            let gpu_alias = crate::resource::private_alias_on()
+                && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
+                    match view {
+                        View::Placed(false, resource, desc) if resource[0] != 1 => {
+                            let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            crate::resource::alias_candidate_at(at)
+                                && crate::resource::texture_at(at, &resource).is_some_and(|t| crate::resource::alias_of(t).is_some())
+                        }
+                        View::Shader(t, _) => crate::resource::alias_of(t as This).is_some(),
+                        _ => false,
+                    }
+                });
+            if !gpu_alias && let Some(mut checked) = host.texture_slot_checked(index, write) {
                 let TextureRecheck { address: at, bytes: len, fingerprint, unchanged_looks, uploaded, .. } =
                     checked;
                 if crate::texture::fingerprint(at, len) == fingerprint {
@@ -3405,7 +3419,7 @@ impl State {
             };
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            if !gpu_alias && let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
@@ -3478,7 +3492,7 @@ impl State {
                 // black until the card has room (`VICTORY_PRESSURE_LEVELS`;
                 // `resource::want_level` gives the levels back). 48 MiB of
                 // such copies a frame at most. (VIctory-NVIDIA 873d00c.)
-                let reduced = !has_its_texture && !swaps && {
+                let reduced = !gpu_alias && !has_its_texture && !swaps && {
                     const TEXTURE_2D_VIEW: u32 = 4;
                     let levels = crate::resource::pressure_levels();
                     match heap.handle(index).and_then(crate::descriptor::view) {
@@ -3699,6 +3713,12 @@ impl State {
                 tracing::error!(why, slot = index, "the host device went while textures picked by index were made ready; last: {text}");
                 crate::host::log_removal_context();
                 return;
+            }
+            if is_alias {
+                // GPU changes are not reported by CPU write-watch. Keep
+                // this slot due, subject to the normal per-pass budget.
+                host.texture_slot_done(index, write, Some((frame + 1, 0)));
+                continue;
             }
             let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
@@ -5889,9 +5909,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            if !aliased
+            let source = crate::resource::alias_of(*resource as This);
+            let aliased = source.is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // On the private-alias path a refused GPU copy must not
+            // overwrite a GPU-authored image with unrelated title bytes.
+            if !aliased && !(crate::resource::private_alias_on() && source.is_some())
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
             {
