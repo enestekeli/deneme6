@@ -1625,6 +1625,7 @@ fn build_placed_view(shape: &Shape, address: u64) -> View {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
