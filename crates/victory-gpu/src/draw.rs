@@ -3665,8 +3665,14 @@ impl State {
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 let _ = crate::residency::take_staging_deferred();
-                readable(list, sampled.kind, view);
+                let ready = readable_checked(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
+                if is_alias && !ready {
+                    // Do not publish a delayed descriptor whose GPU copy
+                    // was refused; retry under the next pass's budget.
+                    host.texture_slot_retry(index, write, frame + 1);
+                    continue;
+                }
             }
             // A staging buffer refused or put off (`crate::residency`) leaves
             // the slot due: marking it served would lose its only retry.
@@ -5877,6 +5883,11 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    let _ = readable_checked(list, kind, view);
+}
+
+fn readable_checked(list: &HostList, kind: ResourceType, view: &View) -> bool {
+    let mut ready = true;
     let _p2_rd = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_READABLE);
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -5913,7 +5924,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             let aliased = source.is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             // On the private-alias path a refused GPU copy must not
             // overwrite a GPU-authored image with unrelated title bytes.
-            if !aliased && !(crate::resource::private_alias_on() && source.is_some())
+            let gpu_only = crate::resource::private_alias_on() && source.is_some();
+            ready = !gpu_only || aliased;
+            if !aliased && !gpu_only
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
             {
@@ -5965,6 +5978,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+    ready
 }
 
 /// The pixel shaders whose draws get their slots listed
