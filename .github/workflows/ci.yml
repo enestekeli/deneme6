@@ -71,7 +71,8 @@ jobs:
           cargo test -p victory-gpu --lib --locked descriptor::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
-        run: cargo test -p victory-shader --lib --locked ir::
+        run: |
+          cargo test -p victory-shader --lib --locked ir::
       - name: Asset policy
         if: always()
         run: cargo test -p xtask --locked policy::tests::repository_passes_policy
