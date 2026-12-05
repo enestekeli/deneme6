@@ -52,6 +52,8 @@ const OVERRIDE_VERSION: u64 = 5;
 const PROVIDER_VERSION: u64 = 6;
 const CREATE: u64 = 0x20001;
 const CONFIGURE: u64 = 0x20002;
+const DIRECT_DISPATCH: u64 = 0x20003;
+const NO_SWAPCHAIN_CONTEXT_NOTIFY: u32 = 1 << 3;
 const PREPARE: u64 = 0x2000c;
 const VERSION: u64 = 0x2000e;
 const SWAPCHAIN_CREATE: u64 = 0x30006;
@@ -177,6 +179,11 @@ struct Generate {
     color: Resource,
     output: [Resource; 4],
     count: u32,
+    reset: bool,
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: [i32; 4],
+    id: u64,
 }
 
 #[repr(C)]
@@ -220,6 +227,11 @@ const _: () = {
     assert!(offset_of!(Generate, color) == 24);
     assert!(offset_of!(Generate, output) == 72);
     assert!(offset_of!(Generate, count) == 264);
+    assert!(offset_of!(Generate, reset) == 268);
+    assert!(offset_of!(Generate, transfer) == 272);
+    assert!(offset_of!(Generate, rect) == 284);
+    assert!(offset_of!(Generate, id) == 304);
+    assert!(size_of::<Generate>() == 312);
 };
 
 type CreateFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
@@ -1024,6 +1036,165 @@ impl Presentation {
                 self.last_logged_gen = generated;
             }
         }
+    }
+}
+
+/// Native direct generation experiment, adapted from XMEM f35459c.
+/// No proxy context, callbacks, extra graphics queue or VKD3D variables.
+/// The host must execute and wait this list before reusing or dropping it.
+pub(crate) fn direct_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT").is_some_and(|v| v == "1"))
+}
+
+pub(crate) struct Direct {
+    api: &'static Api,
+    context: Option<Context>,
+    provider: u64,
+    ml: bool,
+    key: Option<([u32; 2], [u32; 2], u32)>,
+    output: Option<ID3D12Resource>,
+    next_id: u64,
+    last_frame: Option<u64>,
+    blocked: bool,
+}
+
+impl Direct {
+    pub(crate) fn new() -> Option<Self> {
+        if !direct_requested() { return None; }
+        let api = api()?;
+        let ml = loaded_version() == 4 && api.ml_providers.is_some();
+        let provider = if ml { api.ml_providers? } else { api.legacy_providers? };
+        Some(Self { api, context: None, provider: provider.generator, ml, key: None,
+            output: None, next_id: 0, last_frame: None, blocked: false })
+    }
+
+    pub(crate) fn skipped(&mut self) {
+        self.last_frame = None;
+        ACTIVE.store(false, Ordering::Relaxed);
+        let _ = take_inputs();
+    }
+
+    /// Counts actual successful generated-frame Presents, not dispatches.
+    pub(crate) fn presented(&mut self, shown: bool) {
+        if shown {
+            TOTAL_GENERATED.fetch_add(1, Ordering::Relaxed);
+            ACTIVE.store(true, Ordering::Relaxed);
+        } else {
+            self.last_frame = None;
+            ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn renew(&mut self, device: &ID3D12Device, key: ([u32; 2], [u32; 2], u32)) -> bool {
+        use windows::Win32::Graphics::Direct3D12::*;
+        // Every earlier direct command list was waited for by the host.
+        self.context = None;
+        self.output = None;
+        self.key = None;
+        self.last_frame = None;
+        self.next_id = 0;
+        let (display, render, flags) = key;
+        let mut backend = BackendDx12 { header: header(BACKEND_DX12), device: device.as_raw() };
+        let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: (4 << 22) | 2 };
+        let mut provider = ProviderOverride { header: Header { kind: OVERRIDE_VERSION, next: &mut version.header }, id: self.provider };
+        let mut args = Create { header: Header { kind: CREATE, next: &mut provider.header }, flags, display, max_render: render, format: RGBA8_UNORM };
+        let Ok(context) = Context::create(self.api, &mut args.header) else { return false; };
+        let (id, name) = context.provider();
+        if id != self.provider || if self.ml { name != "4.0.2" } else { !name.starts_with("3.") } { return false; }
+        let mut output: Option<ID3D12Resource> = None;
+        let result = unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: u64::from(display[0]), Height: display[1],
+                    DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, None, &mut output)
+        };
+        if result.is_err() || output.is_none() { return false; }
+        self.context = Some(context);
+        self.output = output;
+        self.key = Some(key);
+        tracing::info!(provider = name, ?display, ?render, "native direct FG generator, no swapchain proxy");
+        true
+    }
+
+    /// Record Prepare and Dispatch into the caller's synchronous list.
+    /// On return the title source has its original state and the output
+    /// is in ALL_SHADER_RESOURCE. The list must run even after refusal.
+    pub(crate) fn record(&mut self, device: &ID3D12Device, list: &HostList,
+        scene: &ID3D12Resource, source_state: D3D12_RESOURCE_STATES, display: [u32; 2], frame: u64)
+        -> Option<ID3D12Resource>
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        if self.blocked { self.skipped(); return None; }
+        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
+            self.skipped(); return None;
+        };
+        let pose = if self.ml {
+            let Some(pose) = input.pose else { self.skipped(); return None; };
+            pose
+        } else { camera::Pose::LEGACY };
+        let key = (display, input.frame.render, input.frame.flags & MOTION_DEPTH_FLAGS);
+        if self.key != Some(key) && !self.renew(device, key) { self.blocked = true; self.skipped(); return None; }
+        let g = self.context.as_ref()?;
+        let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
+        let id = self.next_id;
+        let reset = input.frame.reset || self.last_frame.and_then(|f| f.checked_add(1)) != Some(frame);
+        let mut config = Configure {
+            header: header(CONFIGURE), swapchain: null_mut(), present_callback: null(), present_user: null_mut(),
+            generate_callback: None, generate_user: null_mut(), enabled: true, allow_async: false,
+            hudless: empty, flags: NO_SWAPCHAIN_CONTEXT_NOTIFY, only_generated: false,
+            rect: [0, 0, display[0] as i32, display[1] as i32], id,
+        };
+        let code = g.configure(&mut config);
+        if code != OK {
+            tracing::warn!(code, "native direct FG configuration refused; ordinary frames only");
+            self.blocked = true;
+            return None;
+        }
+        let mut barriers = Vec::new();
+        let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
+        let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+        if !barriers.is_empty() { unsafe { list.list.ResourceBarrier(&barriers) }; }
+        list.keep(&input.depth.texture);
+        list.keep(&input.motion.texture);
+        let mut prep = Prepare { header: header(PREPARE), id, flags: 0, list: list.list.as_raw(),
+            render: input.frame.render, jitter: input.frame.jitter, scale: input.frame.motion_scale,
+            time_ms: input.frame.frame_time_ms, reset, camera: input.frame.camera, depth, motion,
+            camera_position: pose.position, camera_up: pose.up, camera_right: pose.right, camera_forward: pose.forward };
+        let code = g.dispatch(&mut prep.header);
+        if code != OK {
+            tracing::warn!(code, "native direct FG Prepare failed");
+            self.blocked = true; return None;
+        }
+        self.next_id += 1;
+        self.last_frame = Some(frame);
+        let output = self.output.as_ref()?.clone();
+        let read_state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        if source_state != read_state { unsafe { list.list.ResourceBarrier(&[crate::host::transition(scene, source_state, read_state)]) }; }
+        list.keep(scene);
+        list.keep(&output);
+        let resource = |r: &ID3D12Resource, usage| Resource { resource: r.as_raw(),
+            description: [2, RGBA8_UNORM, display[0], display[1], 1, 1, 0, usage],
+            state: FFX_COMPUTE_READ | (1 << 3) };
+        let mut dispatch = Generate { header: header(DIRECT_DISPATCH), list: list.list.as_raw(),
+            color: resource(scene, 0), output: [resource(&output, 1 << 1), empty, empty, empty],
+            count: 1, reset, transfer: 0, luminance: [0.0, 0.0],
+            rect: [0, 0, display[0] as i32, display[1] as i32], id };
+        let code = g.dispatch(&mut dispatch.header);
+        if source_state != read_state { unsafe { list.list.ResourceBarrier(&[crate::host::transition(scene, read_state, source_state)]) }; }
+        if code != OK {
+            tracing::warn!(code, "native direct FG dispatch failed");
+            self.blocked = true; return None;
+        }
+        // Never present the reset/first frame as an interpolated frame.
+        (!reset && dispatch.count == 1).then_some(output)
     }
 }
 
