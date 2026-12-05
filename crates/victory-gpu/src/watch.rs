@@ -1307,10 +1307,16 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     let job = (ranges, done);
     let job = if let Some(worker) = worker {
         match worker.send(job) {
-            Ok(()) => return AskedFirst(receipt),
+            Ok(()) => {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!("VICTORY_ASK_FIRST: first early write-watch job accepted"));
+                return AskedFirst(receipt);
+            }
             Err(e) => e.0,
         }
     } else { job };
+    static FALLBACK: std::sync::Once = std::sync::Once::new();
+    FALLBACK.call_once(|| tracing::warn!("VICTORY_ASK_FIRST: worker unavailable; querying synchronously"));
     ask_once(&job.0);
     let _ = job.1.send(());
     AskedFirst(receipt)
@@ -1320,19 +1326,21 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
 /// Use the indexed Ahead coverage rather than scanning every held range.
 pub(crate) fn ask_more(ranges: &[(usize, usize)]) {
     if !once() { return; }
-    let held = {
+    let missing = {
         let j = journal();
-        j.kept.then(|| Ahead { ranges: j.ahead.ranges.clone(), most: j.ahead.most.clone() })
+        // Most submissions have complete coverage. Consult the existing
+        // indexed ranges in place instead of cloning both index vectors.
+        // Only atomic guard/view bits are read here; release the journal
+        // before taking Asking or invoking another kernel query.
+        j.kept.then(|| ranges.iter().any(|&(start, end)| {
+            start < end && !published(start, end) && !refused_as_view(start, end)
+                && !j.ahead.holds(start / PAGE, end.div_ceil(PAGE))
+        }))
     };
-    let Some(held) = held else {
-        ask_once(ranges);
-        return;
-    };
-    if ranges.iter().any(|&(start, end)| {
-        start < end && !published(start, end) && !refused_as_view(start, end)
-            && !held.holds(start / PAGE, end.div_ceil(PAGE))
-    }) {
-        ask_rest(ranges, false);
+    match missing {
+        None => ask_once(ranges),
+        Some(true) => ask_rest(ranges, false),
+        Some(false) => {}
     }
 }
 
