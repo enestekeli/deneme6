@@ -3228,14 +3228,44 @@ struct UploadPool {
 
 static UPLOAD_POOL: Mutex<UploadPool> = Mutex::new(UploadPool { kept: Vec::new(), bytes: 0 });
 
+fn cap_idle_upload_budget(base: u64, physical: u64, local_pct: u32) -> u64 {
+    // Only fence-retired, otherwise reusable list uploads are affected.
+    // Never cap live upload allocations or evict visible textures here.
+    if physical <= 128 << 20 {
+        0
+    } else if physical <= 512 << 20 || local_pct >= 95 {
+        base.min(16 << 20)
+    } else if physical <= 1024 << 20 || local_pct >= 90 {
+        base.min(32 << 20)
+    } else {
+        base
+    }
+}
+
 fn upload_pool_budget() -> u64 {
-    if crate::residency::critical_commit() {
+    let base = if crate::residency::critical_commit() {
         0
     } else if crate::residency::limited_host_ram() || crate::residency::pressured() {
         64 << 20
     } else {
         128 << 20
+    };
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_PRESSURE_CAP").is_some_and(|v| v == "1")) {
+        return base;
     }
+    cap_idle_upload_budget(base, CACHED_PHYSICAL_BYTES.load(Ordering::Relaxed), CACHED_LOCAL_PCT.load(Ordering::Relaxed))
+}
+
+#[test]
+fn idle_upload_cap_only_tightens_the_existing_budget() {
+    let mib = 1u64 << 20;
+    assert_eq!(cap_idle_upload_budget(64*mib, 2048*mib, 80), 64*mib);
+    assert_eq!(cap_idle_upload_budget(64*mib, 1024*mib, 80), 32*mib);
+    assert_eq!(cap_idle_upload_budget(64*mib, 512*mib, 80), 16*mib);
+    assert_eq!(cap_idle_upload_budget(64*mib, 128*mib, 80), 0);
+    assert_eq!(cap_idle_upload_budget(64*mib, 2048*mib, 95), 16*mib);
+    assert_eq!(cap_idle_upload_budget(0, u64::MAX, 0), 0);
 }
 
 fn upload_alloc_size(size: u64) -> u64 {
@@ -3295,6 +3325,8 @@ fn give_uploads(entries: Vec<UploadEntry>) {
 fn trim_upload_pool(budget: u64) {
     let gone: Vec<UploadEntry> = {
         let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        // A newer pressure sample may have arrived while waiting for the lock.
+        let budget = budget.min(upload_pool_budget());
         if pool.kept.is_empty() || pool.bytes <= budget {
             return;
         }
@@ -5293,15 +5325,26 @@ fn read_backs(list: &HostList, textures: bool) {
         }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+        let Some((source_pitch, source_bytes)) = readback_span(*row, *rows) else { continue; };
+        let read_range = D3D12_RANGE { Begin: 0, End: source_bytes };
+        let no_writes = D3D12_RANGE { Begin: 0, End: 0 };
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+            if buffer.Map(0, Some(&read_range), Some(&mut data)).is_ok() {
+                if data.is_null() {
+                    buffer.Unmap(0, Some(&no_writes));
+                    continue;
+                }
                 let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                if source_pitch == *row && *pitch == *row {
+                    std::ptr::copy_nonoverlapping(from, *at as *mut u8, source_bytes);
+                } else {
+                    for line in 0..*rows {
+                        std::ptr::copy_nonoverlapping(from.add(line * source_pitch), (*at as *mut u8).add(line * pitch), *row);
+                    }
                 }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
@@ -5316,10 +5359,29 @@ fn read_backs(list: &HostList, textures: bool) {
                         "walls trace: a read-back lands in title memory"
                     );
                 }
-                buffer.Unmap(0, None);
+                buffer.Unmap(0, Some(&no_writes));
             }
         }
     }
+}
+
+/// Extent of the bytes actually read, excluding final-row padding.
+fn readback_span(row: usize, rows: usize) -> Option<(usize, usize)> {
+    if row == 0 || rows == 0 { return None; }
+    let pitch = row.checked_next_multiple_of(256)?;
+    let bytes = pitch.checked_mul(rows - 1)?.checked_add(row)?;
+    Some((pitch, bytes))
+}
+
+#[test]
+fn readback_span_checks_padding_and_overflow() {
+    assert_eq!(readback_span(32, 1), Some((256, 32)));
+    assert_eq!(readback_span(32, 3), Some((256, 544)));
+    assert_eq!(readback_span(256, 3), Some((256, 768)));
+    assert_eq!(readback_span(0, 3), None);
+    assert_eq!(readback_span(32, 0), None);
+    assert_eq!(readback_span(usize::MAX, 2), None);
+    assert_eq!(readback_span(256, usize::MAX), None);
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
