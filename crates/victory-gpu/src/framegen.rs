@@ -1131,7 +1131,8 @@ impl Direct {
         self.scene = Some(scene);
         self.output = Some(output);
         self.key = Some(key);
-        tracing::info!(provider = name, ?display, ?render, "native direct FG generator, no swapchain proxy");
+        let screen = display;
+        tracing::info!(provider = name, ?screen, ?render, "native direct FG generator, no swapchain proxy");
         true
     }
 
