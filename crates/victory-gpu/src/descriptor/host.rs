@@ -2697,10 +2697,12 @@ impl HostHeap {
         if starts.is_empty() {
             return 0;
         }
-        let slots: Vec<u32> = {
+        let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
+        slots.sort_unstable();
+        slots.dedup();
         let mut remade = 0;
         for slot in slots {
             let _made = self.made.lock(slot);
@@ -2710,8 +2712,14 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
-            if let Some(kept) = make(&view, self.at(slot)) {
+            // Recheck that the slot still names the affected start. The
+            // placed index was sampled before taking its individual lock.
+            let View::Placed(_, _, desc) = &view else { continue; };
+            let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if !starts.contains(&start) { continue; }
+            if let Some(kept) = make_twinned(&view, self.at(slot), self.twin(slot)) {
                 self.put(slot);
+                self.twin_made(slot, twinned(&view));
                 self.keep(slot, kept);
                 remade += 1;
             }
@@ -2952,7 +2960,12 @@ impl HostHeap {
             {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
-                if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
+                let gpu_alias = crate::resource::alias_candidate_at(address)
+                    && placed_texture(&view).is_some_and(|resolved| match resolved {
+                        View::Shader(t, _) => crate::resource::alias_of(t as crate::object::This).is_some(),
+                        _ => false,
+                    });
+                if !gpu_alias && crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
                     TEX_HEALTH[1].fetch_add(1, Relaxed);
                     requeue.push(f.index);
