@@ -12,7 +12,7 @@ Primary references:
 | X02 | XMEM #355 | incremental sweep and texture creation lock reduction | staged native adaptation: ce78e31, 9c0c67f, 6c234a3 |
 | X03 | XMEM #512 | background landing with bounded backlog | staged: c2f2e58 |
 | X04 | XMEM #513 | guard lock contention, bounded claims | staged native applicable portion: 470c71d, 4b5af5d |
-| X05 | XMEM #550 | alias texture ownership and descriptor refresh | partial: 61fa583, cd44859, 3aab574 |
+| X05 | XMEM #550 | alias texture ownership and descriptor refresh | staged native alternative: 67aa5b4, b008666, d78322a, a54e4e8, 08614fc, 9cb095a; active allocation replacement intentionally deferred |
 | X06 | XMEM #557 | neutral color fallback, not integer/depth views | queued |
 | X07 | XMEM #511 | stack barrier arrays | queued |
 | X08 | XMEM #511 | batched list counters | queued |
@@ -62,3 +62,13 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 - 4b5af5d: collect newly mapped hole candidates outside the exclusive GUARDS lock and revalidate in batches of 32. Shared initial lookup and chunked protection already present. Upstream lazy materialization outside GUARDS requires a backend not present here; no claim of a fully lock-free journal.
 - cd44859 / 3aab574: the existing private-alias opt-in also bypasses CPU hash equality and ahead uploads for recognized bindless aliases, routing through readable() and the existing GPU alias-copy path. Full view-first resource replacement with canonical and placed descriptor rebuilding remains open: this fork has no upstream records.rs implementation, and changing a referenced allocation without coordinating recording/submission and descriptor lifetime is not safe. Do not mark #550 complete.
 - Last confirmed green CI: 6c571ee, run 47578304413, all four checks passed. New follow-up requires CI and native validation. No shader cache or game files changed. No FPS claims.
+
+## XMEM P0 alias lifetime follow-up
+
+- 67aa5b4: for opt-in private aliases, keep referenced allocations in place; the existing idle sweep may release an old CPU-filled allocation after its ordinary idle grace and both Arc/COM reference checks, and recreate a private full-mip texture on next use. Independently GPU-written allocations are excluded. New GPU source registration notifies the existing placed-slot remap queue.
+- b008666: recognized GPU aliases bypass title-memory mapping and fingerprint shortcuts and are requeued each frame under the existing bindless pass budget. Do not fall back to CPU uploads for a refused GPU-authored alias.
+- d78322a: keep Arc ownership during alias-copy recording, copy a validated held mip suffix for reduced single-layer 2D allocations without changing a live descriptor's target. Include source subresource offset in cached footprint identity. After a recreated texture's copy is submitted, queue existing fence-ordered mip refresh. Tests cover accepted suffix and mismatched shape/base/array cases.
+- a54e4e8 / 08614fc: deduplicate deferred placed refreshes, revalidate the start under the slot lock, maintain twin descriptor bookkeeping, permit GPU alias delayed flips without CPU mapping, and retry null alias descriptors even when their record key has not changed.
+- 9cb095a: a refused GPU alias copy stays due, rather than publishing its delayed descriptor as if the copy had succeeded.
+- This is a native conservative alternative to upstream #550, not a byte-for-byte port. Live reduced allocations remain reduced until they become unreferenced; full forced active allocation migration across all recorded lists and all heaps is not implemented. Unsupported footprint shapes still refuse. Existing descriptor refresh machinery is used, rather than importing the absent upstream records backend. All changes specific to the new policy are opt-in via VICTORY_ALIAS_PRIVATE=1 (the generic deferred refresh validation and retained Arc ownership also improve the existing path). No native validation or FPS claim.
+- Last green CI 6c571ee; 5f7d5e5 CI was cancelled by newer changes. Follow-up CI pending. No shader cache or game asset changes.
