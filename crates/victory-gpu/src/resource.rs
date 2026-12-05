@@ -1707,6 +1707,39 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // View-first alias: proactively upgrade when it is safe to do so,
+    // even if the periodic sweep has not run. No live slot or recorded
+    // list may still refer to the old copy. Keep it until allocation
+    // succeeds, so a transient OOM does not destroy usable contents.
+    let migrate = make && private_alias_on()
+        && r.host.placed.load(Relaxed)
+        && crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
+        && made.as_ref().is_some_and(|(old, twin)| {
+            old.filled && twin.is_none()
+                && std::sync::Arc::strong_count(old) == 1
+                && crate::host::references(&old.texture) == 1
+        })
+        && !crate::texture::host_wrote(this as usize)
+        && alias_of(this).is_some();
+    if migrate {
+        let clear = r.host.clear.as_ref()
+            .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+        if let Some(texture) = host_texture_as(&r.desc, r.host.state, clear, false, false) {
+            let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+            let host = HostTexture::new(texture, state);
+            host.grown.store(true, Relaxed);
+            crate::texture::unstage(this);
+            r.host.wanted.store(0, Relaxed);
+            r.host.reduced.store(0, Relaxed);
+            r.host.grown.store(false, Relaxed);
+            r.host.refused.store(false, Relaxed);
+            KINDS[6].fetch_add(1, Relaxed);
+            if let Some(old) = made.replace((std::sync::Arc::new(host), None)) {
+                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+            }
+            crate::descriptor::texture_made(this as usize);
+        }
+    }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
