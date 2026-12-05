@@ -3591,12 +3591,36 @@ struct LateGroup {
     cuts: Vec<usize>,
     target: u64,
     slots: Option<card_steps::Slots>,
+    heaps: Option<HeapReceipt>,
 }
 
 // SAFETY: D3D12 command-list interfaces are free-threaded. These are closed
 // lists, and their allocators and referenced resources remain owned by the
 // producer until the group is sent and later retired at its GPU fence.
 unsafe impl Send for LateGroup {}
+
+/// Owns the already-requested heap-sync round. Moving the wait does not
+/// request a second round or allow the next producer to overwrite slots.
+struct HeapReceipt {
+    round: crate::descriptor::SyncedHeaps,
+    mark: u64,
+    on: bool,
+}
+
+impl HeapReceipt {
+    fn wait(self) {
+        let _p2_hw = crate::phase2_prof::span(crate::phase2_prof::t::SUB_HEAPS_WAIT);
+        crate::phase2_prof::inc(crate::phase2_prof::c::HS_WAIT_COUNT);
+        crate::phase2_prof::inc(if self.mark == 0 {
+            crate::phase2_prof::c::HS_WAIT_NO_MARK
+        } else {
+            crate::phase2_prof::c::HS_WAIT_MARKED
+        });
+        let began = std::time::Instant::now();
+        drop(self.round);
+        crate::port_journal::heaps_waited(began.elapsed().as_nanos() as u64, self.on);
+    }
+}
 
 /// Under the submission lock: at most one group has not acknowledged its
 /// CPU send. Its flight already owns all resources until the GPU fence.
@@ -3635,8 +3659,9 @@ fn ordered_sender() -> Option<&'static Mutex<crate::submit_handoff::Handoff<Late
             crate::queue::no_drain_here();
             let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let host = host().unwrap_or_else(|| fail(format_args!("no host device for ordered sender")));
-                if let Err(e) = host.dispatch_late_group(&group) {
-                    fail(format_args!("ordered D3D12 sender could not signal fence {}: {e}", group.target));
+                let target = group.target;
+                if let Err(e) = host.dispatch_late_group(group) {
+                    fail(format_args!("ordered D3D12 sender could not signal fence {target}: {e}"));
                 }
                 crate::phase2_prof::flush_tls();
             }));
@@ -7193,10 +7218,16 @@ impl Host {
         self.submit_with(runs, parts, late, true)
     }
 
-    fn dispatch_late_group(&self, group: &LateGroup) -> windows::core::Result<()> {
+    fn dispatch_late_group(&self, mut group: LateGroup) -> windows::core::Result<()> {
         wait_aside_present();
+        let deferred = group.heaps.is_some() || group.slots.is_some();
+        if let Some(heaps) = group.heaps.take() {
+            heaps.wait();
+        }
         if let Some(slots) = &group.slots {
             slots.write();
+        }
+        if deferred {
             crate::descriptor::make_waiting();
         }
         let _p2_exec = crate::phase2_prof::span(crate::phase2_prof::t::SUB_EXEC_LISTS);
@@ -7242,7 +7273,7 @@ impl Host {
         } else {
             group
         };
-        if let Err(e) = self.dispatch_late_group(&group) {
+        if let Err(e) = self.dispatch_late_group(group) {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
         None
@@ -7634,22 +7665,17 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        if let Some(heaps_synced) = heaps_synced {
-            let _p2_hw = crate::phase2_prof::span(crate::phase2_prof::t::SUB_HEAPS_WAIT);
-            crate::phase2_prof::inc(crate::phase2_prof::c::HS_WAIT_COUNT);
-            crate::phase2_prof::inc(if heaps_mark == 0 {
-                crate::phase2_prof::c::HS_WAIT_NO_MARK
-            } else {
-                crate::phase2_prof::c::HS_WAIT_MARKED
-            });
-            let heaps_began = std::time::Instant::now();
-            drop(heaps_synced);
-            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
+        let mut heaps = heaps_synced.map(|round| HeapReceipt { round, mark: heaps_mark, on: heaps_on });
+        // OFF_LINE moves the wait for an existing heap-sync round onto
+        // the same sender as deferred descriptor writes. Do not start a
+        // later producer while those descriptor operations remain pending.
+        if !defer_slots {
+            if let Some(heaps) = heaps.take() {
+                heaps.wait();
+            }
         }
-        // When off-line slot writes are owned by the sender, it performs
-        // make_waiting immediately after those writes.
         let slots = own.as_ref().and_then(card_steps::Taken::take_slots);
-        if slots.is_none() {
+        if slots.is_none() && heaps.is_none() {
             let _p2_mw = crate::phase2_prof::span(crate::phase2_prof::t::SUB_MAKE_WAITING);
             crate::descriptor::make_waiting();
         }
@@ -7683,8 +7709,8 @@ impl Host {
             // The prepared group owns its list references; the caller keeps
             // the allocators, uploads and compare plan alive. While the sender
             // queues it, finish assembling the flight metadata.
-            let had_slots = slots.is_some();
-            let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted, slots });
+            let had_slots = slots.is_some() || heaps.is_some();
+            let receipt = self.start_late_group(LateGroup { lists, cuts, target: *submitted, slots, heaps });
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
