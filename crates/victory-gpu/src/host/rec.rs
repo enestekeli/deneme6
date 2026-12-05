@@ -68,9 +68,17 @@ impl Rec {
             unsafe { self.list.ResourceBarrier(barriers) };
             return;
         }
+        // Only independent, ordinary transitions may be held across
+        // calls. UAV/aliasing and split barriers carry ordering or memory
+        // dependencies that are not captured by a single resource key.
+        if barriers.iter().any(|b| !joinable(b)) {
+            if self.any.load(Relaxed) { self.flush(); }
+            // SAFETY: the caller's. Preserve the exact original call.
+            unsafe { self.list.ResourceBarrier(barriers) };
+            return;
+        }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
+        // A resource whose state changes again: what is held goes first.
         if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
             // SAFETY: as in `flush`.
             unsafe { self.list.ResourceBarrier(&held.0) };
@@ -97,6 +105,13 @@ impl Rec {
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
+}
+
+/// Only whole ordinary transitions have a resource-local dependency.
+fn joinable(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+        && b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE
+        && named(b).is_some()
 }
 
 /// The resource a state change or aliasing names (its interface pointer).
