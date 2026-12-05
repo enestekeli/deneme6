@@ -1572,6 +1572,35 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// of one level and one layer, as at first.
 #[cfg(windows)]
 pub(crate) fn alias_of(this: This) -> Option<This> {
+    alias_match(this, false)
+}
+
+/// Owns a source title resource while alias commands are being recorded.
+/// Recorded commands hold the host allocation independently of this guard.
+#[cfg(windows)]
+pub(crate) struct AliasSource(This);
+
+#[cfg(windows)]
+impl AliasSource {
+    pub(crate) fn resource(&self) -> This {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AliasSource {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn retained_alias_source(this: This) -> Option<AliasSource> {
+    alias_match(this, true).map(AliasSource)
+}
+
+#[cfg(windows)]
+fn alias_match(this: This, retain: bool) -> Option<This> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1632,7 +1661,9 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    // TARGETS_AT still holds the registration lock here. Last release
+    // can begin before the entry is removed; never increment from zero.
+    (same && (!retain || object::try_retain_registered(other))).then_some(other)
 }
 
 #[cfg(windows)]
