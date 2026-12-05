@@ -73,3 +73,13 @@ All switches remain opt-in. Native Windows code is staged, not built or tested.
 Reference provenance: Foxhound ee524485, 617f3e5, a46a66e, 1902202; XMEM 5b2585a. Adapted to this fork's existing Windows relay, descriptor batch and shadow APIs.
 
 Remaining relative to the complete upstream split: card_take/card_record recording and heap synchronization still execute on the producer; only the final dispatch is pipelined. Full per-list dirty-stage tracking and completely lock-free journal mutation/guard handling are not implemented. Present worker and pending-flight publication require native debug-layer validation, including copy-queue fallback, failure, resize and FG paths. No FPS improvement is asserted.
+
+
+## December 5: retirement, OFF_LINE heap wait and allocator follow-up
+
+- 2fca380: per-thread resource batches flush into the fence-ordered retirement shards on worker exit; overtaking producers no longer leave eligible entries behind a newer fence at the head. Existing retirement lag remains unchanged.
+- fe55777: OFF_LINE transfers the already-requested heap-sync receipt to the sender; it waits before descriptor slots and make_waiting. The next producer drains that receipt before descriptor preparation. Card upload/compare recording is still producer-side.
+- 2581e50 / a44eebd / 6183295: `VICTORY_RANGE_SENTINEL_FIX=1` opts into the XMEM a8df01c sentinel correction, gated by the original instruction bytes. In-memory only. The upstream recursive-lock trampoline is not ported; its exact-build and unwind behavior needs separate work.
+- 22a60f6 / 4a4c5b3: `VICTORY_KEEP_HOST_BUFFERS=1` adapts XMEM 0e8e798 to this fork's reset-count allocator policy, preserving bounded idle lists only at low host pressure and below 85% local / 75% shared GPU budget. Existing emergency and pool caps remain. These thresholds are conservative choices for 16 GiB host RAM, not benchmark-derived.
+
+No shader archives, compiler cache formats or pipeline caches changed. Native builds and runtime tests are deferred at the user's request. The remaining upstream card recording split, full dirty-stage tracking, lock-free journal mutation, allocator locking/unwind, BVH/lighting and direct FG work are not complete.
