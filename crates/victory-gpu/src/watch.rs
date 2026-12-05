@@ -3814,25 +3814,48 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let mut g = guards_timed();
-        open(&g, at, at.saturating_add(len));
-        crate::census::disarm(at, len);
-        if len != 0 {
-            // Nothing known of them stands while they are left alone.
-            let absent: Vec<usize> = g.absent.range(first..last).collect();
+    static CHUNKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let chunked = *CHUNKED.get_or_init(|| std::env::var_os("VICTORY_WATCH_CHUNKED_PROTECT").is_some_and(|v| v == "1"));
+    kernel_writing_with_chunk(at, len, if chunked { 32 } else { usize::MAX })
+}
+
+/// Reserve the entire destination before releasing GUARDS between chunks.
+/// Refreshes and census arming must continue to see the entire reservation
+/// until the caller's actual kernel I/O has completed.
+fn kernel_writing_with_chunk(at: usize, len: usize, chunk: usize) -> KernelWrite {
+    let first = at / BLOCK;
+    if len == 0 {
+        return KernelWrite(first, first);
+    }
+    let end = at.saturating_add(len);
+    let last = end.div_ceil(BLOCK);
+    let mut g = guards_timed();
+    g.kernel.push((first, last));
+    // RAII also removes the reservation if preparation unwinds. Declare
+    // before the per-chunk guards so no destructor reacquires a held lock.
+    drop(g);
+    let writing = KernelWrite(first, last);
+    let mut from = first;
+    while from < last {
+        let to = from.saturating_add(chunk.max(1)).min(last);
+        let start = (from * BLOCK).max(at);
+        let stop = to.saturating_mul(BLOCK).min(end);
+        {
+            let g = guards_timed();
+            open(&g, start, stop);
+            crate::census::disarm(start, stop - start);
+            let absent: Vec<usize> = g.absent.range(from..to).collect();
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
                     PUBLISHED.clear(block);
                 }
             }
-            g.kernel.push((first, last));
         }
+        from = to;
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    writing
 }
 
 /// For the census ([`crate::census::arm`]): runs `f` holding the guards
@@ -4797,6 +4820,38 @@ mod tests {
         title_memory_unmapping(at, 2 * BLOCK);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
+    }
+
+    #[test]
+    fn chunked_kernel_write_reserves_the_entire_destination() {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        let bytes = 3 * BLOCK;
+        // SAFETY: a pagefile-backed mapping, released below.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, bytes as u32, std::ptr::null());
+            assert!(!section.is_null());
+            (section, MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes))
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        title_memory_unmapping(at, bytes);
+        assert!(guard(at, at + bytes).is_some());
+        let writing = kernel_writing_with_chunk(at + 1, bytes - 2, 1);
+        {
+            let g = guards_shared();
+            assert!((0..3).all(|i| g.left_alone(at / BLOCK + i)));
+        }
+        let _ = guard(at, at + bytes);
+        assert!((0..3).all(|i| writable(at + i * BLOCK)));
+        drop(writing);
+        let _ = guard(at, at + bytes);
+        assert!((0..3).all(|i| !writable(at + i * BLOCK)));
+        title_memory_unmapping(at, bytes);
+        // SAFETY: our mapping and section.
+        unsafe {
+            UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 
     /// A hole the kernel is to write is no known hole meanwhile, nor is one
