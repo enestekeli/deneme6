@@ -836,14 +836,21 @@ fn record(
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let mut sources: Vec<&ID3D12Resource> = Vec::with_capacity(reads.len().min(8));
     let mut dests: Vec<&ID3D12Resource> = Vec::with_capacity(writes.len().min(8));
-    for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
-        for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                list.push(buffer);
-            }
+    // Keep first-use order, but index resource identity when collecting
+    // large copy batches. State transitions and UAV ordering are unchanged.
+    let mut destination_ids = std::collections::HashSet::new();
+    let mut source_ids = std::collections::HashSet::new();
+    for &(buffer, ..) in reads {
+        if source_ids.insert(buffer.as_raw()) {
+            sources.push(buffer);
         }
     }
-    let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
+    for &(buffer, ..) in writes {
+        if destination_ids.insert(buffer.as_raw()) {
+            dests.push(buffer);
+        }
+    }
+    let both = |b: &ID3D12Resource| destination_ids.contains(&b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     let mut barriers = Vec::with_capacity(1 + sources.len());
     barriers.push(transition(between, dest, constants));
