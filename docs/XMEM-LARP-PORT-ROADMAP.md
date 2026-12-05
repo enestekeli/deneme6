@@ -13,7 +13,7 @@ Primary references:
 | X03 | XMEM #512 | background landing with bounded backlog | staged: c2f2e58 |
 | X04 | XMEM #513 | guard lock contention, bounded claims | staged native applicable portion: 470c71d, 4b5af5d |
 | X05 | XMEM #550 | alias texture ownership and descriptor refresh | staged native alternative: 67aa5b4, b008666, d78322a, a54e4e8, 08614fc, 9cb095a; active allocation replacement intentionally deferred |
-| X06 | XMEM #557 | neutral color fallback, not integer/depth views | queued |
+| X06 | XMEM #557 | neutral color fallback, not integer/depth views | staged native adaptation: 7718c25, fbb29b1; CI/native validation pending |
 | X07 | XMEM #511 | stack barrier arrays | queued |
 | X08 | XMEM #511 | batched list counters | queued |
 | X09 | XMEM #505 | descriptor TLS; local TLS cache already exists | compare remaining |
@@ -72,3 +72,9 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 - 9cb095a: a refused GPU alias copy stays due, rather than publishing its delayed descriptor as if the copy had succeeded.
 - This is a native conservative alternative to upstream #550, not a byte-for-byte port. Live reduced allocations remain reduced until they become unreferenced; full forced active allocation migration across all recorded lists and all heaps is not implemented. Unsupported footprint shapes still refuse. Existing descriptor refresh machinery is used, rather than importing the absent upstream records backend. All changes specific to the new policy are opt-in via VICTORY_ALIAS_PRIVATE=1 (the generic deferred refresh validation and retained Arc ownership also improve the existing path). No native validation or FPS claim.
 - Last green CI 6c571ee; 5f7d5e5 CI was cancelled by newer changes. Follow-up CI pending. No shader cache or game asset changes.
+
+## X04/X05/X06 follow-up
+
+- X04 (#513): the outstanding upstream `um::lazy::each_pending/materialize` path does not exist in this native fork. Existing shared hole scan, bounded claims and bounded exclusive revalidation are retained. Kernel I/O/remapping ordering is unchanged; no claim of a fully lock-free journal.
+- X05 (#550): fbb29b1 also treats retained neutral resources as placeholders, not proof of a real alias allocation, when retrying known aliases. Forced migration of a live allocation remains unimplemented: the native recording/submission and descriptor lifetime protocol must be designed before that can be done safely. The existing opt-in conservative replacement is retained.
+- X06 (#557): 7718c25/fbb29b1 classify depth resources and allow only known float/normalized colour 2D SRVs to use neutral grey, including the previous null descriptor path. Separate 1-slice and 256-slice array resources preserve dimensions; all array slices are initialized. Existing cutout alpha is preserved. Integer, depth, UAV, buffer, cube, 3D and unknown formats retain their null path. Array coverage capped at 256. Added format classification and device-backed assertions. No shader cache invalidation or game asset changes. CI/native validation pending; no measured FPS or visual improvement claimed.
