@@ -2060,7 +2060,7 @@ impl TargetReserve {
                 if (draws - before_draws) / count >= 1000 {
                     self.idle_since = None;
                     let since = *self.world_since.get_or_insert(now);
-                    self.in_world = now.saturating_sub(since) >= 20_000;
+                    self.in_world |= now.saturating_sub(since) >= 20_000;
                 } else {
                     self.world_since = None;
                     let since = *self.idle_since.get_or_insert(now);
@@ -2111,7 +2111,9 @@ fn target_reserve_tracks_world_exit_and_growth() {
     assert_eq!(state.kept(most, 1100*mib, 220, 440_000, 22_000), 1972*mib);
     assert_eq!(state.kept(most, 1100*mib, 420, 840_000, 42_000), 256*mib);
     assert_eq!(state.kept(most, 1100*mib, 430, 840_100, 43_000), 256*mib);
-    assert_eq!(state.kept(most, 1100*mib, 480, 840_600, 48_000), 1972*mib);
+    assert_eq!(state.kept(most, 1100*mib, 440, 860_100, 44_000), 256*mib);
+    assert_eq!(state.kept(most, 1100*mib, 450, 860_200, 45_000), 256*mib);
+    assert_eq!(state.kept(most, 1100*mib, 500, 860_700, 50_000), 1972*mib);
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
