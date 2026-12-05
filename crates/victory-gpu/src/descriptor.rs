@@ -426,12 +426,16 @@ pub(crate) fn sync_heaps() {
         let (pages_a_job, records_a_job) = sync_jobs();
         let phase = crate::timeline::span("the heaps' records: those that waited");
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            let mut tables = 0;
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+                    tables += 1;
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
+            }
+            if tables != 0 {
+                of_tables.fetch_add(tables, Relaxed);
             }
         });
         phase.end();
@@ -498,6 +502,7 @@ pub(crate) fn sync_heaps() {
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
+            let mut checked_ns = 0u64;
             for &(from, to, check) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let checking = check.then(std::time::Instant::now);
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -605,8 +610,11 @@ pub(crate) fn sync_heaps() {
                 }
                 out.ns[2] += since(at);
                 if let Some(began) = checking {
-                    crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
+                    checked_ns += since(began);
                 }
+            }
+            if checked_ns != 0 {
+                crate::port_descriptors::CHECKED[4].fetch_add(checked_ns, Relaxed);
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
@@ -1275,6 +1283,7 @@ fn inline() -> bool {
 
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
+#[cfg(all(windows, feature = "diagnostics"))]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The two record words of the 62 bits `payload` of kind `kind`.
@@ -1616,12 +1625,12 @@ fn build_placed_view(shape: &Shape, address: u64) -> View {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return words;
                 }
                 static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1654,7 +1663,8 @@ fn words_for(view: View) -> [u32; 2] {
                         }
                     };
                     if let Some(shape) = shape_id {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        #[cfg(all(windows, feature = "diagnostics"))]
+                        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return placed_words(shape, address);
                     }
                     static WARNED_SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
