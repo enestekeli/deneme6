@@ -2534,16 +2534,22 @@ pub(crate) fn look_at_holes() {
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
         part
     };
+    // Probe without the exclusive GUARDS lock, then revalidate a bounded
+    // batch under it. A block may have been remapped again since the probe.
     let mut until = 0;
+    let mut found = Vec::new();
     for block in blocks {
         if block >= until {
             until = uncommitted_end(block);
         }
         if block >= until {
-            // (Or unmapped memory was mapped since the part was taken: told
-            // already, and forgotten.)
-            let g = guards();
-            if g.held.remove(block) {
+            found.push(block);
+        }
+    }
+    for batch in found.chunks(32) {
+        let g = guards();
+        for &block in batch {
+            if g.held.contains(block) && uncommitted_end(block) == block && g.held.remove(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
