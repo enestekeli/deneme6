@@ -404,7 +404,10 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
         for part in &p.parts {
             match part {
                 wire::Part::Code { kind, blob } => {
-                    let c = &frame.codes[*blob as usize];
+                    let Some(c) = frame.codes.get(*blob as usize) else {
+                        let _ = write!(line, " {kind}=<not in the capture>");
+                        continue;
+                    };
                     let mut bytes = vec![0; c.len as usize];
                     read_at(&file, &mut bytes, c.at)?;
                     let name: String = c.hash[..8].iter().map(|b| format!("{b:02x}")).collect();
