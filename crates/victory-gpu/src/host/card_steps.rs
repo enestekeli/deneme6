@@ -923,8 +923,19 @@ pub(super) struct Taken {
 pub(super) struct Slots {
     between: ID3D12Resource,
     gpu: u64,
-    ops: Vec<(usize, u32, u64, u32)>,
-    parts: usize,
+    ops: [Vec<SlotOp>; 4],
+}
+
+type SlotOp = (usize, u32, u64, u32);
+
+/// Keep every write to a descriptor on the same worker and in original
+/// order, without having each worker scan every operation.
+fn partition_slots(ops: impl Iterator<Item = SlotOp>, parts: usize) -> [Vec<SlotOp>; 4] {
+    let mut batches = std::array::from_fn(|_| Vec::new());
+    for op in ops {
+        batches[op.1 as usize / 4 % parts].push(op);
+    }
+    batches
 }
 
 // SAFETY: the D3D12 buffer is free-threaded; the batch has one owner.
@@ -932,21 +943,33 @@ unsafe impl Send for Slots {}
 
 impl Slots {
     pub(super) fn bytes(&self) -> u64 {
-        (self.ops.capacity() as u64).saturating_mul(size_of::<(usize, u32, u64, u32)>() as u64)
+        self.ops.iter().map(|ops| (ops.capacity() as u64).saturating_mul(size_of::<SlotOp>() as u64)).fold(0, u64::saturating_add)
     }
 
     pub(super) fn write(&self) {
         let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_CONST_SLOTS);
-        crate::land::each_under(self.parts, &|part| {
+        let parts = self.ops.iter().rposition(|ops| !ops.is_empty()).map_or(0, |i| i + 1);
+        if parts == 0 { return; }
+        crate::land::each_under(parts, &|part| {
+            if self.ops[part].is_empty() { return; }
             crate::descriptor::constant_slots_batch(&self.between, self.gpu, |set_slot| {
-                for &(heap, index, at, len) in &self.ops {
-                    if index as usize / 4 % self.parts == part {
-                        set_slot(heap, index, at, len);
-                    }
+                for &(heap, index, at, len) in &self.ops[part] {
+                    set_slot(heap, index, at, len);
                 }
             });
         });
     }
+}
+
+#[test]
+fn slot_partition_preserves_repeated_descriptor_order() {
+    let ops = [(1, 4, 10, 16), (2, 0, 20, 16), (1, 4, 30, 16), (1, 5, 40, 16)];
+    let batches = partition_slots(ops.into_iter(), 4);
+    assert_eq!(batches[0], vec![ops[1]]);
+    assert_eq!(batches[1], vec![ops[0], ops[2], ops[3]]);
+    assert!(batches[2].is_empty() && batches[3].is_empty());
+    let serial = partition_slots(ops.into_iter(), 1);
+    assert_eq!(serial[0], ops);
 }
 
 impl Taken {
@@ -1261,31 +1284,21 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let slots = if defer_slots {
-            let ops: Vec<_> = ops.iter().filter_map(|op| match &op.to {
-                To::Slot(heap, index) => Some((*heap, *index, op.at, op.len as u32)),
-                _ => None,
-            }).collect();
-            let parts = if ops.len() < 256 { 1 } else { 4 };
-            Some(Slots { between: own.between.clone(), gpu, ops, parts })
-        } else {
-            let parts = if ops.len() < 256 { 1 } else { 4 };
-            {
-                let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_CONST_SLOTS);
-                crate::land::each_under(parts, &|part| {
-                    crate::descriptor::constant_slots_batch(&own.between, gpu, |set_slot| {
-                        for op in &ops {
-                            if let To::Slot(heap, index) = &op.to
-                                && *index as usize / 4 % parts == part
-                            {
-                                // (A heap that is gone: nothing can read the slot.)
-                                set_slot(*heap, *index, op.at, op.len as u32);
-                            }
-                        }
-                    });
-                });
-            }
+        let parts = if ops.len() < 256 { 1 } else { 4 };
+        let batches = partition_slots(ops.iter().filter_map(|op| match &op.to {
+            To::Slot(heap, index) => Some((*heap, *index, op.at, op.len as u32)),
+            _ => None,
+        }), parts);
+        let slots = if batches.iter().all(Vec::is_empty) {
             None
+        } else {
+            let slots = Slots { between: own.between.clone(), gpu, ops: batches };
+            if defer_slots {
+                Some(slots)
+            } else {
+                slots.write();
+                None
+            }
         };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         let fills = (ops.len() - copies) as u64;
