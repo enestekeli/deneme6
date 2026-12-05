@@ -563,7 +563,7 @@ impl Presentation {
     /// proxy is refused (the presenter makes a plain one).
     pub(crate) fn create(
         factory: &IDXGIFactory2,
-        device: &ID3D12Device,
+        _device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
@@ -575,7 +575,7 @@ impl Presentation {
         }
         let try_ml = loaded_version() == 4;
         if try_ml && let Some(providers) = api.ml_providers {
-            match Self::create_provider(api, factory, device, queue, hwnd, desc, providers, true) {
+            match Self::create_provider(api, factory, queue, hwnd, desc, providers, true) {
                 Ok(result) => return Some(result),
                 Err(true) => {
                     // An output object may already exist: do not create a
@@ -586,7 +586,7 @@ impl Presentation {
             }
         }
         let providers = api.legacy_providers?;
-        match Self::create_provider(api, factory, device, queue, hwnd, desc, providers, false) {
+        match Self::create_provider(api, factory, queue, hwnd, desc, providers, false) {
             Ok(result) => {
                 SELECTED_VERSION.store(3, Ordering::Release);
                 Some(result)
@@ -600,7 +600,6 @@ impl Presentation {
     fn create_provider(
         api: &'static Api,
         factory: &IDXGIFactory2,
-        _device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
