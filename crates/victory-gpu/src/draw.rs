@@ -3584,6 +3584,11 @@ impl State {
                 continue;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
+            // XMEM #550: a GPU-written alias is not a CPU texture upload.
+            // Route it through readable() to record the alias copy, rather
+            // than accepting a matching hash or scheduling an ahead upload.
+            let is_alias = title_fills && crate::resource::private_alias_on()
+                && crate::resource::alias_of(resource).is_some();
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
@@ -3593,13 +3598,13 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
+            let tabled = !is_alias && crate::texture::is_staged(resource);
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            let same = !is_alias && !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
@@ -3623,7 +3628,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if !is_alias && late && !tabled && texture.is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
