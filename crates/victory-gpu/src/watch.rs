@@ -3829,6 +3829,15 @@ fn kernel_writing_with_chunk(at: usize, len: usize, chunk: usize) -> KernelWrite
     }
     let end = at.saturating_add(len);
     let last = end.div_ceil(BLOCK);
+    if chunk == usize::MAX {
+        // Preserve the original single-lock ordering when the option is off.
+        let mut g = guards_timed();
+        prepare_kernel_range(&g, at, end, first, last);
+        g.kernel.push((first, last));
+        drop(g);
+        crate::descriptor::host::remapped(at, len);
+        return KernelWrite(first, last);
+    }
     let mut g = guards_timed();
     g.kernel.push((first, last));
     // RAII also removes the reservation if preparation unwinds. Declare
@@ -3842,20 +3851,24 @@ fn kernel_writing_with_chunk(at: usize, len: usize, chunk: usize) -> KernelWrite
         let stop = to.saturating_mul(BLOCK).min(end);
         {
             let g = guards_timed();
-            open(&g, start, stop);
-            crate::census::disarm(start, stop - start);
-            let absent: Vec<usize> = g.absent.range(from..to).collect();
-            for block in absent {
-                g.absent.remove(block);
-                if g.held.remove(block) {
-                    PUBLISHED.clear(block);
-                }
-            }
+            prepare_kernel_range(&g, start, stop, from, to);
         }
         from = to;
     }
     crate::descriptor::host::remapped(at, len);
     writing
+}
+
+fn prepare_kernel_range(g: &Guards, start: usize, end: usize, first: usize, last: usize) {
+    open(g, start, end);
+    crate::census::disarm(start, end - start);
+    let absent: Vec<usize> = g.absent.range(first..last).collect();
+    for block in absent {
+        g.absent.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
 }
 
 /// For the census ([`crate::census::arm`]): runs `f` holding the guards
