@@ -138,6 +138,7 @@ pub(crate) struct Back {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
+    read_bytes: usize,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
 }
@@ -197,6 +198,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
+    let read_bytes = usize::try_from(total).ok()?;
     let buffer = host.read_back_buffer(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -214,17 +216,22 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, footprints, rows, mips, read_bytes, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
+    land_with_scratch(back, &mut Vec::new());
+}
+
+/// Reuse only the CPU tiling workspace, never the GPU readback resource.
+/// A caller can keep one workspace for a sequential batch of landed backs.
+pub(crate) fn land_with_scratch(back: &Back, tiled: &mut Vec<u8>) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
-    // The lock is held only to look at the ticket and while the bytes go into
-    // title memory, so backs can be tiled on several threads at once
-    // (`crate::host` lands a flight's backs side by side).
+    // Keep the mapping guard across the snapshot, tiling and final write.
+    // The ticket lock still serializes invalidation with the final write.
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -234,15 +241,26 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    if !prepare_scratch(tiled, size) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(bytes = size, "texture readback CPU workspace allocation refused"));
+        return;
+    }
+    // Refresh every byte, including padding not covered by subresources.
+    // If the read fails, never tile or copy partially refreshed storage.
+    if !crate::host::read_into(at as *const u8, tiled) {
         return;
     }
     let mut data = std::ptr::null_mut();
+    let read_range = D3D12_RANGE { Begin: 0, End: back.read_bytes };
+    let no_writes = D3D12_RANGE { Begin: 0, End: 0 };
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if back.buffer.Map(0, Some(&read_range), Some(&mut data)).is_err() {
+            return;
+        }
+        if data.is_null() {
+            back.buffer.Unmap(0, Some(&no_writes));
             return;
         }
     }
@@ -253,16 +271,16 @@ pub(crate) fn land(back: &Back) {
         let len = pitch * rows as usize * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
+            unsafe { back.buffer.Unmap(0, Some(&no_writes)) };
             return;
         }
     }
     // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
+    unsafe { back.buffer.Unmap(0, Some(&no_writes)) };
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         return;
@@ -275,9 +293,34 @@ pub(crate) fn land(back: &Back) {
 }
 
 
+/// Keep the workspace initialized, but do not zero the already allocated
+/// prefix again. The successful title snapshot overwrites it before use.
+fn prepare_scratch(tiled: &mut Vec<u8>, size: usize) -> bool {
+    if tiled.try_reserve_exact(size.saturating_sub(tiled.len())).is_err() {
+        return false;
+    }
+    tiled.resize(size, 0);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiling_workspace_reuses_capacity_and_resizes_safely() {
+        let mut bytes = vec![7; 256];
+        let ptr = bytes.as_ptr();
+        assert!(prepare_scratch(&mut bytes, 64));
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(bytes, vec![7; 64]);
+        assert!(prepare_scratch(&mut bytes, 128));
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(&bytes[..64], &[7; 64]);
+        assert_eq!(&bytes[64..], &[0; 64]);
+        assert!(!prepare_scratch(&mut bytes, usize::MAX));
+        assert_eq!(bytes.len(), 128);
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
