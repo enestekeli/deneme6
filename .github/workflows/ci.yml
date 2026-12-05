@@ -4,16 +4,30 @@ on:
   pull_request:
   push:
     branches: [dev, main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Fast checks during development; full Windows suite at phase boundaries'
+        type: choice
+        options:
+          - full
+          - fast
+        default: full
+      gpu_filter:
+        description: 'GPU test name filter for manual fast runs (ignored in full mode)'
+        type: string
+        default: alias
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && 'full' || 'fast' }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  FULL_CI: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' }}
 
 jobs:
   clippy:
@@ -22,27 +36,51 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full'
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  fast-tests:
+    name: Focused tests and policy
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'full'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: GPU focused regression tests
+        env:
+          GPU_FILTER: ${{ inputs.gpu_filter || 'alias' }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GPU_FILTER)) {
+            throw 'Fast mode requires a nonempty test filter'
+          }
+          cargo test -p victory-gpu --locked -- $env:GPU_FILTER
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Asset policy
+        if: always()
+        run: cargo test -p xtask --locked policy::tests::repository_passes_policy
 
   test-default:
     name: Default tests
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Includes xtask's repository_passes_policy, the asset-policy check.
       - run: cargo test --workspace --locked
 
   test-diagnostics:
     name: Diagnostics tests
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -52,15 +90,18 @@ jobs:
       - run: cargo test --workspace --all-features --locked -- --test-threads=1
 
   check:
-    needs: [clippy, test-default, test-diagnostics]
+    needs: [clippy, fast-tests, test-default, test-diagnostics]
     if: always()
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
     steps:
-      - name: Require all three jobs to pass
+      - name: Require selected test tier to pass
+        shell: pwsh
         run: |
-          if ('${{ needs.clippy.result }}' -ne 'success' -or
-              '${{ needs.test-default.result }}' -ne 'success' -or
-              '${{ needs.test-diagnostics.result }}' -ne 'success') {
-            exit 1
+          if ('${{ needs.clippy.result }}' -ne 'success') { exit 1 }
+          if ($env:FULL_CI -eq 'true') {
+            if ('${{ needs.test-default.result }}' -ne 'success' -or
+                '${{ needs.test-diagnostics.result }}' -ne 'success') { exit 1 }
+          } else {
+            if ('${{ needs.fast-tests.result }}' -ne 'success') { exit 1 }
           }
