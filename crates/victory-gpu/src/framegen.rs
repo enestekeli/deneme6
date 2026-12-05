@@ -1163,12 +1163,35 @@ impl Direct {
         let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
             self.reset_history(); return None;
         };
-        let pose = if self.ml {
-            let Some(pose) = input.pose else { self.reset_history(); return None; };
-            pose
-        } else { camera::Pose::LEGACY };
+        if self.ml && input.pose.is_none() {
+            self.reset_history();
+            return None;
+        }
         let key = (display, input.frame.render, input.frame.flags & MOTION_DEPTH_FLAGS);
-        if self.key != Some(key) && !self.renew(device, key) { self.blocked = true; self.reset_history(); return None; }
+        if self.key != Some(key) && !self.renew(device, key) {
+            // A context/texture creation refusal happens before any direct
+            // GPU commands are recorded. It is safe to try the analytical
+            // generator once, without constructing a swapchain proxy.
+            let recovered = if self.ml && let Some(legacy) = self.api.legacy_generator {
+                self.ml = false;
+                self.provider = legacy;
+                if self.renew(device, key) {
+                    SELECTED_VERSION.store(3, Ordering::Release);
+                    tracing::warn!("native direct ML generator refused; using analytical FG3");
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !recovered {
+                self.blocked = true;
+                self.reset_history();
+                return None;
+            }
+        }
+        let pose = if self.ml { input.pose? } else { camera::Pose::LEGACY };
         let g = self.context.as_ref()?;
         let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
         let id = self.next_id;
