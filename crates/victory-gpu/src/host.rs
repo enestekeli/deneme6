@@ -11453,6 +11453,7 @@ struct Presenter {
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
     framegen: Option<crate::framegen::Presentation>,
+    direct_fg: Option<crate::framegen::Direct>,
 }
 
 // A single pending Present, with its source resources pinned until the
@@ -12310,6 +12311,24 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        // The experimental direct path uses the ordinary swap chain and
+        // generates/presents before the normal real frame. Keep diagnostics
+        // captures, two-plane UI and non-RGBA8 sources on the real-only path.
+        if p.direct_fg.is_some() {
+            #[cfg(feature = "diagnostics")]
+            let capture = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            #[cfg(not(feature = "diagnostics"))]
+            let capture = false;
+            if overlay.is_none() && !capture && format == DXGI_FORMAT_R8G8B8A8_UNORM
+                && desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                && desc.SampleDesc.Count == 1 && desc.MipLevels == 1 && desc.DepthOrArraySize == 1
+                && desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+            {
+                self.present_direct_generated(p, texture, state, frame);
+            } else if let Some(fg) = &mut p.direct_fg {
+                fg.skipped();
+            }
+        }
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -12326,7 +12345,7 @@ impl Host {
             // Frame generation presents through its proxy from the one list
             // upstream runs it with, not one sent ahead: in a sent-ahead
             // list it crashed a run freeing objects (`bury`) after 4 minutes.
-            let read_now = read_now || (p.framegen.is_some() && !framegen_ahead());
+            let read_now = read_now || p.direct_fg.is_some() || (p.framegen.is_some() && !framegen_ahead());
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -12528,6 +12547,52 @@ impl Host {
         }
     }
 
+    /// Initial Windows direct FG route: one synchronously retired list,
+    /// one generated Present, then the existing real-frame path. No
+    /// synthetic presents are added to the native frame meter.
+    fn present_direct_generated(&self, p: &mut Presenter, scene: &ID3D12Resource, state: D3D12_RESOURCE_STATES, frame: u64) {
+        let Some(fg) = p.direct_fg.as_mut() else { return; };
+        // Settle before any SDK context can be renewed or resources reused.
+        settle_now(WHY_SYNC);
+        let back = unsafe { p.swap_chain.GetBuffer::<ID3D12Resource>(p.swap_chain.GetCurrentBackBufferIndex()) };
+        let Ok(back) = back else { fg.skipped(); return; };
+        p.copy.reset();
+        let output = fg.record(&self.device, &p.copy, scene, state, [p.width, p.height], frame);
+        if let Some(output) = &output {
+            // SAFETY: exact RGBA8 sizes; the standalone SDK dispatch
+            // returned the output to ALL_SHADER_RESOURCE.
+            unsafe {
+                p.copy.list.ResourceBarrier(&[
+                    transition(output, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                p.copy.list.CopyResource(&back, output);
+                p.copy.list.ResourceBarrier(&[
+                    transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+                    transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                ]);
+            }
+            p.copy.keep(output);
+            p.copy.keep(&back);
+        }
+        // Even a failed SDK dispatch may have recorded commands; execute
+        // the list and wait before changing or releasing the context.
+        p.copy.close();
+        self.execute(&[&p.copy]);
+        if output.is_some() {
+            let vsync = vsync_asked().unwrap_or(!p.tearing);
+            let mut status = unsafe { p.swap_chain.Present(u32::from(vsync),
+                if p.tearing && !vsync { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
+            if p.tearing && !vsync && status.0 == 0x887A_0001u32 as i32 {
+                p.tearing = false;
+                status = unsafe { p.swap_chain.Present(0, DXGI_PRESENT(0)) };
+            }
+            let shown = status == windows::Win32::Foundation::S_OK;
+            fg.presented(shown);
+            if !shown { tracing::warn!(?status, frame, "native direct FG generated present refused"); }
+        }
+    }
+
     fn presenter(
         &self,
         width: u32,
@@ -12561,7 +12626,8 @@ impl Host {
                 },
                 ..Default::default()
             };
-            let fg_try = crate::framegen::enabled()
+            let direct_requested = crate::framegen::direct_requested();
+            let fg_try = (crate::framegen::enabled() && !direct_requested)
                 .then(|| {
                     crate::framegen::Presentation::create(&factory, &self.device, &self.queue, hwnd, &desc)
                         .or_else(|| {
@@ -12615,6 +12681,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 framegen,
+                direct_fg: if direct_requested { crate::framegen::Direct::new() } else { None },
             })
         }
     }
