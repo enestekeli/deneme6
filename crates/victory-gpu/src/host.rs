@@ -415,6 +415,31 @@ pub(crate) fn emergency_pressure() -> bool {
     current_pressure_level() >= 2
 }
 
+/// Opt-in command allocator reuse. Keep the fork's existing emergency
+/// limits and require spare local and shared memory on Windows rather
+/// than assuming RADV's allocator behavior applies to D3D12.
+pub(crate) fn keep_host_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_HOST_BUFFERS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    if current_pressure_level() != 0 || crate::residency::critical_commit() || crate::residency::pressured() {
+        return false;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tick = coarse_ms() / 100 + 1;
+    let old = LAST.load(Ordering::Relaxed);
+    if old >> 1 == tick {
+        return old & 1 != 0;
+    }
+    let room = host().and_then(|h| h.video_memory_groups()).is_some_and(|[local, shared]| {
+        local[0] != 0 && local[1] < local[0] / 100 * 85
+            && shared[0] != 0 && shared[1] < shared[0] / 100 * 75
+    });
+    LAST.store((tick << 1) | u64::from(room), Ordering::Relaxed);
+    room
+}
+
 pub(crate) fn recording_concurrency_cap() -> usize {
     match current_pressure_level() {
         0 => usize::MAX,
@@ -8393,7 +8418,7 @@ impl HostList {
         if self.oom_retired.load(Ordering::Relaxed) {
             return true;
         }
-        let max_resets = if emergency_pressure() { 8 } else { 1024 };
+        let max_resets = if emergency_pressure() { 8 } else if keep_host_buffers() { 8192 } else { 1024 };
         self.resets.load(Ordering::Relaxed) >= max_resets
     }
 
