@@ -2006,25 +2006,83 @@ pub(crate) fn targets_room_kept() -> u64 {
     // and restore the normal reserve when targets change substantially.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_RESERVE_RELEASE").is_some_and(|v| v == "1"))
-        || !crate::host::world_entered()
         || most == 0
-        || remaining <= (256 << 20)
     {
         return remaining;
     }
-    static STATE: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
-    let now = crate::host::now_ms().max(1);
+    static STATE: std::sync::Mutex<TargetReserve> = std::sync::Mutex::new(TargetReserve::new());
+    let now = crate::host::now_ms();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if state.1 == 0 || state.0.abs_diff(targets) >= (64 << 20) {
-        *state = (targets, now);
+    let was = state.in_world;
+    let kept = state.kept(most, targets, crate::frame::current(), crate::draw::drawn(), now);
+    if state.in_world != was {
+        tracing::info!(in_world = state.in_world, targets_mib = targets >> 20, reserve_mib = kept >> 20,
+            "render target reserve: world activity changed");
     }
-    settled_target_reserve(most, targets, now.saturating_sub(state.1))
+    kept
+}
+
+// Adapted from XMEM #563 (8c4e663), retaining this fork's configurable
+// budget and 256 MiB growth cushion. Sample real draw activity rather than
+// a lifetime latch; restore the reserve when the title leaves the world.
+#[cfg(any(windows, test))]
+struct TargetReserve {
+    last_targets: u64,
+    changed_at: u64,
+    sample: Option<(u64, u64)>,
+    world_since: Option<u64>,
+    idle_since: Option<u64>,
+    in_world: bool,
+}
+
+#[cfg(any(windows, test))]
+impl TargetReserve {
+    const fn new() -> Self {
+        Self { last_targets: 0, changed_at: 0, sample: None, world_since: None, idle_since: None, in_world: false }
+    }
+
+    fn kept(&mut self, most: u64, targets: u64, frames: u64, draws: u64, now: u64) -> u64 {
+        if self.sample.is_none() || self.last_targets.abs_diff(targets) >= (64 << 20) {
+            self.last_targets = targets;
+            self.changed_at = now;
+        }
+        if let Some((before_frames, before_draws)) = self.sample {
+            if frames < before_frames || draws < before_draws {
+                *self = Self::new();
+                self.last_targets = targets;
+                self.changed_at = now;
+                self.sample = Some((frames, draws));
+                return most.saturating_sub(targets);
+            }
+            let count = frames - before_frames;
+            if count >= 10 {
+                self.sample = Some((frames, draws));
+                if (draws - before_draws) / count >= 1000 {
+                    self.idle_since = None;
+                    let since = *self.world_since.get_or_insert(now);
+                    self.in_world = now.saturating_sub(since) >= 20_000;
+                } else {
+                    self.world_since = None;
+                    let since = *self.idle_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= 5_000 {
+                        self.in_world = false;
+                    }
+                }
+            }
+        } else {
+            self.sample = Some((frames, draws));
+        }
+        if !self.in_world {
+            return most.saturating_sub(targets);
+        }
+        settled_target_reserve(most, targets, now.saturating_sub(self.changed_at))
+    }
 }
 
 #[cfg(any(windows, test))]
 fn settled_target_reserve(most: u64, targets: u64, stable_ms: u64) -> u64 {
     let remaining = most.saturating_sub(targets);
-    if stable_ms >= 20_000 && targets >= most / 2 {
+    if stable_ms >= 20_000 && targets >= (most / 2).min(768 << 20) {
         remaining.min(256 << 20)
     } else {
         remaining
@@ -2039,6 +2097,21 @@ fn target_reserve_releases_only_after_stable_growth() {
     assert_eq!(settled_target_reserve(1280*mib, 700*mib, 20_000), 256*mib);
     assert_eq!(settled_target_reserve(1280*mib, 300*mib, 20_000), 980*mib);
     assert_eq!(settled_target_reserve(1280*mib, 1400*mib, 20_000), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn target_reserve_tracks_world_exit_and_growth() {
+    let mib = 1u64 << 20;
+    let mut state = TargetReserve::new();
+    let most = 3072 * mib;
+    assert_eq!(state.kept(most, 1000*mib, 0, 0, 0), 2072*mib);
+    assert_eq!(state.kept(most, 1000*mib, 10, 20_000, 1000), 2072*mib);
+    assert_eq!(state.kept(most, 1000*mib, 210, 420_000, 21_000), 256*mib);
+    assert_eq!(state.kept(most, 1100*mib, 220, 440_000, 22_000), 1972*mib);
+    assert_eq!(state.kept(most, 1100*mib, 420, 840_000, 42_000), 256*mib);
+    assert_eq!(state.kept(most, 1100*mib, 430, 840_100, 43_000), 256*mib);
+    assert_eq!(state.kept(most, 1100*mib, 480, 840_600, 48_000), 1972*mib);
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
