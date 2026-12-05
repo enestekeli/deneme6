@@ -3242,6 +3242,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Destination allocation serial -> last copied source allocation serial.
+    alias_generations: std::collections::HashMap<u64, u64>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -9614,6 +9616,13 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// A new allocation pair must copy even if the same title object was
+    /// already used in this recording. Switching back to an older source
+    /// must also copy again.
+    pub(crate) fn first_alias_generation(&self, destination: u64, source: u64) -> bool {
+        self.deferred().alias_generations.insert(destination, source) != Some(source)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
