@@ -268,7 +268,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 } else {
                     crate::phase2_prof::c::HS_EARLY_ROUNDS
                 });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                // A failed sync may already have reset write-watch bits.
+                // A successful receipt would let GPU commands use stale
+                // descriptors. Fail closed before Over acknowledges it.
+                if std::panic::catch_unwind(sync_heaps).is_err() {
+                    crate::host::fail(format_args!("descriptor heap synchronization panicked; refusing to submit stale descriptors"));
+                }
                 crate::phase2_prof::flush_tls();
             }
         });
