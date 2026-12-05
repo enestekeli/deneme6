@@ -71,6 +71,8 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    builder_stage: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -126,6 +128,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                builder_stage: OnceLock::new(),
             })
         })
         .clone()
@@ -218,6 +222,7 @@ impl Shader {
             ambient: source.ambient,
             probe: source.probe,
             translated: cell,
+            builder_stage: OnceLock::new(),
         })
     }
 }
@@ -398,12 +403,15 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| victory_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    // The same immutable shader container is shared by many title PSOs.
+    // Cache the classification, including negative results; do not alter
+    // the all-or-none builder gate or its existing DXIL-only predicate.
+    *shader.builder_stage.get_or_init(|| {
+        let Ok(c) = Container::parse(&shader.container) else { return false; };
+        c.part(FourCC::DXIL)
+            .and_then(|part| victory_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+    })
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store

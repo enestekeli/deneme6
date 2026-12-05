@@ -64,7 +64,10 @@ pub(crate) fn no_back() -> bool {
 fn no_back_min() -> usize {
     static MIN: OnceLock<usize> = OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64) << 10
+        std::env::var("VICTORY_WC_NO_BACK_MIN_BYTES").ok().and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|bytes| bytes.max(1024))
+            .unwrap_or_else(|| std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok()
+                .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64).saturating_mul(1024))
     })
 }
 
@@ -110,11 +113,14 @@ pub(crate) fn uncarded(bytes: u64) {
 /// memory's older bytes over the card's or never send the CPU's up; a copy
 /// in host memory holds what shaders wrote itself, and a refresh of a part
 /// the CPU wrote goes over it. Those are copied back as before.
-pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool) -> bool {
+pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool, aliased: impl FnOnce() -> bool) -> bool {
     if !no_back() || len == 0 {
         return false;
     }
-    let wc = kind(address) == Kind::WriteCombined && kind(address + len - 1) == Kind::WriteCombined;
+    let wc = address.checked_add(len).is_some_and(|end| {
+        let map = ranges().read().unwrap_or_else(|e| e.into_inner());
+        covered_by_kind(&map, address, end, Kind::WriteCombined)
+    });
     if !wc {
         return false;
     }
@@ -127,10 +133,23 @@ pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool)
         SKIPPED[if carded { 7 } else { 8 }].fetch_add(len as u64, Ordering::Relaxed);
         return false;
     }
+    if alias_guard() && aliased() {
+        ALIAS_KEPT.fetch_add(len as u64, Ordering::Relaxed);
+        return false;
+    }
     SKIPPED[0].fetch_add(1, Ordering::Relaxed);
     SKIPPED[1].fetch_add(len as u64, Ordering::Relaxed);
     true
 }
+
+// The existing WC path remains the default. A/B mode protects copies
+// that may also be read by another shadow (NVIDIA #3838).
+fn alias_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_ALIAS_GUARD").is_some_and(|v| v == "1"))
+}
+
+static ALIAS_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// A set of disjoint `[start, end)` ranges, joined where they touch.
 #[derive(Default)]
@@ -250,6 +269,34 @@ fn insert(map: &mut BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, kind
     map.insert(from, (to, kind));
 }
 
+// Endpoints alone cannot establish ownership of the intervening pages.
+// Do not suppress a readback across an unknown or differently protected gap.
+fn covered_by_kind(map: &BTreeMap<usize, (usize, Kind)>, from: usize, to: usize, expected: Kind) -> bool {
+    if from >= to {
+        return false;
+    }
+    let mut at = from;
+    while at < to {
+        match map.range(..=at).next_back() {
+            Some((_, &(end, kind))) if end > at && kind == expected => at = end,
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn write_combined_endpoints_do_not_hide_a_coherent_or_unknown_gap() {
+    let mut map = BTreeMap::new();
+    insert(&mut map, 0x1000, 0x2000, Kind::WriteCombined);
+    insert(&mut map, 0x3000, 0x4000, Kind::WriteCombined);
+    assert!(!covered_by_kind(&map, 0x1800, 0x3800, Kind::WriteCombined));
+    insert(&mut map, 0x2000, 0x3000, Kind::Cached);
+    assert!(!covered_by_kind(&map, 0x1800, 0x3800, Kind::WriteCombined));
+    insert(&mut map, 0x2000, 0x3000, Kind::WriteCombined);
+    assert!(covered_by_kind(&map, 0x1800, 0x3800, Kind::WriteCombined));
+}
+
 pub(crate) fn kind(address: usize) -> Kind {
     let map = ranges().read().unwrap_or_else(|e| e.into_inner());
     match map.range(..=address).next_back() {
@@ -316,15 +363,18 @@ pub(crate) fn log(sample: Sample) {
         (0..KINDS).skip(1).map(|i| format!("{} {} MB", NAMES[i], noted[i] >> 20)).collect::<Vec<_>>().join(", ")
     );
     if no_back() {
+        if alias_guard() {
+            tracing::info!(bytes_since_start = ALIAS_KEPT.load(Ordering::Relaxed), "WC copy-back alias guard retained bytes");
+        }
         let [n, bytes, small, small_bytes, unwatched, unwatched_bytes, uncarded, kept_unwatched, kept_uncarded] = skipped;
         tracing::info!(
-            "shaders' writes into write-combined title memory left on the card (VICTORY_WC_NO_BACK, under {} KiB kept), \
+            "shaders' writes into write-combined title memory left on the card (VICTORY_WC_NO_BACK, under {} bytes kept), \
              per frame: {n:.0} declarations, {:.0} MB declared (a range counted each time it is declared); \
              small ones kept and copied back as before: {small:.0}, {:.1} MB declared; \
              refreshes that left them out, the memory not watched: {unwatched:.1}, {:.2} MB; \
              left to copies not in the card's memory: {:.2} MB; \
              kept as before, the copy not known to be watched: {:.1} MB, not in the card's memory: {:.1} MB declared",
-            no_back_min() >> 10,
+            no_back_min(),
             bytes / 1e6,
             small_bytes / 1e6,
             unwatched_bytes / 1e6,

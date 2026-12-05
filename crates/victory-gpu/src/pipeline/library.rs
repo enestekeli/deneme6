@@ -684,6 +684,36 @@ fn save_every() -> std::time::Duration {
     })
 }
 
+/// Optional longer periodic-save intervals on low-RAM hosts. Forced saves
+/// still bypass the interval. Keep defaults unless the user selects an A/B case.
+fn save_interval() -> std::time::Duration {
+    static BUSY: OnceLock<u64> = OnceLock::new();
+    static PRESSURED: OnceLock<u64> = OnceLock::new();
+    let base = save_every().as_secs();
+    let read = |name: &str| std::env::var(name).ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0).min(3600);
+    let busy = *BUSY.get_or_init(|| read("VICTORY_LIBRARY_SAVE_BUSY_S"));
+    let pressured = *PRESSURED.get_or_init(|| read("VICTORY_LIBRARY_SAVE_PRESSURE_S"));
+    let active = crate::host::world_entered();
+    let pressure = pressured > 0 && crate::host::current_pressure_level() > 0;
+    std::time::Duration::from_secs(save_interval_seconds(base, busy, pressured, active, pressure))
+}
+
+fn save_interval_seconds(base: u64, busy: u64, pressured: u64, active: bool, pressure: bool) -> u64 {
+    base.max(if active { busy } else { 0 }).max(if pressure { pressured } else { 0 })
+}
+
+#[cfg(test)]
+#[test]
+fn optional_save_backoff_never_shortens_base_interval() {
+    assert_eq!(save_interval_seconds(60, 0, 0, true, true), 60);
+    assert_eq!(save_interval_seconds(60, 180, 600, false, false), 60);
+    assert_eq!(save_interval_seconds(60, 180, 600, true, false), 180);
+    assert_eq!(save_interval_seconds(60, 180, 600, true, true), 600);
+    assert_eq!(save_interval_seconds(60, 20, 10, true, true), 60);
+}
+
 fn save_seconds(value: Option<&str>) -> u64 {
     let seconds = value.and_then(|v| v.trim().parse().ok());
     seconds.unwrap_or(20).max(5)
@@ -703,6 +733,7 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let interval = if now { std::time::Duration::ZERO } else { save_interval() };
     if !now {
         if !USED_CHANGED.load(Ordering::Relaxed)
             && library.added.load(Ordering::Relaxed) == 0
@@ -712,13 +743,25 @@ pub(crate) fn save(now: bool) {
         }
         let last_ms = LAST_MS.load(Ordering::Relaxed);
         let now_ms = crate::host::now_ms();
-        if last_ms != 0 && now_ms.saturating_sub(last_ms) < save_every().as_millis() as u64 {
+        if last_ms != 0 && now_ms.saturating_sub(last_ms) < interval.as_millis() as u64 {
             return;
         }
     }
+    // Serialize the entire save, including the shared temporary file and
+    // atomic replacement; periodic worker calls never queue behind a save.
+    static SAVE_GATE: Mutex<()> = Mutex::new(());
+    let _gate = if now {
+        SAVE_GATE.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match SAVE_GATE.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        }
+    };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < save_every()) {
+        if !now && last.is_some_and(|t| t.elapsed() < interval) {
             return;
         }
         *last = Some(std::time::Instant::now());

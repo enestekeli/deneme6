@@ -55,6 +55,9 @@ mod book;
 mod framegen;
 #[cfg(windows)]
 mod host;
+// Ordered sender primitive; CPU-only tests also run on non-Windows hosts.
+#[cfg(any(windows, test))]
+mod submit_handoff;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -101,6 +104,11 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+pub fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
+    shadow::cpu_mirror_files(folder)
+}
+
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -122,6 +130,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::{on_failure, world_entered};
+#[cfg(windows)]
+pub use memory::prepare_inputs;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -143,6 +153,12 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 pub use wc::title_memory_protection;
+/// Gather texture remap notices while the caller holds the usual mapping guard.
+#[cfg(windows)]
+pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
+    descriptor::host::remapped_gathered(f)
+}
+
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

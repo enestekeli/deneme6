@@ -135,7 +135,9 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        // Do not allocate while holding the shared recycle pool mutex.
+        let recycled = held(&WORDS).pop();
+        let fresh = recycled.unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -168,48 +170,70 @@ static WORK: Condvar = Condvar::new();
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 const BACKS_MOST: usize = 512;
 
-/// Active worker count translating thin recordings; unbounded during normal
-/// operation, throttled during low commit or Shared GPU spikes so 4+ command
-/// allocators never expand simultaneously into `E_OUTOFMEMORY`.
+/// Track every translating worker, even one admitted before pressure rose.
+/// The bounded escape is intentional: a translation may depend on work
+/// queued behind another translation, so this is not a hard semaphore.
 static ACTIVE_WORKERS: Mutex<usize> = Mutex::new(0);
 static WORKER_DONE: Condvar = Condvar::new();
+static PERMIT_ESCAPES: AtomicU64 = AtomicU64::new(0);
 
-struct WorkPermit(bool);
+struct WorkPermit;
+
+// Bounded admission only for work that must allocate another back list,
+// and only in an emergency (cap 1). Existing recordings may be required by
+// the submitter to release memory. At cap two (elevated pressure, which a
+// full card alone keeps up for whole sessions) there is no wait: 4 ms there
+// delayed every new group even while the GPU was idle (7,168 waits in one
+// minute of a 16 GB session, at least 28.7 s), as the wait before phase 39
+// had found. Under an emergency the wait is as short as it was then.
+fn admission_wait_ms(cap: usize, needs_back: bool) -> u64 {
+    if needs_back && cap == 1 { 2 } else { 0 }
+}
 
 impl WorkPermit {
-    fn acquire() -> Self {
+    fn acquire(needs_back: bool) -> Self {
         let cap = crate::host::recording_concurrency_cap();
-        if cap == usize::MAX {
-            return WorkPermit(false);
-        }
-        let mut active = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut spins = 0u32;
-        while *active >= cap && spins < 2 {
-            spins += 1;
+        let wait_ms = admission_wait_ms(cap, needs_back);
+        let mut active = held(&ACTIVE_WORKERS);
+        if *active >= cap && wait_ms != 0 {
             let (guard, _) = WORKER_DONE
-                .wait_timeout(active, std::time::Duration::from_millis(15))
+                .wait_timeout_while(active, std::time::Duration::from_millis(wait_ms), |n| *n >= cap)
                 .unwrap_or_else(|e| e.into_inner());
             active = guard;
-            if *active < crate::host::recording_concurrency_cap() {
-                break;
+        }
+        let escape = wait_ms != 0 && *active >= cap;
+        *active += 1;
+        let count = *active;
+        drop(active);
+        if escape {
+            let escapes = PERMIT_ESCAPES.fetch_add(1, Relaxed) + 1;
+            if escapes == 1 || escapes.is_multiple_of(1024) {
+                tracing::warn!(active = count, cap, escapes, wait_ms, "thin recording admission above pressure cap; allowing progress");
             }
         }
-        *active += 1;
-        WorkPermit(true)
+        WorkPermit
     }
 }
 
 impl Drop for WorkPermit {
     fn drop(&mut self) {
-        if self.0 {
-            let mut active = ACTIVE_WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-            *active = active.saturating_sub(1);
-            WORKER_DONE.notify_all();
-        }
+        let mut active = held(&ACTIVE_WORKERS);
+        *active -= 1;
+        drop(active);
+        WORKER_DONE.notify_one();
     }
 }
 
 pub(crate) fn trim_backs(keep: usize) {
+    if keep == 0 {
+        // Only empty, recycled streams. Active recording chunks (including
+        // descriptor records whose pointers must remain live) are untouched.
+        let gone_words = {
+            let mut words = held(&WORDS);
+            std::mem::take(&mut *words)
+        };
+        drop(gone_words);
+    }
     let gone: Vec<usize> = {
         let mut backs = held(&BACKS);
         let n = backs.len().saturating_sub(keep);
@@ -286,15 +310,13 @@ impl Recording {
 
     /// Translates what there is.
     fn run(&self) {
+        // One permit per nonempty scheduled run, not one per 1024-word
+        // chunk. Keep accounting through subsequent chunks of this run.
+        let mut permit = None;
         loop {
-            let _permit = WorkPermit::acquire();
-            let need_list = held(&self.inner).back == 0;
-            if need_list
-                && crate::host::emergency_pressure()
-                && let Some(host) = crate::host::host()
-            {
-                host.maybe_emergency_reclaim("thin recording back_list pressure");
-            }
+            // A scheduled recording has a single translating worker. Check for
+            // work before acquiring a pressure permit, and reuse the existing
+            // back pointer without taking the recording mutex twice per chunk.
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
@@ -304,11 +326,21 @@ impl Recording {
                     }
                     return;
                 };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
-                }
-                (chunk, inner.back as This)
+                (chunk, inner.back)
             };
+            let _ = permit.get_or_insert_with(|| WorkPermit::acquire(back == 0));
+            let back = if back == 0 {
+                if crate::host::emergency_pressure()
+                    && let Some(host) = crate::host::host()
+                {
+                    host.maybe_emergency_reclaim("thin recording back_list pressure");
+                }
+                let mut inner = held(&self.inner);
+                inner.back = back_list(self.kind) as usize;
+                inner.back
+            } else {
+                back
+            } as This;
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
@@ -352,14 +384,33 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
-            words.push(s);
-        }
+fn recycled_stream_limit(pressure: u8) -> usize {
+    match pressure {
+        0 => 1024,
+        1 => 128,
+        _ => 16,
     }
+}
+
+fn give_back(mut streams: Vec<Vec<u64>>) {
+    if streams.is_empty() {
+        return;
+    }
+    // Free oversize allocations before taking the pool lock. Leave excess
+    // eligible streams in the input so their allocations drop after unlock.
+    streams.retain(|s| s.capacity() <= 16 * CHUNK);
+    if streams.is_empty() {
+        return;
+    }
+    let pressure = crate::host::current_pressure_level();
+    let limit = recycled_stream_limit(pressure);
+    let mut words = held(&WORDS);
+    let count = streams.len().min(limit.saturating_sub(words.len()));
+    for mut s in streams.drain(..count) {
+        s.clear();
+        words.push(s);
+    }
+    drop(words);
 }
 
 /// A list of ours, closed.
@@ -959,11 +1010,44 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
 
+    #[test]
+    fn idle_stream_retention_shrinks_under_pressure() {
+        assert_eq!(super::recycled_stream_limit(0), 1024);
+        assert_eq!(super::recycled_stream_limit(1), 128);
+        assert_eq!(super::recycled_stream_limit(2), 16);
+    }
+
+    #[test]
+    fn pressure_admission_delays_only_new_back_lists_in_an_emergency() {
+        assert_eq!(super::admission_wait_ms(usize::MAX, true), 0);
+        assert_eq!(super::admission_wait_ms(2, true), 0);
+        assert_eq!(super::admission_wait_ms(1, true), 2);
+        assert_eq!(super::admission_wait_ms(1, false), 0);
+        assert_eq!(super::admission_wait_ms(2, false), 0);
+    }
+
+    #[test]
+    fn an_empty_scheduled_recording_releases_the_worker_without_creating_a_back_list() {
+        let recording = Recording::new(0);
+        {
+            let mut inner = held(&recording.inner);
+            inner.scheduled = true;
+            inner.waiting_for_back = true;
+        }
+        recording.run();
+        let inner = held(&recording.inner);
+        assert!(!inner.scheduled);
+        assert_eq!(inner.back, 0);
+        assert!(inner.chunks.is_empty());
+        assert!(!recording.done());
+    }
+
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        // 53/54: unordered access clears, only counted (`note_uav_clear`).
+        const NOTHING: [usize; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 53, 54, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

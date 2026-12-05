@@ -176,10 +176,94 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    written: AliasShape,
+    read: AliasShape,
+    source_first: u32,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+// The source at an aliased title address can change format, extent or
+// held mip count. A cached footprint is valid only for its original shape.
+// Adapted from VIctory-NVIDIA #3776, preserving our buffered-only copy path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AliasShape {
+    dimension: i32,
+    width: u64,
+    height: u32,
+    layers: u16,
+    levels: u16,
+    format: i32,
+    samples: u32,
+    quality: u32,
+    layout: i32,
+}
+
+impl AliasShape {
+    fn of(d: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: d.Dimension.0,
+            width: d.Width,
+            height: d.Height,
+            layers: d.DepthOrArraySize,
+            levels: d.MipLevels,
+            format: d.Format.0,
+            samples: d.SampleDesc.Count,
+            quality: d.SampleDesc.Quality,
+            layout: d.Layout.0,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn alias_shape_invalidates_old_footprints() {
+    let d = D3D12_RESOURCE_DESC { Width: 256, Height: 256, MipLevels: 4, ..Default::default() };
+    let saved = AliasShape::of(&d);
+    assert!(saved == AliasShape::of(&d));
+    assert!(saved != AliasShape::of(&D3D12_RESOURCE_DESC { MipLevels: 2, ..d }));
+    assert!(saved != AliasShape::of(&D3D12_RESOURCE_DESC { Width: 128, ..d }));
+    assert!(saved != AliasShape::of(&D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT, ..d }));
+}
+
+/// A view-first allocation can already be named by live descriptors.
+/// Copy its held mip suffix in place, rather than replace it under those
+/// descriptors. Reduced allocations in this fork are single-layer 2D.
+fn alias_source_first(from: AliasShape, to: AliasShape, from_base: u32, to_base: u32, allow_suffix: bool) -> Option<u32> {
+    let first = to_base.checked_sub(from_base)?;
+    if first == 0 {
+        return (from.levels == to.levels).then_some(0);
+    }
+    if !allow_suffix || from.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+        || from.dimension != to.dimension || from.layers != 1 || to.layers != 1
+        || first >= u32::from(from.levels)
+        || first + u32::from(to.levels) != u32::from(from.levels)
+        || (from.width >> first.min(63)).max(1) != to.width
+        || (from.height >> first.min(31)).max(1) != to.height
+    {
+        return None;
+    }
+    Some(first)
+}
+
+#[cfg(test)]
+#[test]
+fn alias_suffix_matches_only_the_held_mips() {
+    let d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 128,
+        DepthOrArraySize: 1, MipLevels: 9, ..Default::default()
+    };
+    let from = AliasShape::of(&d);
+    let to = AliasShape::of(&D3D12_RESOURCE_DESC { Width: 64, Height: 32, MipLevels: 7, ..d });
+    assert_eq!(alias_source_first(from, to, 0, 2, true), Some(2));
+    assert_eq!(alias_source_first(from, to, 0, 2, false), None);
+    assert_eq!(alias_source_first(from, to, 0, 1, true), None);
+    assert_eq!(alias_source_first(from, from, 0, 0, true), Some(0));
+    assert_eq!(alias_source_first(to, from, 2, 0, true), None);
+    let array = AliasShape::of(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d });
+    assert_eq!(alias_source_first(array, to, 0, 2, true), None);
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -209,21 +293,35 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(to_copy), Some(from_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
     let Some(host) = host() else { return false };
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let (written, read) = (AliasShape::of(&of_from), AliasShape::of(&of_to));
+    let Some(source_first) = alias_source_first(written, read, from_copy.base, to_copy.base, crate::resource::private_alias_on()) else {
+        return false;
+    };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
+        if map.get(&(placed as usize)).is_some_and(|t| t.written != written || t.read != read || t.source_first != source_first) {
+            // Recorded lists keep their own COM reference to the old buffer.
+            map.remove(&(placed as usize));
+            static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(times = n, ?placed, ?source, "alias footprints rebuilt for changed host textures");
+            }
+        }
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -233,8 +331,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     };
                     u32::from(d.MipLevels) * layers
                 };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                let parts = count(&of_to);
+                if parts == 0 || parts > ALIAS_PARTS || source_first.checked_add(parts) != Some(count(&of_from)) {
                     return false;
                 }
                 let mut rows = [(); 2]
@@ -245,7 +343,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 unsafe {
                     host.device.GetCopyableFootprints(
                         &of_from,
-                        0,
+                        source_first,
                         parts,
                         0,
                         Some(rows[0].as_mut_ptr()),
@@ -270,7 +368,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
@@ -295,6 +393,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    written,
+                    read,
+                    source_first,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -306,7 +407,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
+    let before = list.transition_copy(from_copy.clone(), COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
             texture,
@@ -321,7 +422,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    if let Some(barrier) = list.move_texture(&to_copy, COPY_DEST) {
+        // SAFETY: the list holds the exact destination allocation.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -352,7 +456,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, through.source_first as usize + index), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
@@ -364,13 +468,27 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    if crate::resource::private_alias_on() && to_copy.grown.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some((at, _)) = crate::resource::texture_memory(placed)
+    {
+        // Publish the existing mip-change notification only when the
+        // recorded copy is actually submitted, and only after its fence.
+        let at = at as u64;
+        list.defer_host(move || {
+            if to_copy.grown.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                crate::descriptor::host::levels_changed_after(at);
+            }
+        });
+    }
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
+        && let Some(barrier) = list.move_texture(&from_copy, before)
     {
-        crate::list::ensure_state(list, source, before);
+        // SAFETY: the source allocation stays held by the list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     true
 }
@@ -760,6 +878,82 @@ fn once() -> bool {
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    digest_with_zero::<false>(bytes).0
+}
+
+fn digest_with_zero<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
+    // XMEM #507: process-wide selection, no mixed digest algorithms.
+    // Keep the previous default until the native A/B has been measured.
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AES.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_TEXTURE_AESNI").is_some_and(|v| v == "1")
+                && std::arch::is_x86_feature_detected!("aes");
+            tracing::info!(on, "texture AES-NI digest");
+            on
+        }) {
+            // SAFETY: runtime feature check above; routine uses only slice bytes.
+            return unsafe { digest_aesni::<ZERO>(bytes) };
+        }
+    }
+    digest_scalar_with_zero::<ZERO>(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+fn digest_aesni<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
+    use std::arch::x86_64::*;
+    const SEED: [u64; 8] = [
+        0xc2b2_ae3d_27d4_eb4f, 0x9e37_79b9_7f4a_7c15,
+        0xeb44_acca_b455_d165, 0x1d8e_4e27_c47d_124f,
+        0x5899_65cc_7537_4cc3, 0x8ebc_6af0_9c88_c6e3,
+        0xe703_7ed1_a0b4_28db, 0xa076_1d64_78bd_642f,
+    ];
+    // SAFETY: every load is a complete 16-byte block or a local padded
+    // tail. The caller checks AES support before entering this routine.
+    unsafe {
+        let mut v = std::array::from_fn::<_, 4, _>(|i| _mm_loadu_si128(SEED.as_ptr().add(i * 2).cast()));
+        let mut nonzero = _mm_setzero_si128();
+        let mut chunks = bytes.chunks_exact(64);
+        for block in &mut chunks {
+            for (i, lane) in v.iter_mut().enumerate() {
+                let d = _mm_loadu_si128(block.as_ptr().add(i * 16).cast());
+                if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+                *lane = _mm_aesenc_si128(*lane, d);
+            }
+        }
+        let mut tail = chunks.remainder().chunks_exact(16);
+        for block in &mut tail {
+            let d = _mm_loadu_si128(block.as_ptr().cast());
+            if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+            v[0] = _mm_aesenc_si128(v[0], d);
+        }
+        if !tail.remainder().is_empty() {
+            let mut padded = [0u8; 16];
+            padded[..tail.remainder().len()].copy_from_slice(tail.remainder());
+            let d = _mm_loadu_si128(padded.as_ptr().cast());
+            if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+            v[3] = _mm_aesenc_si128(v[3], d);
+        }
+        let length = _mm_set_epi64x(bytes.len() as i64, SEED[1] as i64);
+        let key = _mm_set_epi64x(0xc0ac_29b7_c97c_50ddu64 as i64, 0x3f84_d5b5_b547_0917u64 as i64);
+        let mut out = _mm_aesenc_si128(v[0], length);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[1]), key);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[2]), length);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[3]), key);
+        let mut result = [0u8; 16];
+        _mm_storeu_si128(result.as_mut_ptr().cast(), out);
+        let blank = ZERO && _mm_movemask_epi8(_mm_cmpeq_epi8(nonzero, _mm_setzero_si128())) == 0xffff;
+        (Digest(u128::from_le_bytes(result)), blank)
+    }
+}
+
+pub(crate) fn digest_scalar(bytes: &[u8]) -> Digest {
+    digest_scalar_with_zero::<false>(bytes).0
+}
+
+fn digest_scalar_with_zero<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -780,10 +974,12 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         u64::from_le_bytes(w)
     };
     let mut lanes = [K[0], K[1], K[2], K[3]];
+    let mut nonzero = 0u64;
     let mut step = |block: &[u8; 64]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let a = word(&block[16 * i..16 * i + 8]);
             let b = word(&block[16 * i + 8..16 * i + 16]);
+            if ZERO { nonzero |= a | b; }
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
@@ -800,7 +996,7 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let len = bytes.len() as u64;
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+    (Digest(u128::from(low) << 64 | u128::from(high)), ZERO && nonzero == 0)
 }
 
 /// See [`digest`].
@@ -1414,10 +1610,11 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                if read.iter().all(|&b| b == 0) {
+                let (hash, blank) = digest_with_zero::<true>(read);
+                if blank {
                     return false;
                 }
-                last.convert(Some(digest(read)), || self.detile(read))
+                last.convert(Some(hash), || self.detile(read))
             });
             #[cfg(feature = "diagnostics")]
             if changed {
@@ -2451,6 +2648,58 @@ mod allocation_costs {
                 println!("{name}, {how}: {:.1} us a look", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
             }
             crate::inplace::views_gone(noted, blocks * BLOCK);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aes_digest_distinguishes_lengths_and_single_byte_changes() {
+        if !std::arch::is_x86_feature_detected!("aes") { return; }
+        // SAFETY: feature checked above.
+        let hash = |b: &[u8]| unsafe { super::digest_aesni::<false>(b).0 };
+        let mut bytes = [0u8; 257];
+        let mut hashes: Vec<_> = (0..=bytes.len()).map(|n| hash(&bytes[..n]).0).collect();
+        for i in 0..bytes.len() {
+            bytes[i] = 1;
+            hashes.push(hash(&bytes).0);
+            bytes[i] = 0;
+        }
+        let n = hashes.len();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), n);
+        let copy = bytes.to_vec();
+        assert_eq!(hash(&bytes), hash(&copy));
+    }
+
+    #[test]
+    fn fused_blank_scan_preserves_digest_and_detects_every_tail() {
+        let mut bytes = [0u8; 129];
+        for n in 0..=bytes.len() {
+            let slice = &bytes[..n];
+            assert_eq!(super::digest_scalar_with_zero::<true>(slice), (super::digest_scalar(slice), true));
+            assert_eq!(super::digest_with_zero::<true>(slice), (super::digest(slice), true));
+            if n != 0 {
+                bytes[n - 1] = 1;
+                let slice = &bytes[..n];
+                assert_eq!(super::digest_scalar_with_zero::<true>(slice), (super::digest_scalar(slice), false));
+                assert_eq!(super::digest_with_zero::<true>(slice), (super::digest(slice), false));
+                bytes[n - 1] = 0;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            // SAFETY: feature checked above.
+            unsafe {
+                for n in 0..=bytes.len() {
+                    assert_eq!(super::digest_aesni::<true>(&bytes[..n]), (super::digest_aesni::<false>(&bytes[..n]).0, true));
+                    if n != 0 {
+                        bytes[n - 1] = 0x80;
+                        assert_eq!(super::digest_aesni::<true>(&bytes[..n]), (super::digest_aesni::<false>(&bytes[..n]).0, false));
+                        bytes[n - 1] = 0;
+                    }
+                }
+            }
         }
     }
 

@@ -289,6 +289,32 @@ pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
 /// fingerprint matches `fingerprint`, so a driver or translator update
 /// automatically retries them. Legacy or manually added bare-key lines
 /// (`<key> ...`) continue to apply regardless of fingerprint.
+pub fn ends_compiler(why: &str) -> bool {
+    let why = why.trim();
+    if why.starts_with("hung for ") || why.starts_with("ended the compiler in a run") {
+        return true;
+    }
+    let code = why.strip_prefix("exit code: ").or_else(|| why.strip_prefix("exit status: "));
+    let Some(code) = code else { return false };
+    let code = code.trim();
+    let parsed = if let Some(hex) = code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        code.parse::<i64>().ok().and_then(|n| if n >= i32::MIN as i64 && n <= u32::MAX as i64 { Some(n as u32) } else { None })
+    };
+    parsed.is_some_and(|n| n >= 0xC000_0000)
+}
+
+/// Preserve manual and historical unknown entries, but ignore known non-crash exits
+/// and old ordinary pipeline refusals.
+fn quarantine_reason(why: &str) -> bool {
+    let why = why.trim();
+    if why.starts_with("exit code: ") || why.starts_with("exit status: ") {
+        return ends_compiler(why);
+    }
+    !why.starts_with("no host pipeline")
+}
+
 pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     let mut keys = HashSet::new();
     for line in text.lines() {
@@ -304,19 +330,21 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
             if let Some(fp) = second.strip_prefix("fp=")
                 && is_hex(fp, 16)
             {
-                if fp == fingerprint {
+                if fp == fingerprint && quarantine_reason(parts.collect::<Vec<_>>().join(" ").as_str()) {
                     keys.insert(first.to_owned());
                 }
                 continue;
             }
             if is_hex(first, 16) && is_hex(second, 32) {
-                if first == fingerprint {
+                if first == fingerprint && quarantine_reason(parts.collect::<Vec<_>>().join(" ").as_str()) {
                     keys.insert(second.to_owned());
                 }
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        if quarantine_reason(line.strip_prefix(first).unwrap_or_default()) {
+            keys.insert(first.to_owned());
+        }
     }
     keys
 }
@@ -698,5 +726,19 @@ mod tests {
                 k_bad_tag,
             ])
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_warm_exits_do_not_quarantine_pipelines() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let fp = "0123456789abcdef";
+    for why in ["exit code: 2", "exit status: 1", "no host pipeline"] {
+        assert!(parse_bad_keys(&format_bad_entry(key, fp, why), fp).is_empty());
+    }
+    for why in ["exit code: 0xc0000005", "exit status: -1073741819", "hung for 180 s"] {
+        assert!(ends_compiler(why));
+        assert!(parse_bad_keys(&format_bad_entry(key, fp, why), fp).contains(key));
     }
 }

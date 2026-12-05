@@ -24,8 +24,22 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+mod trips;
 
 type Why = &'static str;
+
+// Candidate port of NVIDIA #3894. The console's DWORD alignment mode
+// ignores the low two bits; leave the older translator's default intact
+// until its actual SH_MEM_CONFIG and RDNA3 output have been verified.
+fn constant_trips_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CONSTANT_TRIPS").is_some_and(|v| v == "1"))
+}
+
+fn align_dwords() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_some_and(|v| v == "1"))
+}
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -358,6 +372,8 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
+    /// Compute blocks reached by all lanes, for opt-in quad derivatives.
+    sample_grad_blocks: Vec<bool>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -433,8 +449,31 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+}
+
+// Adapted from Foxhound PR #591 (GPL-3.0). Opt-in on this older Windows fork.
+fn sample_grad_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_GRAD").is_some_and(|v| v == "1"))
+}
+
+fn whole_sample_quads(threads: [u32; 3]) -> bool {
+    let group = threads.iter().product::<u32>();
+    group >= 4 && group.is_multiple_of(4)
+}
+
+#[cfg(test)]
+#[test]
+fn compute_sample_requires_whole_quads() {
+    for threads in [[4, 1, 1], [2, 2, 1], [64, 1, 1]] {
+        assert!(whole_sample_quads(threads));
+    }
+    for threads in [[1, 1, 1], [6, 1, 1], [0, 1, 1]] {
+        assert!(!whole_sample_quads(threads));
+    }
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2256,6 +2295,13 @@ impl<'a> Lower<'a> {
             writes_uavs,
             src0: None,
             console_lanes,
+            sample_grad_blocks: if sample_grad_on() && x.native.stage == HwStage::Cs
+                && insts().any(|i| i.name().starts_with("image_sample"))
+            {
+                all_lane_blocks(x.st).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -2307,6 +2353,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
         }
     }
@@ -2955,6 +3002,19 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+            }
+        }
+        if !self.counters.is_empty() && constant_trips_enabled() {
+            let defs = trips::defs(p);
+            for &h in self.counters.keys() {
+                let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h].preds.iter().copied()
+                    .filter(|&q| self.block[q].is_some())
+                    .partition(|&q| self.rpo[h] <= self.rpo[q]);
+                if let [latch] = back[..]
+                    && let Some(n) = trips::constant_trip(p, &defs, h, latch, &entries)
+                {
+                    self.trips.insert(h, n);
+                }
             }
         }
         self.cur = self.s.entry;
@@ -4095,7 +4155,11 @@ impl<'a> Lower<'a> {
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            let (mut lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+            if align_dwords() {
+                let mask = self.s.m.i32(!3u32);
+                lo = self.s.m.bin(self.cur, Bin::And, lo, mask);
+            }
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -5487,6 +5551,31 @@ impl<'a> Lower<'a> {
             111,
             &[],
         )
+    }
+
+    /// Explicit gradients from adjacent lanes of whole compute quads.
+    /// Keep level zero in divergent blocks and unsupported stages.
+    fn sample_gradients(&mut self, cs: &[V], n: usize) -> Option<Vec<V>> {
+        if self.s.pixel || self.s.mesh.is_some() || self.partial_active.is_some()
+            || !whole_sample_quads(self.s.threads?)
+            || !self.sample_grad_blocks.get(self.cur_ir).copied().unwrap_or(false)
+            || !(1..=3).contains(&n)
+        {
+            return None;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let f = self.s.t.f32;
+        let undef = self.s.m.undef(f);
+        let mut g = vec![undef; 6];
+        for axis in 0..2 {
+            for (k, &coord) in cs.iter().take(n).enumerate() {
+                let kind = self.s.m.i8(axis as u8);
+                let across = self.s.op(c, "quadOp.f32", Attr::NoUnwind, f, 123, &[coord, kind]);
+                g[axis * 3 + k] = self.s.m.bin(c, Bin::Sub, across, coord);
+            }
+        }
+        Some(g)
     }
 
     /// `x` of lane `src` (in this lane's quad) through quad reads, whose
@@ -6941,6 +7030,10 @@ impl<'a> Lower<'a> {
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+        }
+        if align_dwords() {
+            let mask = self.s.m.i32(!3u32);
+            addr = self.s.m.bin(c, Bin::And, addr, mask);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
             // A descriptor built around a table in the code.
@@ -12232,8 +12325,18 @@ impl<'a> Lower<'a> {
                 // shows the wrong mip.
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    // Keep the legacy path for programmable offsets and cube
+                    // seams until the RDNA3 gradient path is validated.
+                    if let Some(g) = (!offset_word && kind != 5)
+                        .then(|| self.sample_gradients(&cs, spatial)).flatten()
+                    {
+                        args.extend(g);
+                        args.push(clamp);
+                        call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                    } else {
+                        args.push(self.s.m.f32(0));
+                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    }
                 }
                 60 => {
                     if offset_word {
@@ -12887,6 +12990,16 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if align_dwords() && !typed && format.is_none() && narrow.is_none() && atomic.is_none() {
+            if let Some(i) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(self.cur, Bin::Add, i, off);
+                index = None;
+            }
+            let mask = self.s.m.i32(!3u32);
+            off = self.s.m.bin(self.cur, Bin::And, off, mask);
+        }
         if store {
             let regs = if d16 { count.div_ceil(2) } else { count };
             let mut vals =
@@ -13527,10 +13640,11 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        let own = self.trips.get(&to).copied().unwrap_or(0);
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
             named => named,
         };
         let limit = self.s.m.i32(limit);

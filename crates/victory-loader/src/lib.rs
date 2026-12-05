@@ -29,6 +29,8 @@ pub mod descriptor_sites;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;
+#[cfg(any(windows, test))]
+pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -528,6 +528,7 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let (now, mut written) = answer.as_ref().map_or((1, None), |(now, notes)| (*now, Some(notes.as_slice())));
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -537,10 +538,7 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer
-                .as_ref()
-                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
-            let now = answer.as_ref().map_or(1, |a| a.0);
+            let wrote = written.as_mut().map(|notes| take_write_stamp(notes, page as usize));
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
                 continue;
@@ -764,12 +762,7 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
-        }
+        list.refresh_address_copies(&self.directory.1, &self.copies);
     }
 
     /// Every ten seconds or so, what was used.
@@ -848,6 +841,52 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
 }
 
+/// `VICTORY_BVH_SIZE_COPY`: the title's small buffer copies out of the
+/// builder's compacted sizes take what the builder stored, not what title
+/// memory held at submission (`HostList::late_size_copy`, `host/place.rs`).
+///
+/// On whenever the builder is (`VICTORY_BVH_BUILDER=1`); `VICTORY_BVH_SIZE_COPY=0`
+/// turns it off. Without the builder nothing stores sizes: off.
+pub(crate) fn size_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        size_copies_asked(
+            std::env::var("VICTORY_BVH_SIZE_COPY").ok().as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+        )
+    })
+}
+
+/// [`size_copies`] of the switch's value and whether the builder is on.
+fn size_copies_asked(value: Option<&str>, builder: bool) -> bool {
+    builder && value.is_none_or(|v| v.trim() != "0")
+}
+
+/// The 4 KiB pages the builder's size programs store in ([`size_copies`]).
+static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `[at, at + len)` lies in pages the builder's size programs store in.
+pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
+    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
+}
+
+/// With [`size_copies`]: small title copies that could not be placed, put
+/// behind their list (`late`) or left at submission; a "bvh size copy" line
+/// now and then.
+pub(crate) fn size_copy_counted(late: bool) {
+    static COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = COUNTS[usize::from(late)].fetch_add(1, Relaxed) + 1;
+    if late && (n.is_power_of_two() || n.is_multiple_of(5000)) {
+        tracing::info!(
+            "bvh size copy: {n} small copies out of the builder's sizes done behind their list, {} other small copies left at submission, {} size pages",
+            COUNTS[0].load(Relaxed),
+            SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len()
+        );
+    }
+}
+
 /// Whether one of `lists` asks for sizes.
 pub(crate) fn asked_sizes<'a>(lists: impl Iterator<Item = &'a HostList>) -> bool {
     let mut lists = lists;
@@ -890,6 +929,18 @@ fn packed_len(header: u64) -> Option<u64> {
 
 /// Puts what `title` holds into `ours` (what was last taken): the dwords that
 /// differ. How many.
+fn take_write_stamp(notes: &mut &[(usize, u64)], page: usize) -> u64 {
+    if notes.first().is_some_and(|&(at, _)| at < page) {
+        *notes = &notes[notes.partition_point(|&(at, _)| at < page)..];
+    }
+    if let Some((&(at, stamp), rest)) = notes.split_first() && at == page {
+        *notes = rest;
+        stamp
+    } else {
+        0
+    }
+}
+
 fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     if never {
         ours.copy_from_slice(title);
@@ -906,6 +957,42 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         }
     }
     changed
+}
+
+/// The title asked the structure builder to unpack packed structures whose
+/// unpacking reads these title ranges (their geometry: vertices, indices,
+/// transforms; `victory_hle::rehydrate_prep`). With `apply` they are made
+/// ready now, before the builder records its stages: those read them by
+/// address through pointers in their inputs, which nothing else here sees,
+/// and a page without a copy reads 0 at a stage that runs once (static
+/// structures unpacked with zero or stale floats for the rest of the run).
+/// Returns the pages without a copy before, and after, and the frame.
+pub fn prepare_inputs(ranges: &[(u64, u64)], apply: bool) -> (u32, u32, u64) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else {
+        return (0, 0, 0);
+    };
+    let missing = |m: &Memory, at: u64, len: u64| {
+        (at / PAGE..=(at + len - 1) / PAGE)
+            .filter(|&p| m.copy_of(p).is_none())
+            .count() as u32
+    };
+    let (mut before, mut after) = (0, 0);
+    for &(at, len) in ranges {
+        if len == 0 || at < 1 << 32 {
+            continue;
+        }
+        let len = len.min(PACKED);
+        if at.checked_add(len).is_none() {
+            continue;
+        }
+        before += missing(m, at, len);
+        if apply {
+            m.ready(at, len);
+        }
+        after += missing(m, at, len);
+    }
+    (before, after, m.frame)
 }
 
 /// Before a draw whose shader reads title memory by address: what its
@@ -945,6 +1032,9 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+    }
+    if builds && size_copies() && asks_size(written, constants, threads) {
+        SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(written[0] / 4096);
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
@@ -1296,6 +1386,29 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_copies_go_with_the_builder_unless_switched_off() {
+        assert!(size_copies_asked(None, true));
+        assert!(size_copies_asked(Some("1"), true));
+        assert!(!size_copies_asked(Some(" 0 "), true));
+        assert!(!size_copies_asked(None, false));
+        assert!(!size_copies_asked(Some("1"), false));
+    }
+
+    #[test]
+    fn write_cursor_matches_search_across_gaps() {
+        for stride in [1, 2, 7, 31] {
+            let notes: Vec<_> = (0..256usize).step_by(stride).map(|p| (p, p as u64 + 1)).collect();
+            for skip in [1, 3, 11] {
+                let mut left = notes.as_slice();
+                for page in (0..256).step_by(skip) {
+                    let expected = notes.binary_search_by_key(&page, |n| n.0).map_or(0, |i| notes[i].1);
+                    assert_eq!(take_write_stamp(&mut left, page), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

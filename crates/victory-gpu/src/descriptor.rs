@@ -268,7 +268,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 } else {
                     crate::phase2_prof::c::HS_EARLY_ROUNDS
                 });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                // A failed sync may already have reset write-watch bits.
+                // A successful receipt would let GPU commands use stale
+                // descriptors. Fail closed before Over acknowledges it.
+                if std::panic::catch_unwind(sync_heaps).is_err() {
+                    crate::host::fail(format_args!("descriptor heap synchronization panicked; refusing to submit stale descriptors"));
+                }
                 crate::phase2_prof::flush_tls();
             }
         });
@@ -2725,10 +2730,9 @@ mod tests {
         desc[10] = addr as u32;
         desc[11] = (addr >> 32) as u32;
         let view = View::Placed(false, resource, desc);
-        let before = views_len();
         let [i, g] = words_for(view.clone());
         assert_eq!(g >> KIND_SHIFT, PLACED, "placed view above 1 TiB must stay inline");
-        assert_eq!(views_len(), before, "inline placed view must not spill into Views::list");
+        assert!(views_read().entry_of(&view).is_none(), "inline placed view must not spill into Views::list");
         assert_eq!(view_at(i, g), Some(view));
     }
 
@@ -2750,7 +2754,6 @@ mod tests {
         desc[5] = 9;
         let (canon_res, _) = canonical_placed(false, resource, desc);
         let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == canon_res).count();
-        let before_entries = views_len();
         for n in 0..1_000u32 {
             // Varying padding (resource[1], resource[13], SRV desc[3], Tex2D union tail desc[8..10])
             // + ImageFormat + MemoryType + float TextureWarnLevelOfDetail + TexturePerfModulation
@@ -2767,8 +2770,13 @@ mod tests {
             desc[14] = (n as f32 * 0.013).to_bits();
             desc[15] = n;
             create_placed_srv(null, &resource, &desc, at);
+            let (res, view_desc) = canonical_placed(false, resource, desc);
+            let view = View::Placed(false, res, view_desc);
+            let [i, g] = words_for(view.clone());
+            assert_eq!(g >> KIND_SHIFT, PLACED);
+            assert!(views_read().entry_of(&view).is_none(), "no entry for this inline view");
+            assert_eq!(view_at(i, g), Some(view));
         }
         assert_eq!(shapes(), 1, "varying LOD hints, SRV padding, and union tail must collapse to 1 shape");
-        assert_eq!(views_len(), before_entries, "no entries leaked to Views::list");
     }
 }

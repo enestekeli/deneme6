@@ -16,14 +16,12 @@ victory-core.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
+tempfile.workspace = true
 # mimalloc (MIT) under the counting allocator (`mimalloc` feature; from OP-lite / VIctory-RX7600).
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [build-dependencies]
 blake3.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [features]
 # mimalloc instead of the Windows heap underneath the counting allocator.

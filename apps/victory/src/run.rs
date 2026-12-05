@@ -173,6 +173,11 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    #[cfg(windows)]
+    if execute && std::env::var_os("VICTORY_CARD_CPU_FILE").is_some_and(|v| v == "1") {
+        let folder = cfg.cache_subdir("cpu-mirrors")?.canonicalize()?;
+        victory_hle::cpu_mirror_files(folder)?;
+    }
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
@@ -306,6 +311,17 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&exe_resolver, policy)?);
+    // `VICTORY_REHYDRATE_PREP`: the builder's unpack calls make their geometry ready first.
+    let wrapped = image.wrap_imports(
+        victory_hle::rehydrate_prep::DLL,
+        &victory_hle::rehydrate_prep::wrap,
+    )?;
+    if wrapped > 0 {
+        println!(
+            "wrapped        {wrapped} imports of {}",
+            victory_hle::rehydrate_prep::DLL
+        );
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -360,6 +376,11 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
+    #[cfg(windows)]
+    if execute {
+        // SAFETY: the image stays mapped and its code has not run.
+        unsafe { victory_loader::range_allocator::apply_asked(image.base(), image.info().size_of_image as usize) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

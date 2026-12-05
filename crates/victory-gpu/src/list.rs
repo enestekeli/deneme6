@@ -429,7 +429,7 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
         }
     }
     let window = trim_ms();
-    if window == 0 {
+    if window == 0 || crate::host::keep_host_buffers() {
         return;
     }
     // What none took in the window goes, the longest idle first (the bottom
@@ -1017,7 +1017,13 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     if len == 0 {
         return;
     }
-    if list.place_copy(to as usize, from as usize, len) {
+    let placed = list.place_copy(to as usize, from as usize, len);
+    // `VICTORY_BVH_SIZE_COPY`: a small copy out of the builder's sizes goes
+    // behind the list.
+    let late = !placed && crate::host::HostList::late_size_copy(to as usize, from as usize, len);
+    if late {
+        list.defer_write(to, crate::queue::Written::From(from as u64), len);
+    } else if placed {
         with_state(this, |_, state| state.copied());
     } else {
         list.defer_copy(to, from, len);
@@ -1059,6 +1065,26 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
+/// The subresource index of a copy location of type 0, from the first 8
+/// bytes of its union. `D3D12_TEXTURE_COPY_LOCATION` keeps the index (a
+/// UINT) in a union with a placed footprint, whose first member is a UINT64
+/// offset: the 4 bytes after the index are padding the title never sets, so
+/// only the low 32 bits are the index. Refusing the copy when the padding
+/// is not zero dropped the title's own read-backs (`defc1a28`).
+#[cfg(any(windows, test))]
+fn title_subresource(union_head: u64) -> u32 {
+    union_head as u32
+}
+
+#[cfg(windows)]
+fn note_copy_refused(why: &'static str) {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(count = n, why, "texture copy refused before recording invalid host coordinates");
+    }
+}
+
 /// Copies left out because both sides were one host texture
 /// ([`copy_resource`], [`copy_texture_region`]), since the start.
 #[cfg(windows)]
@@ -1075,6 +1101,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(src),
         ) {
             if unlike(dst, src) {
+                return;
+            }
+            // A whole-resource copy is only legal between identical host
+            // extents and mip counts. Pressure can reduce either copy.
+            // SAFETY: live host textures.
+            let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            if (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count, a.SampleDesc.Quality)
+                != (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count, b.SampleDesc.Quality)
+            {
+                note_copy_refused("whole copy has different host shapes");
                 return;
             }
             // Two title textures over the same memory have one host
@@ -1205,6 +1241,16 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        // Destination is a texture, not a placed buffer footprint.
+        if dst.kind != 0 {
+            note_copy_refused("invalid destination texture copy kind");
+            return;
+        }
+        let title_sub = title_subresource(dst.footprint.offset);
+        let Some(dst_sub) = crate::resource::copy_subresource(dst.resource, to, title_sub) else {
+            note_copy_refused("destination mip or plane not held by host");
+            return;
+        };
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
@@ -1248,10 +1294,15 @@ extern "system" fn copy_texture_region(
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            let Some(src_sub) = (src.kind == 0)
+                .then(|| title_subresource(src.footprint.offset))
+                .and_then(|sub| crate::resource::copy_subresource(src.resource, texture, sub))
+            else {
+                note_copy_refused("source mip or plane not held by host");
+                return;
+            };
+            from.footprint.offset = u64::from(src_sub);
+            same = texture.as_raw() == to.as_raw() && src_sub == dst_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1310,6 +1361,7 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        to_location.footprint.offset = u64::from(dst_sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1384,6 +1436,8 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let sub = crate::resource::copy_subresource(src.resource, texture, title_subresource(src.footprint.offset))
+        .ok_or("source readback mip or plane not held")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1394,6 +1448,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -1628,6 +1683,82 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
+}
+
+/// `ClearUnorderedAccessViewUint(gpu, cpu, resource, values, count, rects)`
+/// (0x1a8). Not carried out yet: counted, and the first clear of each
+/// resource shape is logged with its values ([`note_uav_clear`]), so that
+/// the clear can be made for what titles really clear (counters, exposure,
+/// history resets of the title's own FidelityFX passes). The slot used to
+/// answer E_NOTIMPL from a method that returns nothing.
+extern "system" fn clear_uav_uint(
+    _: This,
+    _gpu: u64,
+    _cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    _rects: *const Rect,
+) {
+    // SAFETY: the title passes four values (null is tolerated).
+    note_uav_clear(resource, false, unsafe { values.as_ref() }.copied().unwrap_or_default(), count);
+}
+
+/// `ClearUnorderedAccessViewFloat` (0x1b0), as [`clear_uav_uint`].
+extern "system" fn clear_uav_float(
+    _: This,
+    _gpu: u64,
+    _cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    _rects: *const Rect,
+) {
+    // SAFETY: the title passes four values (null is tolerated).
+    let values = unsafe { values.as_ref() }.copied().unwrap_or_default().map(f32::to_bits);
+    note_uav_clear(resource, true, values, count);
+}
+
+/// Unordered access clears asked for and not carried out, since the start.
+static UAV_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts an unordered access clear the host does not do yet; logs the first
+/// of each resource shape (dimension, format, size), at most 32 shapes, and
+/// the count at every power of two.
+fn note_uav_clear(resource: This, float: bool, values: [u32; 4], rects: u32) {
+    let n = UAV_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    {
+        static SEEN: std::sync::Mutex<Vec<(i32, i32, u64, u32, u16)>> = std::sync::Mutex::new(Vec::new());
+        if let Some(texture) = crate::resource::host_resource(resource) {
+            // SAFETY: a live host resource.
+            let d = unsafe { texture.GetDesc() };
+            let shape = (d.Dimension.0, d.Format.0, d.Width, d.Height, d.DepthOrArraySize);
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 32 && !seen.contains(&shape) {
+                seen.push(shape);
+                drop(seen);
+                tracing::warn!(
+                    dimension = d.Dimension.0,
+                    format = d.Format.0,
+                    width = d.Width,
+                    height = d.Height,
+                    depth_or_array = d.DepthOrArraySize,
+                    float,
+                    values = ?values,
+                    rects,
+                    "unordered access clear not carried out (first of this resource shape)"
+                );
+            }
+        } else if n == 1 {
+            tracing::warn!(?resource, float, "unordered access clear of a resource with no host copy");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (resource, float, values, rects);
+    if n.is_power_of_two() {
+        tracing::info!(count = n, "unordered access clears not carried out since the start");
+    }
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
@@ -2424,7 +2555,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2465,6 +2596,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8 (counted, not done yet)
+    (54, clear_uav_float as *const ()),           // 0x1b0 (counted, not done yet)
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -2549,6 +2682,17 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Titles leave the padding after a type-0 location's subresource index
+    /// unset: the index is the low half whatever the high half holds.
+    #[test]
+    fn subresource_index_ignores_the_union_padding() {
+        assert_eq!(title_subresource(0), 0);
+        assert_eq!(title_subresource(5), 5);
+        assert_eq!(title_subresource(0x0000_7ff8_0000_0003), 3);
+        assert_eq!(title_subresource(0xdead_beef_0000_0000), 0);
+        assert_eq!(title_subresource(u64::MAX), u32::MAX);
+    }
 
     #[test]
     fn trim_count_keeps_the_floor_and_the_step() {

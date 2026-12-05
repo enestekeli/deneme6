@@ -463,7 +463,7 @@ pub(crate) fn compute_vram_policy(
             } else {
                 2560
             },
-            card_windows_percent: if tight_host_ram { 82 } else { 89 },
+            card_windows_percent: if tight_host_ram { 82 } else { 70 },
             windows_bar_mb: if series_s { 4096 } else { 3072 },
             windows_bar_percent: if tight_host_ram { 85 } else { 90 },
             pool_reclaim_percent: if tight_host_ram { 86 } else { 92 },
@@ -570,8 +570,9 @@ pub(crate) fn vram_keep_for(budget: u64, used: u64, base_keep_pct: u64, avail_co
     // Step down the texture keep watermark gently if OS commit headroom gets
     // low (every VRAM MiB carries a WDDM backing commit charge).
     let k = match avail_commit {
-        Some(commit) if commit < 1536 * MIB => base_keep_pct.saturating_sub(20).max(45),
-        Some(commit) if commit < 3 * GIB => base_keep_pct.saturating_sub(10).max(50),
+        // A manual low watermark must never be raised by memory pressure.
+        Some(commit) if commit < 1536 * MIB => base_keep_pct.saturating_sub(20).max(45).min(base_keep_pct),
+        Some(commit) if commit < 3 * GIB => base_keep_pct.saturating_sub(10).max(50).min(base_keep_pct),
         _ => base_keep_pct,
     };
     let share = |percent: u64| budget / 100 * percent;
@@ -689,6 +690,27 @@ mod tests {
         assert_eq!(p16_32ram.texture_room_percent, 95);
         assert!(p16_32ram.card_buffers_max_mb > 2560);
         assert!(p16_32ram.card_windows_mb >= 3584);
+    }
+
+    #[test]
+    fn low_commit_never_increases_the_texture_keep_watermark() {
+        let budget = 100 * GIB;
+        for base in 40..=95 {
+            for occupancy in 0..=110 {
+                let used = occupancy * GIB;
+                let healthy = vram_keep_for(budget, used, base, Some(6 * GIB));
+                let low = vram_keep_for(budget, used, base, Some(2 * GIB));
+                let critical = vram_keep_for(budget, used, base, Some(GIB));
+                assert!(low.0 <= healthy.0, "base={base}, occupancy={occupancy}");
+                assert!(critical.0 <= low.0, "base={base}, occupancy={occupancy}");
+                if healthy.1 != u64::MAX {
+                    assert!(low.1 >= healthy.1);
+                }
+                if low.1 != u64::MAX {
+                    assert!(critical.1 >= low.1);
+                }
+            }
+        }
     }
 
     #[test]

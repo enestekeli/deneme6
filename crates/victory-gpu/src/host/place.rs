@@ -223,13 +223,122 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
     }
 }
 
+/// Experimental copy-to-copy dependency for native enhanced barriers.
+fn narrow_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_COPY_BARRIERS").is_some_and(|v| v == "1"))
+}
+
+/// The buffer-copy phases. This fork has no per-list dirty-stage tracker,
+/// so the outer scopes retain ALL execution stages. Only buffer accesses
+/// are narrowed; unknown shader-owned source and alias cases retain the
+/// full barrier at their outer edges.
+#[derive(Clone, Copy)]
+enum CopyBarrier { Before, Between, After }
+
+fn copy_scopes(phase: CopyBarrier) -> D3D12_GLOBAL_BARRIER {
+    let copy = D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
+    let buffers = copy
+        | D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+    match phase {
+        CopyBarrier::Before => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: buffers,
+            AccessAfter: copy,
+        },
+        CopyBarrier::Between => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: copy,
+        },
+        CopyBarrier::After => D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: buffers,
+        },
+    }
+}
+
+/// # Safety
+/// The list is open, and the caller records the legacy resource-state
+/// transitions separately. Only use the outer scopes for ordinary
+/// upload-to-buffer copies, not unknown shader/acceleration sources.
+unsafe fn wait_copy(host: &Host, list: &ID3D12GraphicsCommandList, phase: CopyBarrier) {
+    static ENHANCED: OnceLock<bool> = OnceLock::new();
+    if narrow_copies() && *ENHANCED.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+            )
+        }.is_ok() && o.EnhancedBarriersSupported.as_bool()
+    }) && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let barrier = [copy_scopes(phase)];
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier.as_ptr() },
+            }]);
+        }
+    } else {
+        unsafe { wait_for_all(host, list) };
+    }
+}
+
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64).filter(|s| owned(s.written(), s.in_place(), s.stores_kept(), crate::memory::size_copies()))
 }
 
+/// Whether a source's host copy is the shaders' ([`shaders_own`]): written by
+/// declared shader writes, or (`by_address`, `VICTORY_BVH_SIZE_COPY`) stored
+/// in by address without being declared, as the ray-tracing builder stores
+/// compacted sizes; never one that is title memory itself.
+fn owned(written: bool, in_place: bool, stores_kept: bool, by_address: bool) -> bool {
+    !in_place && (written || (by_address && stores_kept))
+}
+
+/// A copy of at most this many bytes out of the builder's sizes, into memory
+/// without a host copy, goes behind its list (`VICTORY_BVH_SIZE_COPY`).
+const LATE_MOST: usize = 64;
+
 impl HostList {
+    /// `VICTORY_BVH_SIZE_COPY`: whether a copy that cannot be placed is one of
+    /// the builder's compacted sizes into memory the card does not hold (the
+    /// title's own objects, which its CPU reads). Then it is done when the
+    /// list has run, from title memory, which by then holds what the builder
+    /// stored; at submission it read the size of an older structure, and
+    /// compaction copies overran their room.
+    pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
+        if !crate::memory::size_copies()
+            || len > LATE_MOST
+            || crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place())
+        {
+            return false;
+        }
+        let late = match crate::shadow::peek(src as u64, len as u64) {
+            None => crate::memory::in_size_pages(src as u64, len as u64),
+            Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
+        };
+        crate::memory::size_copy_counted(late);
+        late
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -256,7 +365,15 @@ impl HostList {
         to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
+        // A shader-owned source can be an AS size or another aliased copy;
+        // its dependencies are unknown without the upstream stage tracker.
+        unsafe {
+            if own.is_none() {
+                wait_copy(host, &self.list, CopyBarrier::Before);
+            } else {
+                wait_for_all(host, &self.list);
+            }
+        }
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
@@ -273,7 +390,7 @@ impl HostList {
                             transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                             transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
                         ]);
-                        wait_for_all(host, &self.list);
+                        wait_copy(host, &self.list, CopyBarrier::Between);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
@@ -293,7 +410,11 @@ impl HostList {
         // SAFETY: an open list; a live buffer.
         unsafe {
             self.list.ResourceBarrier(&[transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
-            wait_for_all(host, &self.list);
+            if own.is_none() {
+                wait_copy(host, &self.list, CopyBarrier::After);
+            } else {
+                wait_for_all(host, &self.list);
+            }
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -328,7 +449,7 @@ impl HostList {
             wait_for_all(host, &self.list);
             self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list);
+            wait_copy(host, &self.list, CopyBarrier::Between);
         }
         Some(between)
     }
@@ -345,6 +466,32 @@ impl HostList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_copy_scopes_preserve_producer_and_consumer_edges() {
+        let before = copy_scopes(CopyBarrier::Before);
+        assert_eq!(before.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(before.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        let between = copy_scopes(CopyBarrier::Between);
+        assert_eq!(between.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(between.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        let after = copy_scopes(CopyBarrier::After);
+        assert_eq!(after.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(after.SyncAfter, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(after.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_ne!(after.AccessAfter.0 & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0, 0);
+    }
+
+    #[test]
+    fn by_address_sources_are_the_shaders_only_when_asked() {
+        // (written, in place, stores kept, switch)
+        assert!(owned(true, false, false, false));
+        assert!(!owned(true, true, false, false));
+        assert!(!owned(false, false, true, false));
+        assert!(owned(false, false, true, true));
+        assert!(!owned(false, true, true, true));
+        assert!(!owned(false, false, false, true));
+    }
 
     /// Title memory of `len` bytes with a host copy (not in place).
     fn title_of(resource: usize, len: usize) -> (&'static mut [u8], usize, std::sync::Arc<Shadow>) {

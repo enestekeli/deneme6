@@ -28,6 +28,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
+pub(crate) mod small;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -55,7 +56,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     let residency = crate::residency::on();
     let keep_textures = crate::host::keep_freed() && !(residency && host_pressure);
     let policy = crate::residency::vram_policy();
-    let limit = spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept);
+    let critical = residency && crate::residency::critical_commit();
+    let limit = pressure_spares(
+        spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept),
+        memory,
+        host_pressure,
+        critical,
+    );
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if (residency || (reclaim_on() && limit < policy.pool_spare_kept))
@@ -64,8 +71,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = staging_spares(limit, host_pressure, crate::residency::critical_commit());
+        let staging_limit = staging_spares(limit, host_pressure, critical);
         pool.reclaim(tick, staging_limit, true);
+    }
+    if small::on() { small::room(tick, if host_pressure || critical { 0 } else { small::KEPT }); }
+}
+
+// Empty, fully rested blocks only: never release a live or resting piece.
+// A sudden DXGI budget contraction must not preserve idle texture heaps.
+fn pressure_spares(limit: usize, memory: Option<[u64; 4]>, host_pressure: bool, critical_commit: bool) -> usize {
+    let over = memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget);
+    if critical_commit || (host_pressure && over) {
+        0
+    } else {
+        limit
     }
 }
 
@@ -465,7 +484,8 @@ pub(crate) fn texture_room() -> u64 {
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let small = small::blocks_bytes().iter().sum::<u64>() >> 20;
+    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20) + small]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -790,6 +810,23 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+/// Opt-in tight alignment, only if the native D3D12 device advertises tier 1.
+fn tight_alignment(device: &ID3D12Device) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !std::env::var_os("VICTORY_POOL_TIGHT").is_some_and(|v| v == "1") {
+            return false;
+        }
+        let mut tier = 0i32;
+        // D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT; data is one tier enum.
+        let supported = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE(54), (&raw mut tier).cast(), std::mem::size_of::<i32>() as u32)
+        }.is_ok() && tier >= 1;
+        tracing::info!(tier, supported, "pool: tight texture alignment");
+        supported
+    })
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -808,10 +845,18 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
+    // Keep the old placement path as a fallback for unsupported descriptions.
+    let ordinary = d;
+    let tight = tight_alignment(device);
+    if tight {
+        d.Alignment = 0;
+        d.Flags |= D3D12_RESOURCE_FLAGS(0x400); // USE_TIGHT_ALIGNMENT
+    } else {
+        d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    }
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if info.SizeInBytes == u64::MAX || info.Alignment == 0 || (!tight && info.Alignment != d.Alignment) {
+        d = ordinary;
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
@@ -953,6 +998,14 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn pressure_spares_drop_only_empty_blocks_at_critical_pressure() {
+        assert_eq!(super::pressure_spares(2, Some([4894, 8207, 7485, 4631]), true, false), 0);
+        assert_eq!(super::pressure_spares(2, Some([4894, 8207, 7485, 4631]), false, false), 2);
+        assert_eq!(super::pressure_spares(2, None, false, true), 0);
+        assert_eq!(super::pressure_spares(2, Some([100, 80, 100, 50]), true, false), 2);
     }
 
     #[test]

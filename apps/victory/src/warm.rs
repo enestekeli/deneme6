@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,6 +20,17 @@ const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+
+// Refusals are not crashes: allow one retry per driver/translator fingerprint.
+fn refused_keys(text: &str, fingerprint: &str) -> HashSet<String> {
+    let mut counts = HashMap::new();
+    for line in text.lines() {
+        if let Some((of, key)) = line.split_once(' ') && of == fingerprint {
+            *counts.entry(key).or_insert(0usize) += 1;
+        }
+    }
+    counts.into_iter().filter(|&(_, n)| n >= 2).map(|(key, _)| key.to_owned()).collect()
+}
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -57,8 +68,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
-    let done_file = dir.join("warm-done.txt");
+    // Old records included refused pipelines. Rebuild only the completion
+    // journal once; keep the actual shader and driver caches.
+    let done_file = dir.join("warm-done-v2.txt");
     let bad_file = dir.join(known::WARM_BAD_FILE);
+    let refused_file = dir.join("warm-refused.txt");
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
@@ -69,12 +83,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             done.insert(key);
         }
     }
-    let bad: HashSet<String> = if known::bad_list_disabled() {
+    let mut bad: HashSet<String> = if known::bad_list_disabled() {
         HashSet::new()
     } else {
         let text = std::fs::read_to_string(&bad_file).unwrap_or_default();
         known::parse_bad_keys(&text, &fingerprint)
     };
+    if !known::bad_list_disabled() {
+        bad.extend(refused_keys(&std::fs::read_to_string(&refused_file).unwrap_or_default(), &fingerprint));
+    }
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
@@ -97,6 +114,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    let refused_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&refused_file)?);
     run_batches(
         &all,
         jobs,
@@ -113,11 +131,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
             drop(state);
-            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            if there {
+                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            } else {
+                let _ = writeln!(lock(&refused_out), "{fingerprint} {}", keys[n]);
+            }
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+            if known::ends_compiler(&why) {
+                let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+            }
             lock(&state).2 += 1;
         },
     )?;
@@ -159,7 +183,7 @@ fn run_batches(
                         }
                         let outcome = start(rest)
                             .context("could not start warm worker")
-                            .and_then(|process| child(process, &each));
+                            .and_then(|process| child(process, rest, &each));
                         match outcome {
                             Ok(Some((made, why))) => {
                                 let remaining = &rest[made.min(rest.len())..];
@@ -203,7 +227,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child(mut process: Child, expected: &[usize], mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
@@ -213,10 +237,14 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
+    let mut protocol_error = None;
+    let status = std::thread::scope(|s| {
+        let watchdog = s.spawn(|| {
+            loop {
+                std::thread::park_timeout(Duration::from_millis(500));
+                if over.load(Ordering::Acquire) {
+                    return;
+                }
                 if lock(&heard).elapsed() > LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
@@ -231,21 +259,41 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
+                if expected.get(made) != Some(&n) || !matches!(there, "0" | "1") || !f64::is_finite(ms) || ms < 0.0 {
+                    protocol_error = Some(format!("unexpected warm report for pipeline {n} at position {made}"));
+                    let _ = lock(&process).kill();
+                    break;
+                }
                 made += 1;
                 each(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Relaxed);
+        // Keep the watchdog alive until the child actually exits, even
+        // when it closed stdout before hanging. Do not hold its mutex
+        // across a blocking wait, which would prevent the watchdog killing it.
+        let status = loop {
+            match lock(&process).try_wait() {
+                Ok(None) => {}
+                result => break result,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        over.store(true, Ordering::Release);
+        watchdog.thread().unpark();
+        status
     });
-    let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
+    if let Some(error) = protocol_error {
+        anyhow::bail!("{error}");
+    }
+    let well = status.as_ref().is_ok_and(|s| s.as_ref().is_some_and(|s| s.success()));
     if well {
+        anyhow::ensure!(made == expected.len(), "warm worker exited successfully after only {made} of {} reports", expected.len());
         return Ok(None);
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
+        status.map_or_else(|e| e.to_string(), |s| s.map_or_else(|| "no exit status".to_owned(), |s| format!("{s}")))
     };
     Ok(Some((made, why)))
 }
@@ -288,6 +336,13 @@ mod tests {
     }
 
     #[test]
+    fn refusal_requires_two_reports_under_the_same_fingerprint() {
+        let text = "old a\nnew a\nnew b\nnew b\nold c\nold c\n";
+        assert_eq!(refused_keys(text, "new"), HashSet::from(["b".to_owned()]));
+        assert_eq!(refused_keys(text, "old"), HashSet::from(["c".to_owned()]));
+    }
+
+    #[test]
     fn missing_executable_leaves_the_batch_pending() {
         let missing = std::env::temp_dir().join(format!("victory-missing-worker-{}.exe", std::process::id()));
         assert!(!missing.try_exists().unwrap());
@@ -323,6 +378,30 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("stdout"));
+    }
+
+    #[test]
+    fn successful_but_incomplete_worker_is_not_a_successful_batch() {
+        let done = Mutex::new(Vec::new());
+        let error = run_batches(
+            &[7, 8], 1,
+            |_| fake_child("echo made 7 1 1", Stdio::piped()),
+            |n, _, _| lock(&done).push(n),
+            |_, _| panic!("an incomplete success must not blacklist a pipeline"),
+        ).unwrap_err();
+        assert_eq!(*lock(&done), [7]);
+        assert!(error.to_string().contains("only 1 of 2"));
+    }
+
+    #[test]
+    fn unexpected_worker_report_does_not_mark_a_pipeline_complete() {
+        let error = run_batches(
+            &[7, 8], 1,
+            |_| fake_child("echo made 8 1 1", Stdio::piped()),
+            |_, _, _| panic!("out-of-order completion"),
+            |_, _| panic!("unexpected bad pipeline"),
+        ).unwrap_err();
+        assert!(error.to_string().contains("unexpected warm report"));
     }
 
     #[test]

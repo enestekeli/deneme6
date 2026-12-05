@@ -1,0 +1,86 @@
+# XMEM and LARP reference roadmap — 2026-12-06
+
+Target: Ryzen 5 5600, RX 7700 XT 12 GiB, 16 GiB RAM, native Windows D3D12. Preserve default experimental gates and avoid importing game assets. All entries require comparison with existing local implementation; a planned port is not a completed port. No native performance gain is claimed.
+
+Primary references:
+- https://github.com/lobomfz/VIctory-xmem (observed HEAD 8c4e663)
+- https://github.com/gamingwithhomie/larp (observed HEAD deb2a0d)
+
+| ID | Source | Work | State |
+|---|---|---|---|
+| X01 | XMEM #507 | AES-NI texture digest and zero check; scalar fallback | staged: 930b8e3, 0fcd503, 58c3748, d528ab5 (AES-NI/scalar; no AVX-512 port) |
+| X02 | XMEM #355 | incremental sweep and texture creation lock reduction | staged native adaptation: ce78e31, 9c0c67f, 6c234a3 |
+| X03 | XMEM #512 | background landing with bounded backlog | staged: c2f2e58 |
+| X04 | XMEM #513 | guard lock contention, bounded claims | native adaptation: 470c71d, 4b5af5d, a7c976a, 3962bbf; upstream lazy backend absent |
+| X05 | XMEM #550 | alias texture ownership and descriptor refresh | staged native alternative: 67aa5b4, b008666, d78322a, a54e4e8, 08614fc, 9cb095a; quiescent migration e965737, pinned barriers 3cda64f/51d45e8; live replacement not implemented |
+| X06 | XMEM #557 | neutral color fallback, not integer/depth views | staged native adaptation: 7718c25, fbb29b1; CI/native validation pending |
+| X07 | XMEM #511 | stack barrier arrays | queued |
+| X08 | XMEM #511 | batched list counters | queued |
+| X09 | XMEM #505 | descriptor TLS; local TLS cache already exists | compare remaining |
+| X10 | XMEM #509 | record touch and batched stats | queued |
+| X11 | XMEM #547 | IR allocation optimization | partial: 9096c4d |
+| X12 | XMEM #508 | Opus PCM reuse | staged: 3ea960c |
+| X13 | XMEM #457 | DSP speaker filter shape | queued |
+| X14 | XMEM #554 | repeatable benchmark routes | evaluate for final testing only |
+| L01 | LARP #218 | BC7 32-word dictionary reading | staged: f488ceb |
+| L02 | LARP #185 | fast heap table cache, invalidation | queued |
+| L03 | LARP #185 | striped descriptor mirror locks | queued |
+| L04 | LARP #185 | copy queue batching, overlap ordering | queued |
+| L05 | LARP #185 | command list reuse, recycle batching | queued |
+| L06 | LARP #185 | speculative release and bounded COM reaper | queued |
+| L07 | LARP #183 | lighting binding fixes | evaluate: unmerged Linux evidence |
+| L08 | LARP #183 | water shader fixes | evaluate |
+| L09 | LARP #183 | facial animation fixes | evaluate |
+| L10 | LARP #183 | wave64 FP16 lowering | evaluate |
+| L11 | LARP #183 | bounded pipeline cache writes | queued |
+| L12 | LARP #186 | generated frame pacing | queued |
+| L13 | LARP #3 | pipeline wait budget | compare existing implementation |
+| L14 | LARP | AMD compiler correctness | compare existing implementation |
+| L15 | LARP | DirectStorage tuning | compare existing implementation |
+| L16 | LARP #211 | audio lock leak | evaluate exact build and ABI |
+
+Order: CI recovery; CPU preparation; memory and retirement; rendering correctness (BC7 already staged as an isolated early fix); submission and barriers; shader and FG; stability; native benchmark. Existing SUBMIT_SPLIT, OFF_LINE, BVH, lock-free journal, allocator/unwind, and direct FG pacing remain open where noted in RDNA3-REFERENCE-PORT-DEC04.md.
+
+CI recovery: f82e890 and 49c54b6 extract pure range arithmetic/test helpers from host.rs, preserving the policy limit. 3d96905 checks individual descriptor entries rather than global table size in parallel tests. No tests disabled. BC7 legacy A/B switch VICTORY_BCPACK_OLD_BC7=1; default corrected. The local DirectStorage implementation has no LARP dstorage/store.rs; persistent decoded-byte cache behavior must be checked before assuming cache compatibility. Do not delete shader caches. Opus scratch is connection-owned, limited by existing decoder frame/channel bounds.
+
+Last checked failure: e4b717d run 47576230189. New CI and Windows runtime validation pending. Only source files changed; no imported game data, no local benchmarks. No Linux-only residency backend or NVIDIA-specific features ported blindly.
+
+## XMEM P0 first implementation batch
+
+- VICTORY_TEXTURE_AESNI=1: runtime AES feature check with scalar fallback; in-memory digest only. Persistent texstore keys explicitly use the original scalar algorithm. No AVX-512 requirement. Fused zero scan not ported: this fork's texture flow differs. Added boundary/changed-byte test.
+- VICTORY_WATCH_CHUNKED_PROTECT=1: release direct protection claims after each 32-block run; alias coverage stays within each run. Shared hole lookup already present. Upstream lazy-page materialization path differs; active journal locking remains.
+- VICTORY_LAND_ASIDE=1: existing late helper recycles fence-completed lists; synchronous fallback when shared memory is tight, helper not ready, or backlog exceeds 8 groups/128 detached lists. These are admission thresholds, not an absolute cap on all in-flight GPU allocations.
+- VICTORY_SWEEP_SLICED=1: on existing background sweep worker, rotate four idle scans at 250 ms wake intervals; full pressure maintenance remains once per second, with full scans under pressure. Synchronous path unchanged. Existing local texture scan already bounded under pressure. Upstream texture creation outside table lock not ported.
+- VICTORY_ALIAS_PRIVATE=1: already-known placed aliases use private full-mip non-pooled allocation and are excluded from CPU-reconstructible idle eviction. View-first alias replacement and descriptor refresh still open. Do not mark #550 complete.
+
+All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits after Clippy passed; final batch CI and native testing pending. No game asset imports, shader cache changes or local gameplay tests.
+
+## XMEM P0 follow-up
+
+- d528ab5: fused zero detection with the selected AES-NI/scalar digest for partial mappings; preserve the old rule that blank partial reads do not replace the last uploaded hash. Ordinary digest and persistent texstore scalar key remain unchanged. Tests check every tail length through 129 bytes and a changed final byte for both algorithms.
+- 9c0c67f / 6c234a3: move placed-resource construction outside the lookup shard write lock, serialize creation per shard, double-check the existing entry, publish only after initialization. Added concurrent identity test. The local bounded texture sweep and worker rotation are retained rather than importing the different upstream sweep planner.
+- 4b5af5d: collect newly mapped hole candidates outside the exclusive GUARDS lock and revalidate in batches of 32. Shared initial lookup and chunked protection already present. Upstream lazy materialization outside GUARDS requires a backend not present here; no claim of a fully lock-free journal.
+- cd44859 / 3aab574: the existing private-alias opt-in also bypasses CPU hash equality and ahead uploads for recognized bindless aliases, routing through readable() and the existing GPU alias-copy path. Full view-first resource replacement with canonical and placed descriptor rebuilding remains open: this fork has no upstream records.rs implementation, and changing a referenced allocation without coordinating recording/submission and descriptor lifetime is not safe. Do not mark #550 complete.
+- Last confirmed green CI: 6c571ee, run 47578304413, all four checks passed. New follow-up requires CI and native validation. No shader cache or game files changed. No FPS claims.
+
+## XMEM P0 alias lifetime follow-up
+
+- 67aa5b4: for opt-in private aliases, keep referenced allocations in place; the existing idle sweep may release an old CPU-filled allocation after its ordinary idle grace and both Arc/COM reference checks, and recreate a private full-mip texture on next use. Independently GPU-written allocations are excluded. New GPU source registration notifies the existing placed-slot remap queue.
+- b008666: recognized GPU aliases bypass title-memory mapping and fingerprint shortcuts and are requeued each frame under the existing bindless pass budget. Do not fall back to CPU uploads for a refused GPU-authored alias.
+- d78322a: keep Arc ownership during alias-copy recording, copy a validated held mip suffix for reduced single-layer 2D allocations without changing a live descriptor's target. Include source subresource offset in cached footprint identity. After a recreated texture's copy is submitted, queue existing fence-ordered mip refresh. Tests cover accepted suffix and mismatched shape/base/array cases.
+- a54e4e8 / 08614fc: deduplicate deferred placed refreshes, revalidate the start under the slot lock, maintain twin descriptor bookkeeping, permit GPU alias delayed flips without CPU mapping, and retry null alias descriptors even when their record key has not changed.
+- 9cb095a: a refused GPU alias copy stays due, rather than publishing its delayed descriptor as if the copy had succeeded.
+- This is a native conservative alternative to upstream #550, not a byte-for-byte port. Live reduced allocations remain reduced until they become unreferenced; full forced active allocation migration across all recorded lists and all heaps is not implemented. Unsupported footprint shapes still refuse. Existing descriptor refresh machinery is used, rather than importing the absent upstream records backend. All changes specific to the new policy are opt-in via VICTORY_ALIAS_PRIVATE=1 (the generic deferred refresh validation and retained Arc ownership also improve the existing path). No native validation or FPS claim.
+- Last green CI 6c571ee; 5f7d5e5 CI was cancelled by newer changes. Follow-up CI pending. No shader cache or game asset changes.
+
+## X04/X05/X06 follow-up
+
+- X04 (#513): the outstanding upstream `um::lazy::each_pending/materialize` path does not exist in this native fork. Existing shared hole scan, bounded claims and bounded exclusive revalidation are retained. Kernel I/O/remapping ordering is unchanged; no claim of a fully lock-free journal.
+- X05 (#550): fbb29b1 also treats retained neutral resources as placeholders, not proof of a real alias allocation, when retrying known aliases. Forced migration of a live allocation remains unimplemented: the native recording/submission and descriptor lifetime protocol must be designed before that can be done safely. The existing opt-in conservative replacement is retained.
+- X06 (#557): 7718c25/fbb29b1 classify depth resources and allow only known float/normalized colour 2D SRVs to use neutral grey, including the previous null descriptor path. Separate 1-slice and 256-slice array resources preserve dimensions; all array slices are initialized. Existing cutout alpha is preserved. Integer, depth, UAV, buffer, cube, 3D and unknown formats retain their null path. Array coverage capped at 256. Added format classification and device-backed assertions. No shader cache invalidation or game asset changes. CI/native validation pending; no measured FPS or visual improvement claimed.
+
+## Native kernel I/O and alias migration follow-up
+
+- X04: a7c976a/3962bbf extend the existing VICTORY_WATCH_CHUNKED_PROTECT=1 policy to native kernel destination preparation. Reserve the entire range under GUARDS, open/disarm/clear absent state in at most 32 direct blocks per lock acquisition, then keep the reservation until KernelWrite drops. Alias work may extend beyond the direct chunk. The default path retains its original single-lock preparation. A native mapped-view test exercises a three-block destination using single-block chunks. The reference lazy-materialization backend is absent; this is a native alternative, not a new lazy paging subsystem or a fully lock-free journal.
+- X05: e965737 attempts a private full-mip replacement at the next use of a quiescent CPU-filled view-first alias, even without an idle sweep; requires ordinary idle grace, no independently GPU-written contents, one Arc and one COM reference, and no twin. Allocation failure keeps the old copy; success retires it using REPLACED. 3cda64f/51d45e8/39d7503 pin exact source/destination allocations in the recorded alias barriers. Forced migration while a recorded/in-flight list or live descriptor still names the old resource is not implemented; it requires a separate publication and recording-lifetime protocol. No claim of complete #550 parity.
+- New CI and native D3D12 validation pending. Shader caches and game assets unchanged.
