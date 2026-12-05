@@ -143,7 +143,7 @@ pub(super) fn prepare_parts(response: &[f32], block: usize, fft: &Fft) -> Parts 
 /// of `block` frames; `None` when the floats are not in that layout.
 pub(super) fn response(ir: &[f32], block: usize, fft: &Fft) -> Option<Vec<f32>> {
     let stored = 2 * block;
-    if fft.n != stored || ir.len() < stored || ir.len() % stored != 0 {
+    if fft.n != stored || ir.len() < stored || !ir.len().is_multiple_of(stored) {
         return None;
     }
     let end = ir.len() - stored;
@@ -443,6 +443,22 @@ mod tests {
         let end = ir.len() - 2 * block;
         ir[end] = 0.0;
         assert!(layout_key(&ir, block).is_none());
+    }
+
+    #[test]
+    fn shared_parts_keep_stream_history_independent() {
+        let block = 32;
+        let fft = Arc::new(Fft::new(2 * block));
+        let parts = prepare_parts(&[1.0], block, &fft);
+        let mut first = Convolver::from_parts(Arc::clone(&parts), block, Arc::clone(&fft));
+        let mut second = Convolver::from_parts(parts, block, fft);
+        assert!(std::ptr::eq(first.parts_ptr(), second.parts_ptr()));
+
+        let mut output = vec![0.0; block];
+        first.process(&vec![1.0; block], &mut output);
+        assert!(output.iter().all(|sample| (sample - 1.0).abs() < 1e-5));
+        second.process(&vec![0.0; block], &mut output);
+        assert!(output.iter().all(|sample| sample.abs() < 1e-5));
     }
 
     #[test]
