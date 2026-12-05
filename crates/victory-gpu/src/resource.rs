@@ -340,6 +340,12 @@ pub(crate) fn stands_in(this: This) -> bool {
 pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// A depth resource must never use a colour stand-in, even for a float SRV.
+#[cfg(windows)]
+pub(crate) fn is_depth(this: This) -> bool {
+    !this.is_null() && resource(this).desc.flags & 2 != 0
+}
+
 /// Whether the title asked for both depth and unordered access for `this`.
 #[cfg(windows)]
 pub(crate) fn depth_and_unordered(this: This) -> bool {
