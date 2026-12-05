@@ -5204,6 +5204,26 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(texture_at(0, &desc).is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_placed_lookup_publishes_one_object() {
+        let backing = Box::leak(Box::new([0u8; 4096]));
+        let address = backing.as_ptr() as u64;
+        let desc = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 42, 1, 0, 0, 4, 0];
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    texture_at(address, &desc).unwrap() as usize
+                })
+            }).collect();
+            let objects: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            assert!(objects.iter().all(|&object| object == objects[0]));
+        });
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
