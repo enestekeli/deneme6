@@ -5253,9 +5253,13 @@ fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
     let last = last_readbacks_in_order(deferred.iter().flat_map(|d| d.texture_backs.iter()), |back| back.range());
     // One after another on this thread: distinct, overlapping title
     // allocations must land in submission order, not HashMap order.
+    let mut scratch = Vec::new();
     for back in last {
-        crate::texback::land(back);
+        crate::texback::land_with_scratch(back, &mut scratch);
     }
+    // No retained per-thread memory: release the largest workspace as soon
+    // as this flight's texture readbacks are settled.
+    drop(scratch);
     drop(deferred);
     for list in lists {
         read_backs(list, false);
@@ -5282,8 +5286,9 @@ fn read_backs(list: &HostList, textures: bool) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     if textures {
+        let mut scratch = Vec::new();
         for back in &list.deferred().texture_backs {
-            crate::texback::land(back);
+            crate::texback::land_with_scratch(back, &mut scratch);
         }
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
