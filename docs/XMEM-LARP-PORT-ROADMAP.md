@@ -14,11 +14,11 @@ Primary references:
 | X04 | XMEM #513 | guard lock contention, bounded claims | native adaptation: 470c71d, 4b5af5d, a7c976a, 3962bbf; upstream lazy backend absent |
 | X05 | XMEM #550 | alias texture ownership and descriptor refresh | staged native alternative: 67aa5b4, b008666, d78322a, a54e4e8, 08614fc, 9cb095a; quiescent migration e965737, pinned barriers 3cda64f/51d45e8; live replacement not implemented |
 | X06 | XMEM #557 | neutral color fallback, not integer/depth views | staged native adaptation: 7718c25, fbb29b1; CI/native validation pending |
-| X07 | XMEM #511 | stack barrier arrays | queued |
-| X08 | XMEM #511 | batched list counters | queued |
-| X09 | XMEM #505 | descriptor TLS; local TLS cache already exists | compare remaining |
-| X10 | XMEM #509 | record touch and batched stats | queued |
-| X11 | XMEM #547 | IR allocation optimization | partial: 9096c4d |
+| X07 | XMEM #511 | stack barrier arrays | native: existing stack barriers; aa7b8ce stack target handles with overflow |
+| X08 | XMEM #511 | batched list counters | staged: 0cb49c9, fb0a362; native wait tracking retained |
+| X09 | XMEM #505 | descriptor TLS; local TLS cache already exists | native TLS already skips duplicate writes; e7d85cb/c1ae730 gate diagnostic counters |
+| X10 | XMEM #509 | record touch and batched stats | native heap sync batching e7d85cb; upstream canonical records backend absent |
+| X11 | XMEM #547 | IR allocation optimization | staged: 9096c4d, d58b7a5, 406b672; IR tests pending |
 | X12 | XMEM #508 | Opus PCM reuse | staged: 3ea960c |
 | X13 | XMEM #457 | DSP speaker filter shape | queued |
 | X14 | XMEM #554 | repeatable benchmark routes | evaluate for final testing only |
@@ -92,3 +92,13 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 - dec2fb4/864749f/c2b06de/4590dbe: record destination and last source allocation serials in each list's Deferred state. With VICTORY_ALIAS_PRIVATE=1, a replacement allocation or source change requires a fresh alias copy even when the title object key already appeared. Added generation switch/reset test.
 - 0ea17c8/a96699f/e4e9132: retain matched title source under TARGETS_AT lock, without resurrecting a zero-ref boxed object, through recording; existing pinned host allocations preserve GPU lifetime.
 - These changes address several migration prerequisites but do not implement forced migration while lists or live descriptors refer to the old allocation. Canonical/dynamic descriptor publication across recording and in-flight lists still needs a coordinated protocol. Existing conservative quiescent migration remains. New CI and native GPU validation pending; no shader cache or game asset changes.
+
+## X07–X11 native follow-up
+
+- X05 remains deferred: active staging is experimental and off by default (VICTORY_ALIAS_ACTIVE_MIGRATION=1 also requires VICTORY_ALIAS_PRIVATE=1). Live canonical descriptor migration is not complete. Fast CI #200 passed before this batch.
+- X07: stack barrier storage already exists; use the same native Few fallback for contiguous render target handles and borrow non-contiguous slices. No truncation of overflow. Existing Windows VALUE_WAITS remains necessary for waits_by_list and is not removed.
+- X08: scoped thread-local draw/dispatch counts per translated chunk, aggregate thin stats per scheduled run, preserve dropped indirect count and wait ordering. Nested batching and overflow ordering regression tests added (18e2d27).
+- X09: local shape TLS already avoids rewriting on cache hits; inline record counters now diagnostics-only. Existing warning atomics remain.
+- X10: batch native heap sync tabled counts and fallback check duration by job; no canonical records.rs backend in this fork, so reference touch/reclaim logic is not imported.
+- X11: preserve original per-instruction build allocation lifetime; reuse effects scratch during spill scan only, skip empty phi work, use dense SSA copy/liveness with sparse fallback including NONE. Added dense/sparse regression test. No change to intended shader output; native parity and benchmark unverified.
+- Fast CI now includes list, descriptor, shader IR, alias and policy tests (152325b). Full CI remains manual. No shader cache or assets touched. No FPS gain claimed.
