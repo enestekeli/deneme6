@@ -2165,8 +2165,56 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
+#[cfg(windows)]
+thread_local! {
+    static COUNT_BATCH: std::cell::Cell<Option<[u64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scope counters to a single translated chunk, including unwinding.
+#[cfg(windows)]
+pub(crate) struct CountBatch(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(windows)]
+impl CountBatch {
+    pub(crate) fn begin() -> Self {
+        let outer = COUNT_BATCH.get().is_none();
+        if outer {
+            COUNT_BATCH.set(Some([0; 2]));
+        }
+        Self(outer, std::marker::PhantomData)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CountBatch {
+    fn drop(&mut self) {
+        if self.0 {
+            let [draws, dispatches] = COUNT_BATCH.replace(None).unwrap_or_default();
+            flush_counts(draws, dispatches);
+        }
+    }
+}
+
+fn flush_counts(draws: u64, dispatches: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if draws != 0 { DRAWS.fetch_add(draws, Relaxed); }
+    if dispatches != 0 { DISPATCHES.fetch_add(dispatches, Relaxed); }
+}
+
+#[inline]
+fn count_add(draws: u64, dispatches: u64) {
+    #[cfg(windows)]
+    if let Some(mut c) = COUNT_BATCH.get() {
+        c[0] += draws;
+        c[1] += dispatches;
+        COUNT_BATCH.set(Some(c));
+        return;
+    }
+    flush_counts(draws, dispatches);
+}
+
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(1, 0);
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2245,7 +2293,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    count_add(0, 1);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
