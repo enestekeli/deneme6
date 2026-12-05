@@ -3739,8 +3739,9 @@ fn wait_late_slots() {
 }
 
 fn ordered_sender() -> Option<&'static Mutex<crate::submit_handoff::Handoff<LateGroup>>> {
-    if !relay_exact() || !relay_copy() || !RELAY_COPY_READY.load(Ordering::Acquire)
-        || !send::own() || !std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1") {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_SPLIT").is_some_and(|v| v == "1"))
+        || !relay_exact() || !relay_copy() || !RELAY_COPY_READY.load(Ordering::Acquire) || !send::own() {
         return None;
     }
     static SENDER: OnceLock<Option<Mutex<crate::submit_handoff::Handoff<LateGroup>>>> = OnceLock::new();
@@ -7359,10 +7360,28 @@ impl Host {
                 .saturating_add(group.compare_record.as_ref().map_or(0, |c| {
                     (c.jobs.capacity() as u64).saturating_mul(size_of::<(ID3D12Resource, ID3D12Resource, crate::shadow::CardSpan, u32, u32, u32)>() as u64)
                 }));
+            let off_line_work = group.heaps.is_some() || group.slots.is_some();
+            let compare_work = group.compare_record.is_some();
             let accepted = sender.lock().unwrap_or_else(|e| e.into_inner()).try_push(group, bytes);
             match accepted {
-                Ok(receipt) => return Some(receipt),
-                Err(Rejected::Full(group) | Rejected::TooLarge(group)) => group,
+                Ok(receipt) => {
+                    static FIRST_SEND: std::sync::Once = std::sync::Once::new();
+                    FIRST_SEND.call_once(|| tracing::info!(bytes, "VICTORY_SUBMIT_SPLIT: first final group accepted by ordered sender"));
+                    if off_line_work {
+                        static FIRST_OFF_LINE: std::sync::Once = std::sync::Once::new();
+                        FIRST_OFF_LINE.call_once(|| tracing::info!("VICTORY_OFF_LINE: first deferred heap or descriptor work accepted by ordered sender"));
+                    }
+                    if compare_work {
+                        static FIRST_COMPARE: std::sync::Once = std::sync::Once::new();
+                        FIRST_COMPARE.call_once(|| tracing::info!("VICTORY_SUBMIT_SPLIT: first compare recording accepted by ordered sender"));
+                    }
+                    return Some(receipt);
+                }
+                Err(Rejected::Full(group) | Rejected::TooLarge(group)) => {
+                    static FIRST_FALLBACK: std::sync::Once = std::sync::Once::new();
+                    FIRST_FALLBACK.call_once(|| tracing::warn!(bytes, "VICTORY_SUBMIT_SPLIT: handoff budget refused group; synchronous fallback"));
+                    group
+                }
                 // A closed worker may have submitted part of a preceding
                 // group. Never silently retry after a sender failure.
                 Err(Rejected::Closed(_)) => fail(format_args!("ordered D3D12 sender stopped")),
@@ -7442,8 +7461,9 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
+        static OFF_LINE: OnceLock<bool> = OnceLock::new();
         let defer_slots = late && sync_heaps
-            && std::env::var_os("VICTORY_OFF_LINE").is_some_and(|v| v == "1")
+            && *OFF_LINE.get_or_init(|| std::env::var_os("VICTORY_OFF_LINE").is_some_and(|v| v == "1"))
             && ordered_sender().is_some();
         let own = if late {
             let _p2_own_cs = crate::phase2_prof::span(crate::phase2_prof::t::SUB_OWN_CARD_STEPS);
@@ -7609,6 +7629,8 @@ impl Host {
                     if landed_during {
                         crate::watch::ask_once(&ranges);
                     } else {
+                        static FIRST_REUSE: std::sync::Once = std::sync::Once::new();
+                        FIRST_REUSE.call_once(|| tracing::info!("VICTORY_ASK_FIRST: early query completed without relay sequence invalidation"));
                         crate::watch::ask_more(&ranges);
                     }
                 } else {
@@ -11537,7 +11559,8 @@ fn wait_aside_present() {
 }
 
 fn aside_present_worker() -> Option<&'static Mutex<crate::submit_handoff::Handoff<AsidePresent>>> {
-    if !std::env::var_os("VICTORY_PRESENT_ASIDE").is_some_and(|v| v == "1")
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_ASIDE").is_some_and(|v| v == "1"))
         || ordered_sender().is_none() {
         return None;
     }
@@ -11568,7 +11591,12 @@ fn hand_aside_present(worker: &Mutex<crate::submit_handoff::Handoff<AsidePresent
     assert!(receipt.is_none(), "previous Present not drained");
     PRESENT_BUSY.store(true, Ordering::Release);
     match worker.lock().unwrap_or_else(|e| e.into_inner()).try_push(job, size_of::<AsidePresent>() as u64) {
-        Ok(done) => { *receipt = Some(done); true }
+        Ok(done) => {
+            *receipt = Some(done);
+            static FIRST_PRESENT: std::sync::Once = std::sync::Once::new();
+            FIRST_PRESENT.call_once(|| tracing::info!("VICTORY_PRESENT_ASIDE: first native Present accepted by worker"));
+            true
+        }
         Err(crate::submit_handoff::Rejected::Closed(_)) => fail(format_args!("native Present worker stopped")),
         Err(_) => {
             PRESENT_BUSY.store(false, Ordering::Release);
