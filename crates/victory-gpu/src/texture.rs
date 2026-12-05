@@ -275,7 +275,7 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+static THROUGH: Mutex<Option<HashMap<(usize, u32), Arc<Through>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -288,9 +288,6 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
 /// the texture from title memory, as before.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
-    const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
-    const COPY_DEST: u32 = 0x400;
-    const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
     let (Some(to_copy), Some(from_copy)) = (
@@ -299,8 +296,37 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     ) else {
         return false;
     };
+    let ready = copy_alias(list, placed, source, to_copy.clone(), &from_copy, true);
+    if ready && let Some((candidate, submitted)) = crate::resource::prepare_alias_migration(placed, &to_copy) {
+        if copy_alias(list, placed, source, candidate.clone(), &from_copy, false) {
+            // A private, unpublished SRV is fully copied and left readable
+            // before it is ever allowed to become the visible generation.
+            if let Some(barrier) = list.move_texture(&candidate, 0xc0) {
+                // SAFETY: the list holds this exact candidate allocation.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
+            list.defer_host(move || {
+                submitted.fetch_max(crate::host::submissions().0, std::sync::atomic::Ordering::Release);
+            });
+        }
+    }
+    ready
+}
+
+fn copy_alias(
+    list: &HostList,
+    placed: This,
+    source: This,
+    to_copy: Arc<crate::resource::HostTexture>,
+    from_copy: &Arc<crate::resource::HostTexture>,
+    primary: bool,
+) -> bool {
+    const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
     let (to, from) = (&to_copy.texture, &from_copy.texture);
     let Some(host) = host() else { return false };
+    let key = (placed as usize, to_copy.base);
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let (written, read) = (AliasShape::of(&of_from), AliasShape::of(&of_to));
@@ -310,16 +336,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        if map.get(&(placed as usize)).is_some_and(|t| t.written != written || t.read != read || t.source_first != source_first) {
+        if map.get(&key).is_some_and(|t| t.written != written || t.read != read || t.source_first != source_first) {
             // Recorded lists keep their own COM reference to the old buffer.
-            map.remove(&(placed as usize));
+            map.remove(&key);
             static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::info!(times = n, ?placed, ?source, "alias footprints rebuilt for changed host textures");
             }
         }
-        match map.get(&(placed as usize)) {
+        match map.get(&key) {
             Some(through) => through.clone(),
             None => {
                 // Levels times layers (a volume's slices are one part).
@@ -398,12 +424,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     source_first,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
-                map.insert(placed as usize, through.clone());
+                map.insert(key, through.clone());
                 through
             }
         }
     };
-    let first = list.first_use(placed as usize);
+    let first = primary && list.first_use(placed as usize);
     let first = if crate::resource::private_alias_on() {
         // Do not let a title-object cache hit skip the first copy into a
         // different allocation, or a copy from a newly replaced source.
@@ -428,7 +454,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
-    card_writes(list, placed, to, None);
+    if primary { card_writes(list, placed, to, None); }
     if let Some(barrier) = list.move_texture(&to_copy, COPY_DEST) {
         // SAFETY: the list holds the exact destination allocation.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
@@ -475,7 +501,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
-    if crate::resource::private_alias_on() && to_copy.grown.load(std::sync::atomic::Ordering::Relaxed)
+    if primary && crate::resource::private_alias_on() && to_copy.grown.load(std::sync::atomic::Ordering::Relaxed)
         && let Some((at, _)) = crate::resource::texture_memory(placed)
     {
         // Publish the existing mip-change notification only when the
@@ -492,7 +518,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // then copies once more, as it must after a write.
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
-        && let Some(barrier) = list.move_texture(&from_copy, before)
+        && let Some(barrier) = list.move_texture(from_copy, before)
     {
         // SAFETY: the source allocation stays held by the list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
@@ -842,7 +868,7 @@ pub(crate) fn forget(resource: usize) {
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
-        through.remove(&resource);
+        through.retain(|(owner, _), _| *owner != resource);
     }
 }
 
