@@ -1699,10 +1699,24 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // Native Windows scheduling experiment. Do not change OS-wide
+        // HAGS, TDR or process settings. Query/create failure keeps NORMAL.
+        let high = crate::indirect::amd(&device)
+            && std::env::var_os("VICTORY_AMD_DRAW_HIGH").is_some_and(|v| v == "1");
+        let priority = if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 };
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: priority,
             ..Default::default()
+        }).or_else(|error| {
+            if !high { return Err(error); }
+            tracing::warn!(%error, "AMD high-priority drawing queue refused; retrying normal priority");
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
         })?;
+        tracing::info!(priority = queue.GetDesc().Priority, "native drawing queue created");
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs = CpuViews::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?;
@@ -6186,11 +6200,30 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
                 list.Close()?;
+                // A normal-priority dedicated copy queue is preferable to
+                // drawing-queue fallback when the driver rejects HIGH.
+                let amd = crate::indirect::amd(&self.device);
+                let priority = if amd && std::env::var_os("VICTORY_AMD_COPY_NORMAL").is_some_and(|v| v == "1") {
+                    D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
+                } else {
+                    D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0
+                };
                 let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    Priority: priority,
                     ..Default::default()
+                }).or_else(|error| {
+                    if priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "high-priority relay COPY queue refused; retrying normal priority");
+                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                        ..Default::default()
+                    })
                 })?;
+                tracing::info!(priority = unsafe { queue.GetDesc() }.Priority, amd, "native relay copy queue created");
                 Ok(((allocator, list), queue))
             })()
         });
