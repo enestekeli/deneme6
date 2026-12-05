@@ -815,14 +815,17 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
+    let values = p.inputs.len().saturating_add(p.blocks.iter().map(|b| {
+        b.phis.len().saturating_add(b.insts.iter().map(|i| i.writes.len()).sum::<usize>())
+    }).sum::<usize>());
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy = SkipValues::new(values);
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live = SkipValues::new(values);
+    let idle = |inst: &Inst, live: &SkipValues<()>| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -831,7 +834,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 || name.starts_with("s_rfe")
                 || name.starts_with("s_movrel")
                 || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
+            && inst.writes.iter().all(|w| live.get(w.1).is_none())
     };
     for block in &p.blocks {
         for inst in &block.insts {
@@ -839,7 +842,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 && inst.reads.len() == inst.writes.len()
                 && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
             {
-                copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
+                for (w, r) in inst.writes.iter().zip(&inst.reads) {
+                    copy.insert(w.1, r.1);
+                }
             }
         }
     }
@@ -850,14 +855,14 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             for inst in &block.insts {
                 if !idle(inst, &live) {
                     for r in &inst.reads {
-                        changed |= live.insert(r.1);
+                        changed |= live.insert(r.1, ()).is_none();
                     }
                 }
             }
             for phi in &block.phis {
-                if live.contains(&phi.value) {
+                if live.get(phi.value).is_some() {
                     for &a in &phi.args {
-                        changed |= live.insert(a);
+                        changed |= live.insert(a, ()).is_none();
                     }
                 }
             }
@@ -899,7 +904,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
-            if !scalar || deep && !live.contains(&phi.value) {
+            if !scalar || deep && live.get(phi.value).is_none() {
                 continue;
             }
             let before: Vec<Value> =
@@ -945,8 +950,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
 }
 
 /// The value `v` is a copy of, followed to the end of `copy`'s chains.
-fn follow(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value {
-    while let Some(&c) = copy.get(&v) {
+fn follow(copy: &SkipValues<Value>, mut v: Value) -> Value {
+    while let Some(c) = copy.get(v) {
         v = c;
     }
     v
@@ -954,7 +959,7 @@ fn follow(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value
 
 /// The one value every argument of the scalar `phi` comes to (the phi's own value left
 /// aside, as a loop's back edge brings it), if there is one.
-fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> Option<Value> {
+fn single_source(copy: &SkipValues<Value>, phi: &Phi) -> Option<Value> {
     let mut one = None;
     for x in phi.args.iter().map(|&a| follow(copy, a)).filter(|&x| x != phi.value) {
         if *one.get_or_insert(x) != x {
@@ -968,12 +973,12 @@ fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> O
 /// which changed it, one after the other, as the console's compiler leaves them): such a phi
 /// is a copy of that value. A phi that merges a real change is not. Repeats until no phi is
 /// added, for a phi may pass through the ones before it.
-fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Value>) {
+fn copy_through_phis(p: &Program, copy: &mut SkipValues<Value>) {
     let mut added = true;
     while added {
         added = false;
         for phi in p.blocks.iter().flat_map(|b| &b.phis) {
-            if copy.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
+            if copy.get(phi.value).is_some() || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
                 continue;
             }
             if let Some(one) = single_source(copy, phi) {
@@ -982,6 +987,46 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
             }
         }
     }
+}
+
+/// Dense SSA ids cover the normal path. Preserve the old hash-map semantics
+/// for sparse/malformed ids (including NONE) instead of allocating to max id.
+struct SkipValues<T> {
+    dense: Vec<Option<T>>,
+    sparse: std::collections::HashMap<Value, T>,
+}
+
+impl<T: Copy> SkipValues<T> {
+    fn new(values: usize) -> Self {
+        Self { dense: vec![None; values], sparse: Default::default() }
+    }
+
+    fn get(&self, value: Value) -> Option<T> {
+        match self.dense.get(value.0 as usize) {
+            Some(v) => *v,
+            None => self.sparse.get(&value).copied(),
+        }
+    }
+
+    fn insert(&mut self, value: Value, data: T) -> Option<T> {
+        match self.dense.get_mut(value.0 as usize) {
+            Some(v) => v.replace(data),
+            None => self.sparse.insert(value, data),
+        }
+    }
+}
+
+#[test]
+fn skip_values_keep_dense_sparse_and_none_distinct() {
+    let mut map = SkipValues::new(3);
+    assert_eq!(map.insert(Value(0), NONE), None);
+    assert_eq!(map.insert(Value(0), Value(2)), Some(NONE));
+    assert_eq!(map.get(Value(0)), Some(Value(2)));
+    assert_eq!(map.get(Value(1)), None);
+    assert_eq!(map.insert(Value(1000000), Value(0)), None);
+    assert_eq!(map.get(Value(1000000)), Some(Value(0)));
+    assert_eq!(map.insert(NONE, Value(1)), None);
+    assert_eq!(map.get(NONE), Some(Value(1)));
 }
 
 /// Placeholder before renaming.
