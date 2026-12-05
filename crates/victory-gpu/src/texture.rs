@@ -485,11 +485,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // then copies once more, as it must after a write.
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
+        && let Some(barrier) = list.move_texture(&from_copy, before)
     {
-        if let Some(barrier) = list.move_texture(&from_copy, before) {
-            // SAFETY: the source allocation stays held by the list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
-        }
+        // SAFETY: the source allocation stays held by the list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     true
 }
