@@ -1850,14 +1850,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 *pending = None;
             } else if crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
                 && let Some((old, _)) = made.as_ref()
-                && crate::host::with_idle_submission(|| {
+                && let Some(_idle) = crate::host::idle_submission_guard()
+                && {
                     let (started, finished) = crate::host::submissions();
                     alias_migration_ready(
                         p.submitted.load(std::sync::atomic::Ordering::Acquire), started, finished,
                         std::sync::Arc::strong_count(old), std::sync::Arc::strong_count(&p.copy),
                         crate::host::references(&old.texture),
                     )
-                }).unwrap_or(false)
+                }
                 && let Some(p) = pending.take()
             {
                 crate::texture::unstage(this);
@@ -1878,6 +1879,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     // list may still refer to the old copy. Keep it until allocation
     // succeeds, so a transient OOM does not destroy usable contents.
     let migrate = make && private_alias_on()
+        && r.host.alias_pending.lock().unwrap_or_else(|e| e.into_inner()).is_none()
         && r.host.placed.load(Relaxed)
         && crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
         && made.as_ref().is_some_and(|(old, twin)| {
