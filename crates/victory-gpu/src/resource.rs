@@ -1759,10 +1759,13 @@ fn alias_prepare_on() -> bool {
 }
 
 #[cfg(windows)]
+type AliasCandidate = (std::sync::Arc<HostTexture>, std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+#[cfg(windows)]
 pub(crate) fn prepare_alias_migration(
     this: This,
     old: &std::sync::Arc<HostTexture>,
-) -> Option<(std::sync::Arc<HostTexture>, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+) -> Option<AliasCandidate> {
     use std::sync::atomic::Ordering::Relaxed;
     if !alias_prepare_on() || !old.filled || old.tiled.is_some() || !room_lately() {
         return None;
