@@ -501,18 +501,135 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     j
 }
 
-fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
+// Bounded read mirror, inspired by Foxhound #527. A missing or collided
+// slot is never proof of cleanliness. The exclusive writer's epoch protects
+// the tag/value pair and the entire journal transaction.
+const MIRROR_SLOTS: usize = 1 << 16;
+struct MirrorSlot {
+    tag: std::sync::atomic::AtomicU64,
+    write: std::sync::atomic::AtomicU64,
+}
+impl MirrorSlot {
+    const fn new() -> Self {
+        Self { tag: std::sync::atomic::AtomicU64::new(0), write: std::sync::atomic::AtomicU64::new(0) }
+    }
+    fn put(&self, page: usize, write: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.write.store(write, SeqCst);
+        self.tag.store(page as u64 + 1, SeqCst);
+    }
+    fn get(&self, page: usize) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.tag.load(SeqCst) == page as u64 + 1).then(|| self.write.load(SeqCst))
+    }
+}
+static JOURNAL_MIRROR: [MirrorSlot; MIRROR_SLOTS] = [const { MirrorSlot::new() }; MIRROR_SLOTS];
+static MIRROR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIRROR_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIRROR_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn idle_snapshot(first: u64, kept: bool, last: u64) -> bool {
+    first & 1 == 0 && first == last && !kept
+}
+
+/// Like the shared-lock idle check in PORT_JOURNAL, but no lock on a
+/// stable epoch with no standing asking. Concurrent changes fall back.
+fn journal_idle_atomic() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !journal_mirror_on() { return false; }
+    let first = MIRROR_SEQ.load(SeqCst);
+    let kept = MIRROR_KEPT.load(SeqCst);
+    idle_snapshot(first, kept, MIRROR_SEQ.load(SeqCst))
+        && !MIRROR_BROKEN.load(SeqCst)
+}
+
+#[cfg(test)]
+#[test]
+fn journal_idle_snapshot_rejects_live_or_changing_asking() {
+    assert!(idle_snapshot(2, false, 2));
+    assert!(!idle_snapshot(2, true, 2));
+    assert!(!idle_snapshot(3, false, 3));
+    assert!(!idle_snapshot(2, false, 4));
+}
+fn journal_mirror_on() -> bool {
+    if cfg!(test) || MIRROR_BROKEN.load(std::sync::atomic::Ordering::SeqCst) { return false; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| (std::env::var_os("VICTORY_JOURNAL_MIRROR").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_LOCK_FREE_WATCH").is_some_and(|v| v == "1"))
+        && !port_journal() && std::env::var_os("VICTORY_AB").is_none())
+}
+fn mirror_slot(page: usize) -> &'static MirrorSlot {
+    &JOURNAL_MIRROR[(page ^ (page >> 16)) & (MIRROR_SLOTS - 1)]
+}
+struct JournalMut(std::sync::RwLockWriteGuard<'static, Journal>, bool);
+impl JournalMut {
+    fn new(g: std::sync::RwLockWriteGuard<'static, Journal>) -> Self {
+        let mirror = journal_mirror_on();
+        if mirror { MIRROR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        Self(g, mirror)
+    }
+    fn note_mirrored(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let before = self.0.notes.note(page, parts, now);
+        if self.1 { mirror_slot(page).put(page, before.max(now)); }
+        before
+    }
+}
+impl std::ops::Deref for JournalMut {
+    type Target = Journal;
+    fn deref(&self) -> &Journal { &self.0 }
+}
+impl std::ops::DerefMut for JournalMut {
+    fn deref_mut(&mut self) -> &mut Journal { &mut self.0 }
+}
+impl Drop for JournalMut {
+    fn drop(&mut self) {
+        if self.1 {
+            use std::sync::atomic::Ordering::SeqCst;
+            // Publish only after the authoritative transaction. A panic
+            // can interrupt note_mirrored between the note and its mirror.
+            if std::thread::panicking() {
+                MIRROR_BROKEN.store(true, SeqCst);
+            }
+            MIRROR_KEPT.store(self.0.kept, SeqCst);
+            MIRROR_SEQ.fetch_add(1, SeqCst);
+        }
+    }
+}
+fn mirror_clean(start: usize, end: usize, first: usize, taken: &[u64], ranged: u64) -> Option<bool> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !journal_mirror_on() { return None; }
+    let seq = MIRROR_SEQ.load(SeqCst);
+    if seq & 1 != 0 || !published(start, end) { return None; }
+    let mut clean = true;
+    for (i, &at) in taken.iter().enumerate() {
+        let write = mirror_slot(first + i).get(first + i)?;
+        if write > at.max(ranged) { clean = false; break; }
+    }
+    (published(start, end) && MIRROR_SEQ.load(SeqCst) == seq && !MIRROR_BROKEN.load(SeqCst)).then_some(clean)
+}
+#[cfg(test)]
+#[test]
+fn mirror_collision_never_means_clean() {
+    let slot = MirrorSlot::new();
+    assert_eq!(slot.get(0), None);
+    slot.put(0, 3);
+    assert_eq!(slot.get(0), Some(3));
+    slot.put(65536, 9);
+    assert_eq!(slot.get(0), None);
+    assert_eq!(slot.get(65536), Some(9));
+}
+fn journal_mut() -> JournalMut {
     port7_count(P7_ALONE, 1);
     if let Ok(j) = JOURNAL.try_write() {
         crate::phase2_prof::note_lock_contended(crate::phase2_prof::lock::L_WATCH_JW, 0);
-        return j;
+        return JournalMut::new(j);
     }
     let began = std::time::Instant::now();
     let j = waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()));
     let us = began.elapsed().as_micros() as u64;
     crate::phase2_prof::note_lock_contended(crate::phase2_prof::lock::L_WATCH_JW, us);
     port7_waited(P7_ALONE_WAITS, began);
-    j
+    JournalMut::new(j)
 }
 
 /// Renderer port #7 (`VICTORY_PORT_JOURNAL=1`, off by default; read here,
@@ -918,7 +1035,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     j.ahead.set(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
-        j.notes.note(page, parts, now);
+        j.note_mirrored(page, parts, now);
     }
 }
 
@@ -1150,6 +1267,83 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     spent.end();
 }
 
+/// Begin the kernel write-watch pass beside the submission's first steps.
+pub(crate) fn first() -> bool {
+    // The unit-test gate is thread-local; keep test submissions on their
+    // original thread. The worker is only used by serialized runtime submits.
+    if cfg!(test) { return false; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+}
+
+pub(crate) struct AskedFirst(std::sync::mpsc::Receiver<()>);
+
+impl AskedFirst {
+    pub(crate) fn wait(self) {
+        if self.0.recv().is_err() {
+            crate::host::fail(format_args!("early write-watch worker stopped"));
+        }
+    }
+}
+
+/// A single reusable worker; no unbounded queue or thread per submission.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = (Vec<(usize, usize)>, std::sync::mpsc::Sender<()>);
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<Job>>> = std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(1);
+        std::thread::Builder::new().name("victory-ask".into()).spawn(move || {
+            for (ranges, done) in rx {
+                // Do not continue after a panic partway through a kernel
+                // reset: dirty pages might have been reset but not noted.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges))).is_err() {
+                    crate::host::fail(format_args!("early write-watch worker panicked"));
+                }
+                let _ = done.send(());
+            }
+        }).ok().map(|_| tx)
+    });
+    let (done, receipt) = std::sync::mpsc::channel();
+    let job = (ranges, done);
+    let job = if let Some(worker) = worker {
+        match worker.send(job) {
+            Ok(()) => {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!("VICTORY_ASK_FIRST: first early write-watch job accepted"));
+                return AskedFirst(receipt);
+            }
+            Err(e) => e.0,
+        }
+    } else { job };
+    static FALLBACK: std::sync::Once = std::sync::Once::new();
+    FALLBACK.call_once(|| tracing::warn!("VICTORY_ASK_FIRST: worker unavailable; querying synchronously"));
+    ask_once(&job.0);
+    let _ = job.1.send(());
+    AskedFirst(receipt)
+}
+
+/// Complete a standing early asking with ranges added by the card steps.
+/// Use the indexed Ahead coverage rather than scanning every held range.
+pub(crate) fn ask_more(ranges: &[(usize, usize)]) {
+    if !once() { return; }
+    let missing = {
+        let j = journal();
+        // Most submissions have complete coverage. Consult the existing
+        // indexed ranges in place instead of cloning both index vectors.
+        // Only atomic guard/view bits are read here; release the journal
+        // before taking Asking or invoking another kernel query.
+        j.kept.then(|| ranges.iter().any(|&(start, end)| {
+            start < end && !published(start, end) && !refused_as_view(start, end)
+                && !j.ahead.holds(start / PAGE, end.div_ceil(PAGE))
+        }))
+    };
+    match missing {
+        None => ask_once(ranges),
+        Some(true) => ask_rest(ranges, false),
+        Some(false) => {}
+    }
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
@@ -1230,7 +1424,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
-        j.notes.note(page, parts, now);
+        j.note_mirrored(page, parts, now);
     }
     j.kept = !ahead.is_empty();
     j.ahead.set(ahead);
@@ -1333,6 +1527,9 @@ impl Drop for TestAskOnceRelease {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len == 0 || journal_idle_atomic() {
+        return;
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1349,11 +1546,11 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // until the next asking copy the pages again.
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.notes.note(page, WHOLE, now);
+        j.note_mirrored(page, WHOLE, now);
     }
     for (_, others) in elsewhere(at, len) {
         for other in others {
-            j.notes.note(other / PAGE, WHOLE, now);
+            j.note_mirrored(other / PAGE, WHOLE, now);
         }
     }
 }
@@ -1502,7 +1699,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
-            j.notes.note(page, parts, now);
+            j.note_mirrored(page, parts, now);
         }
         (now, j.notes.range(first, last))
     };
@@ -1521,6 +1718,31 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
+/// A shadow's conservative lower bound covers all pages of this range.
+/// Try the atomic journal mirror without acquiring any lock; a collision,
+/// missing page, unpublished block or writer epoch always falls back.
+pub(crate) fn nothing_new_min(start: usize, end: usize, min_taken: u64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if min_taken == 0 || start >= end { return false; }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if journal_mirror_on() && published(start, end) {
+        let seq = MIRROR_SEQ.load(SeqCst);
+        if seq & 1 == 0
+            && (first..last).all(|page| mirror_slot(page).get(page).is_some_and(|write| write <= min_taken))
+            && published(start, end)
+            && MIRROR_SEQ.load(SeqCst) == seq
+            && !MIRROR_BROKEN.load(SeqCst)
+        {
+            return true;
+        }
+    }
+    // The minimum still avoids the per-shadow copied and range locks.
+    let known = published(start, end);
+    let j = journal();
+    if !known && !j.ahead.holds(first, last) { return false; }
+    j.notes.each(first, last, |_, write| write <= min_taken)
+}
+
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
@@ -1529,15 +1751,14 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+    let Some(taken) = first.checked_sub(base).and_then(|from| last.checked_sub(base).and_then(|to| copied.get(from..to))) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    if ranged == 0 && taken.contains(&0) { return false; }
+    if known && let Some(clean) = mirror_clean(start, end, first, taken, ranged) { return clean; }
+    let j = journal();
+    if !known && !j.ahead.holds(first, last) { return false; }
+    j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -2313,16 +2534,22 @@ pub(crate) fn look_at_holes() {
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
         part
     };
+    // Probe without the exclusive GUARDS lock, then revalidate a bounded
+    // batch under it. A block may have been remapped again since the probe.
     let mut until = 0;
+    let mut found = Vec::new();
     for block in blocks {
         if block >= until {
             until = uncommitted_end(block);
         }
         if block >= until {
-            // (Or unmapped memory was mapped since the part was taken: told
-            // already, and forgotten.)
-            let g = guards();
-            if g.held.remove(block) {
+            found.push(block);
+        }
+    }
+    for batch in found.chunks(32) {
+        let g = guards();
+        for &block in batch {
+            if g.held.contains(block) && uncommitted_end(block) == block && g.held.remove(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
@@ -2846,10 +3073,10 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             let now = next_asking();
             noted = now;
             for (block, parts) in blocks {
-                before.push((block, j.notes.note(block, parts, now)));
+                before.push((block, j.note_mirrored(block, parts, now)));
             }
             for other in others() {
-                j.notes.note(other, WHOLE, now);
+                j.note_mirrored(other, WHOLE, now);
             }
         }
     }
@@ -3030,10 +3257,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
-    if !came.is_empty() {
+    // xmem #334: bound exclusive lock holds during large remaps.
+    // Keep opt-in until concurrent fault/remap tests pass on Windows.
+    static CHUNKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let chunked = *CHUNKED.get_or_init(|| std::env::var_os("VICTORY_GUARD_CHUNKED").is_some_and(|v| v == "1"));
+    let per_hold = if chunked { 256 } else { came.len().max(1) };
+    for part in came.chunks(per_hold) {
         // (Changes no block's protection: the sets of what is where.)
         let mut g = guards_timed();
-        for &(block, view) in came {
+        for &(block, view) in part {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
@@ -3091,6 +3323,22 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
 fn protect_claimed(g: &Guards, from: usize, to: usize) {
+    // XMEM #513: bound the direct span held by a single claim set.
+    // Alias claims remain with the run until its protection is complete.
+    static CHUNKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CHUNKED.get_or_init(|| std::env::var_os("VICTORY_WATCH_CHUNKED_PROTECT").is_some_and(|v| v == "1")) {
+        protect_claimed_run(g, from, to);
+        return;
+    }
+    let mut start = from;
+    while start < to {
+        let end = start.saturating_add(32).min(to);
+        protect_claimed_run(g, start, end);
+        start = end;
+    }
+}
+
+fn protect_claimed_run(g: &Guards, from: usize, to: usize) {
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
@@ -3196,6 +3444,12 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
     let mut all = true;
+    // xmem #428: elsewhere omits pages above MANY_VIEWS. They cannot
+    // be clean while any of their other mappings remains writable.
+    for page in crate::inplace::shown_in_many_views(from * BLOCK, to * BLOCK) {
+        all = false;
+        g.clean.remove(page / BLOCK);
+    }
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
@@ -3426,6 +3680,8 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
     if !aliased.is_empty() {
         let one = open_one_view();
+        #[cfg(feature = "diagnostics")]
+        let mut cleared_aliases = 0u64;
         for block in aliased {
             g.aliased.remove(block);
             let others: Vec<usize> = match given {
@@ -3438,7 +3694,13 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                 crate::descriptor::host::remapped(other * BLOCK, BLOCK);
                 if one {
                     // Before the first can be written.
-                    g.clean.remove(other);
+                    // Count the actual clean-to-dirty transition, not repeated aliases.
+                    let was_clean = g.clean.remove(other);
+                    #[cfg(feature = "diagnostics")]
+                    if was_clean && !(first..last).contains(&other) {
+                        cleared_aliases += 1;
+                    }
+                    let _ = was_clean;
                     PUBLISHED.clear(other);
                     continue;
                 }
@@ -3449,7 +3711,10 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
             }
         }
         #[cfg(feature = "diagnostics")]
-        ALIASES[1].fetch_add((blocks.len() - here) as u64, std::sync::atomic::Ordering::Relaxed);
+        ALIASES[1].fetch_add(
+            if one { cleared_aliases } else { (blocks.len() - here) as u64 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     unguard(g, &blocks);
     here
@@ -5487,6 +5752,8 @@ mod tests {
             crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert!(!guards().clean.contains(one / BLOCK), "many-view block must not be clean");
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]), "uncovered aliases must be checked again");
         assert!(writable(two), "another view of it is left alone");
         // SAFETY: the guarded view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };

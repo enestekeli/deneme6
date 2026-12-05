@@ -836,14 +836,21 @@ fn record(
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let mut sources: Vec<&ID3D12Resource> = Vec::with_capacity(reads.len().min(8));
     let mut dests: Vec<&ID3D12Resource> = Vec::with_capacity(writes.len().min(8));
-    for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
-        for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
-                list.push(buffer);
-            }
+    // Keep first-use order, but index resource identity when collecting
+    // large copy batches. State transitions and UAV ordering are unchanged.
+    let mut destination_ids = std::collections::HashSet::new();
+    let mut source_ids = std::collections::HashSet::new();
+    for &(buffer, ..) in reads {
+        if source_ids.insert(buffer.as_raw()) {
+            sources.push(buffer);
         }
     }
-    let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
+    for &(buffer, ..) in writes {
+        if destination_ids.insert(buffer.as_raw()) {
+            dests.push(buffer);
+        }
+    }
+    let both = |b: &ID3D12Resource| destination_ids.contains(&b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
     let mut barriers = Vec::with_capacity(1 + sources.len());
     barriers.push(transition(between, dest, constants));
@@ -915,9 +922,68 @@ pub(super) struct Taken {
     own: Own,
     steps: Vec<(usize, Vec<u64>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    slots: Mutex<Option<Slots>>,
+}
+
+/// Owned slot writes; no guest pointers are dereferenced by the sender.
+/// The descriptor helper checks the heap is still live.
+pub(super) struct Slots {
+    between: ID3D12Resource,
+    gpu: u64,
+    ops: [Vec<SlotOp>; 4],
+}
+
+type SlotOp = (usize, u32, u64, u32);
+
+/// Keep every write to a descriptor on the same worker and in original
+/// order, without having each worker scan every operation.
+fn partition_slots(ops: impl Iterator<Item = SlotOp>, parts: usize) -> [Vec<SlotOp>; 4] {
+    let mut batches = std::array::from_fn(|_| Vec::new());
+    for op in ops {
+        batches[op.1 as usize / 4 % parts].push(op);
+    }
+    batches
+}
+
+// SAFETY: the D3D12 buffer is free-threaded; the batch has one owner.
+unsafe impl Send for Slots {}
+
+impl Slots {
+    pub(super) fn bytes(&self) -> u64 {
+        self.ops.iter().map(|ops| (ops.capacity() as u64).saturating_mul(size_of::<SlotOp>() as u64)).fold(0, u64::saturating_add)
+    }
+
+    pub(super) fn write(&self) {
+        let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_CONST_SLOTS);
+        let parts = self.ops.iter().rposition(|ops| !ops.is_empty()).map_or(0, |i| i + 1);
+        if parts == 0 { return; }
+        crate::land::each_under(parts, &|part| {
+            if self.ops[part].is_empty() { return; }
+            crate::descriptor::constant_slots_batch(&self.between, self.gpu, |set_slot| {
+                for &(heap, index, at, len) in &self.ops[part] {
+                    set_slot(heap, index, at, len);
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn slot_partition_preserves_repeated_descriptor_order() {
+    let ops = [(1, 4, 10, 16), (2, 0, 20, 16), (1, 4, 30, 16), (1, 5, 40, 16)];
+    let batches = partition_slots(ops.into_iter(), 4);
+    assert_eq!(batches[0], vec![ops[1]]);
+    assert_eq!(batches[1], vec![ops[0], ops[2], ops[3]]);
+    assert!(batches[2].is_empty() && batches[3].is_empty());
+    let serial = partition_slots(ops.into_iter(), 1);
+    assert_eq!(serial[0], ops);
 }
 
 impl Taken {
+    pub(super) fn take_slots(&self) -> Option<Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
     }
@@ -963,7 +1029,7 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    pub(super) fn card_steps(&self, runs: &[&HostList], defer_slots: bool) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -996,7 +1062,7 @@ impl Host {
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, defer_slots)
         };
         crate::port_cbv::TRACE_US[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         match taken {
@@ -1012,7 +1078,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], defer_slots: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps, mut targets) = {
             let _p2_do = crate::phase2_prof::span(crate::phase2_prof::t::CS_DOES_OF);
@@ -1226,21 +1292,21 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 4 };
-        {
-            let _p2_cs = crate::phase2_prof::span(crate::phase2_prof::t::CS_CONST_SLOTS);
-            crate::land::each_under(parts, &|part| {
-                crate::descriptor::constant_slots_batch(&own.between, gpu, |set_slot| {
-                    for op in &ops {
-                        if let To::Slot(heap, index) = &op.to
-                            && *index as usize / 4 % parts == part
-                        {
-                            // (A heap that is gone: nothing can read the slot.)
-                            set_slot(*heap, *index, op.at, op.len as u32);
-                        }
-                    }
-                });
-            });
-        }
+        let batches = partition_slots(ops.iter().filter_map(|op| match &op.to {
+            To::Slot(heap, index) => Some((*heap, *index, op.at, op.len as u32)),
+            _ => None,
+        }), parts);
+        let slots = if batches.iter().all(Vec::is_empty) {
+            None
+        } else {
+            let slots = Slots { between: own.between.clone(), gpu, ops: batches };
+            if defer_slots {
+                Some(slots)
+            } else {
+                slots.write();
+                None
+            }
+        };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         let fills = (ops.len() - copies) as u64;
         let bytes: u64 = ops.iter().map(|op| op.len as u64).sum();
@@ -1274,6 +1340,7 @@ impl Host {
             own,
             steps: taken_steps,
             copied,
+            slots: Mutex::new(slots),
         }))
     }
 

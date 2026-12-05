@@ -528,6 +528,7 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let (now, mut written) = answer.as_ref().map_or((1, None), |(now, notes)| (*now, Some(notes.as_slice())));
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -537,10 +538,7 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer
-                .as_ref()
-                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
-            let now = answer.as_ref().map_or(1, |a| a.0);
+            let wrote = written.as_mut().map(|notes| take_write_stamp(notes, page as usize));
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
                 continue;
@@ -764,12 +762,7 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
-        }
+        list.refresh_address_copies(&self.directory.1, &self.copies);
     }
 
     /// Every ten seconds or so, what was used.
@@ -936,6 +929,18 @@ fn packed_len(header: u64) -> Option<u64> {
 
 /// Puts what `title` holds into `ours` (what was last taken): the dwords that
 /// differ. How many.
+fn take_write_stamp(notes: &mut &[(usize, u64)], page: usize) -> u64 {
+    if notes.first().is_some_and(|&(at, _)| at < page) {
+        *notes = &notes[notes.partition_point(|&(at, _)| at < page)..];
+    }
+    if let Some((&(at, stamp), rest)) = notes.split_first() && at == page {
+        *notes = rest;
+        stamp
+    } else {
+        0
+    }
+}
+
 fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     if never {
         ours.copy_from_slice(title);
@@ -1389,6 +1394,20 @@ mod tests {
         assert!(!size_copies_asked(Some(" 0 "), true));
         assert!(!size_copies_asked(None, false));
         assert!(!size_copies_asked(Some("1"), false));
+    }
+
+    #[test]
+    fn write_cursor_matches_search_across_gaps() {
+        for stride in [1, 2, 7, 31] {
+            let notes: Vec<_> = (0..256usize).step_by(stride).map(|p| (p, p as u64 + 1)).collect();
+            for skip in [1, 3, 11] {
+                let mut left = notes.as_slice();
+                for page in (0..256).step_by(skip) {
+                    let expected = notes.binary_search_by_key(&page, |n| n.0).map_or(0, |i| notes[i].1);
+                    assert_eq!(take_write_stamp(&mut left, page), expected);
+                }
+            }
+        }
     }
 
     #[test]

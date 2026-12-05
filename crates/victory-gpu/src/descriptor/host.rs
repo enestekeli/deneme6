@@ -1229,6 +1229,8 @@ pub(crate) struct TextureQueue {
     /// Which slots are in `slots`, for those who only want one out
     /// ([`Queued`]).
     queued: std::sync::Arc<Queued>,
+    by_due: std::collections::BTreeSet<(u64, u32)>,
+    kinds: [u64; 3],
 }
 
 /// A bit for each slot of a heap's [`TextureQueue`], changed under its lock
@@ -1268,9 +1270,31 @@ impl Queued {
 type Due = [Vec<(u64, u32, u64)>; 2];
 
 impl TextureQueue {
+    // Adapted from VIctory-xmem PR #295 (GPL-3.0); preserve this fork's five-counter census.
+    fn kind(w: &Waiting) -> usize {
+        if w.mapped > 0 { 2 } else if w.looks > 0 { 1 } else { 0 }
+    }
+
+    fn index_waiting(by_due: &mut std::collections::BTreeSet<(u64, u32)>, kinds: &mut [u64; 3], index: u32, w: &Waiting, add: bool) {
+        let kind = Self::kind(w);
+        if add {
+            let inserted = by_due.insert((w.due, index));
+            debug_assert!(inserted);
+            kinds[kind] += 1;
+        } else {
+            let removed = by_due.remove(&(w.due, index));
+            debug_assert!(removed);
+            kinds[kind] -= 1;
+        }
+    }
+
     fn insert(&mut self, index: u32, waiting: Waiting) {
         // Replacing a generation invalidates any old full-card hold.
         self.held.remove(&index);
+        if let Some(w) = self.slots.get(&index) {
+            Self::index_waiting(&mut self.by_due, &mut self.kinds, index, w, false);
+        }
+        Self::index_waiting(&mut self.by_due, &mut self.kinds, index, &waiting, true);
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
@@ -1278,11 +1302,13 @@ impl TextureQueue {
 
     fn take_out(&mut self, index: u32) -> bool {
         self.held.remove(&index);
-        let was = self.slots.remove(&index).is_some();
-        if was {
+        if let Some(w) = self.slots.remove(&index) {
+            Self::index_waiting(&mut self.by_due, &mut self.kinds, index, &w, false);
             self.queued.set(index, false);
+            true
+        } else {
+            false
         }
-        was
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -1332,29 +1358,44 @@ impl TextureQueue {
         Self::in_order(self.all_due(frame), max)
     }
 
+    #[cfg(test)]
+    fn check_due_index(&self, frame: u64) {
+        let mut due = Due::default();
+        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 { c[3] += 1; } else if w.looks > 0 { c[2] += 1; }
+            if w.due <= frame {
+                c[1] += 1;
+                c[4] = c[4].max(frame.saturating_sub(w.written));
+                due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+            }
+        }
+        assert_eq!(self.due_and_census(frame, true), (due, c));
+        assert_eq!(self.by_due.len(), self.slots.len());
+        assert_eq!(self.kinds.iter().sum::<u64>(), self.slots.len() as u64);
+    }
+
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
     #[cfg(test)]
     fn all_due(&self, frame: u64) -> Due {
+        self.check_due_index(frame);
         self.due_and_census(frame, true).0
     }
 
     // Traverse the potentially large backlog only once under the queue lock.
     fn due_and_census(&self, frame: u64, collect: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for (&index, w) in &self.slots {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
+        let mut c = [self.slots.len() as u64, 0, self.kinds[1], self.kinds[2], 0];
+        for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
+            let w = &self.slots[&index];
+            c[1] += 1;
+            c[4] = c[4].max(frame.saturating_sub(w.written));
+            if collect {
+                due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
             }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-                if collect {
-                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
-                }
-            }
+        }
+        for d in &mut due {
+            d.sort_unstable_by_key(|v| v.1);
         }
         (due, c)
     }
@@ -1436,8 +1477,28 @@ impl TextureQueue {
     }
 
     /// The entry of `index` if it is still the write the pass was handed.
-    fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
-        self.slots.get_mut(&index).filter(|w| w.write == write)
+    fn same(&self, index: u32, write: u64) -> Option<&Waiting> {
+        self.slots.get(&index).filter(|w| w.write == write)
+    }
+
+    fn edit_wait(&mut self, index: u32, write: u64, edit: impl FnOnce(&mut Waiting)) -> bool {
+        let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
+            return false;
+        };
+        let old_due = w.due;
+        let old_kind = Self::kind(w);
+        edit(w);
+        if old_due != w.due {
+            let removed = self.by_due.remove(&(old_due, index));
+            let inserted = self.by_due.insert((w.due, index));
+            debug_assert!(removed && inserted);
+        }
+        let new_kind = Self::kind(w);
+        if old_kind != new_kind {
+            self.kinds[old_kind] -= 1;
+            self.kinds[new_kind] += 1;
+        }
+        true
     }
 
     /// Slot `index` is up to date: out of the queue until written again.
@@ -1450,11 +1511,11 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(w) = self.same(index, write) {
+        self.edit_wait(index, write, |w| {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
             w.away = crate::host::now_ms();
-        }
+        });
     }
 
     /// The card has no room for the host copy slot `index` needs: it is
@@ -1468,8 +1529,7 @@ impl TextureQueue {
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if let Some(w) = self.same(index, write) {
-            w.due = w.due.max(due);
+        if self.edit_wait(index, write, |w| { w.due = w.due.max(due); }) {
             self.held.insert(index, write);
         }
     }
@@ -1477,8 +1537,7 @@ impl TextureQueue {
     /// Retry a failed host allocation after a bounded delay without
     /// labeling it unmapped or waking it on every room notification.
     fn retry(&mut self, index: u32, write: u64, due: u64) {
-        if let Some(w) = self.same(index, write) {
-            w.due = w.due.max(due);
+        if self.edit_wait(index, write, |w| { w.due = w.due.max(due); }) {
             self.held.remove(&index);
         }
     }
@@ -1489,8 +1548,7 @@ impl TextureQueue {
         let held = std::mem::take(&mut self.held);
         let mut back = 0;
         for (index, write) in held {
-            if let Some(w) = self.same(index, write) {
-                w.due = w.due.min(frame);
+            if self.edit_wait(index, write, |w| w.due = w.due.min(frame)) {
                 back += 1;
             }
         }
@@ -1500,8 +1558,7 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+        if self.edit_wait(index, write, |w| { (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1)); }) {
             self.held.remove(&index);
         }
     }
@@ -1509,9 +1566,8 @@ impl TextureQueue {
     /// Look at the texture again from frame `due`, unless its descriptor
     /// was rewritten during the pass.
     fn recheck(&mut self, index: u32, write: u64, due: u64, checked: TextureRecheck) {
-        if let Some(w) = self.same(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 1, 0);
-            w.checked = checked;
+        if self.edit_wait(index, write, |w| { (w.due, w.looks, w.mapped) = (due, 1, 0);
+            w.checked = checked; }) {
             self.held.remove(&index);
         }
     }
@@ -1550,6 +1606,40 @@ impl TextureQueue {
     fn census(&self, frame: u64) -> [u64; 5] {
         self.due_and_census(frame, false).1
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_texture_queue_matches_full_scan_under_mixed_updates() {
+    let mut q = TextureQueue::default();
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for frame in 1..4000u64 {
+        for _ in 0..4 {
+            let index = next(300) as u32;
+            let write = q.slots.get(&index).map_or(0, |w| w.write);
+            match next(12) {
+                0 | 1 => q.written(index, frame, frame + next(3), next(4) == 0),
+                2 => q.later(index, write, frame, 1 + next(64)),
+                3 => q.hold(index, write, frame + next(20)),
+                4 => { let _ = q.room(frame); }
+                5 => q.retry(index, write, frame + next(20)),
+                6 => q.partly(index, write, frame + next(8), 1 + next(4096)),
+                7 => q.recheck(index, write, frame + next(40), TextureRecheck::default()),
+                8 => q.changed(index, frame, frame + next(5)),
+                9 => q.done(index, write),
+                10 => q.remove(index),
+                _ => q.done(index, write.wrapping_add(1)),
+            }
+        }
+        q.check_due_index(frame + next(3));
+    }
+    q.check_due_index(u64::MAX);
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2738,7 +2828,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same | Kin::Moved | Kin::Sized => kin(&old, &view).kept(keep_shown()),
-                kin => crate::resource::room_lately() && kin.kept(keep_shown()),
+                kin => (keep_shown_under_pressure() || crate::resource::room_lately()) && kin.kept(keep_shown()),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -4120,7 +4210,7 @@ impl HostHeap {
                     // Never drop an already-resident Same/Moved/Sized texture to NULL
                     // (pitch-black) on a transient `!room_lately()` dip — keeping the
                     // existing GPU texture costs zero extra VRAM.
-                    let room_ok = matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
+                    let room_ok = keep_shown_under_pressure() || matches!(kin, Kin::Moved | Kin::Sized) || crate::resource::room_lately();
                     let kept = room_ok && eligible;
                     if !room_ok && eligible {
                         TEX_HEALTH[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4156,7 +4246,7 @@ impl HostHeap {
                     let k = kin(&old, &view);
                     match k {
                         Kin::Same | Kin::Moved | Kin::Sized => k.kept(keep_shown()),
-                        _ => crate::resource::room_lately() && k.kept(keep_shown()),
+                        _ => (keep_shown_under_pressure() || crate::resource::room_lately()) && k.kept(keep_shown()),
                     }
                 });
                 if shown == 0 || !kept {
@@ -5639,6 +5729,11 @@ fn kin(old: &View, new: &View) -> Kin {
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
 /// same dimension.
+fn keep_shown_under_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_SHOWN_PRESSURE").is_some_and(|v| v == "1"))
+}
+
 fn keep_shown() -> u8 {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_SHOWN") {

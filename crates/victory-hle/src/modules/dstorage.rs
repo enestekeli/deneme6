@@ -602,6 +602,29 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Keep the old logical-thread default; allow a smaller pool for 6-core/12-thread PCs.
+/// Adapted from VIctory-xmem PR #334.
+fn storage_worker_count(logical: usize, configured: Option<&str>) -> usize {
+    configured
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(logical)
+        .min(logical)
+        .clamp(1, 64)
+}
+
+#[cfg(test)]
+#[test]
+fn storage_workers_respect_the_host_and_override() {
+    assert_eq!(storage_worker_count(12, None), 12);
+    assert_eq!(storage_worker_count(12, Some("6")), 6);
+    assert_eq!(storage_worker_count(12, Some("4")), 4);
+    assert_eq!(storage_worker_count(12, Some("99")), 12);
+    assert_eq!(storage_worker_count(12, Some("0")), 12);
+    assert_eq!(storage_worker_count(12, Some("bad")), 12);
+    assert_eq!(storage_worker_count(128, None), 64);
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -631,7 +654,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = storage_worker_count(logical, std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

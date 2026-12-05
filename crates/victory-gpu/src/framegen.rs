@@ -52,6 +52,8 @@ const OVERRIDE_VERSION: u64 = 5;
 const PROVIDER_VERSION: u64 = 6;
 const CREATE: u64 = 0x20001;
 const CONFIGURE: u64 = 0x20002;
+const DIRECT_DISPATCH: u64 = 0x20003;
+const NO_SWAPCHAIN_CONTEXT_NOTIFY: u32 = 1 << 3;
 const PREPARE: u64 = 0x2000c;
 const VERSION: u64 = 0x2000e;
 const SWAPCHAIN_CREATE: u64 = 0x30006;
@@ -177,6 +179,11 @@ struct Generate {
     color: Resource,
     output: [Resource; 4],
     count: u32,
+    reset: bool,
+    transfer: u32,
+    luminance: [f32; 2],
+    rect: [i32; 4],
+    id: u64,
 }
 
 #[repr(C)]
@@ -220,6 +227,11 @@ const _: () = {
     assert!(offset_of!(Generate, color) == 24);
     assert!(offset_of!(Generate, output) == 72);
     assert!(offset_of!(Generate, count) == 264);
+    assert!(offset_of!(Generate, reset) == 268);
+    assert!(offset_of!(Generate, transfer) == 272);
+    assert!(offset_of!(Generate, rect) == 284);
+    assert!(offset_of!(Generate, id) == 304);
+    assert!(size_of::<Generate>() == 312);
 };
 
 type CreateFn = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
@@ -233,6 +245,9 @@ struct Api {
     query: CallFn,
     dispatch: CallFn,
     legacy_providers: Option<Providers>,
+    ml_providers: Option<Providers>,
+    legacy_generator: Option<u64>,
+    ml_generator: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -242,6 +257,8 @@ struct Providers {
 }
 
 static API: OnceLock<Api> = OnceLock::new();
+// Selected native generator (direct) or generator/proxy pair, not the requested version.
+static SELECTED_VERSION: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether frame generation is actively doubling frames on the presenter right now.
@@ -262,11 +279,21 @@ pub(crate) fn hud_status() -> (u8, u64) {
 /// For the F3 overlay: the frame generation loaded (3 analytical, 4 ML), 0
 /// when none is.
 pub(crate) fn loaded_version() -> u8 {
-    match api() {
-        Some(api) if api.legacy_providers.is_none() => 4,
-        Some(_) => 3,
-        None => 0,
+    SELECTED_VERSION.load(Ordering::Acquire) as u8
+}
+
+fn provider_version_key(name: &[u8]) -> [u32; 3] {
+    let mut key = [0; 3];
+    for (i, part) in name.split(|&b| b == b'.').take(3).enumerate() {
+        key[i] = part.iter().take_while(|b| b.is_ascii_digit()).fold(0u32, |n, b| n.saturating_mul(10).saturating_add(u32::from(*b - b'0')));
     }
+    key
+}
+#[cfg(test)]
+#[test]
+fn fg_provider_versions_compare_numerically() {
+    assert!(provider_version_key(b"3.1.10") > provider_version_key(b"3.1.6"));
+    assert!(provider_version_key(b"3.2.0") > provider_version_key(b"3.1.99"));
 }
 
 /// A provider for an effect. A null device enumerates the SDK's built-in
@@ -294,15 +321,13 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
     if unsafe { query(null_mut(), &mut versions.header) } != OK {
         return None;
     }
-    ids.into_iter().zip(names).take(count as usize).find_map(|(id, name)| {
-        if id == 0 || name.is_null() {
-            return None;
-        }
+    ids.into_iter().zip(names).take(count as usize).filter_map(|(id, name)| {
+        if id == 0 || name.is_null() { return None; }
         // SAFETY: the API returns static NUL-terminated version names.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         let matches = if version.ends_with(b".") { name.starts_with(version) } else { name == version };
-        matches.then_some(id)
-    })
+        matches.then(|| (provider_version_key(name), id))
+    }).max_by_key(|(key, _)| *key).map(|(_, id)| id)
 }
 
 /// Loads AMD's frame generation from `dir` (the FidelityFX SDK's
@@ -331,27 +356,29 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
     };
     // SAFETY: the API's query export, with its signature.
     let query = unsafe { std::mem::transmute::<*const c_void, CallFn>(find(c"ffxQuery")?) };
-    let legacy_providers = if ml {
-        // ML frame generation is the driver's, for some GPUs only (RX 9000): the DLL loads on
-        // any, and without this check an RX 7000 found out only when the swap chain was made,
-        // then ran with frame generation waiting for good. Refused here, the caller falls back
-        // to Frame Generation 3.
-        let device = crate::host::host().map(|h| h.device.as_raw()).unwrap_or(null_mut());
-        if device.is_null()
-            || find_provider(query, CREATE, device, b"4.0.2").is_none()
-            || find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0").is_none()
-        {
-            return Err("the GPU's driver does not offer ML frame generation (4.0.2 generator, 4.0.0 proxy)".into());
-        }
-        None
-    } else {
-        Some(Providers {
-            generator: find_provider(query, CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 provider")?,
-            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 swap chain provider")?,
-        })
+    // Retain the analytical pair even when ML is selected, so a clean
+    // ML proxy refusal can fall back without loading the DLL a second time.
+    let direct = direct_requested();
+    let legacy_generator = find_provider(query, CREATE, null_mut(), b"3.");
+    let legacy_providers = if direct { None } else {
+        legacy_generator.zip(find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."))
+            .map(|(generator, swapchain)| Providers { generator, swapchain })
     };
+    let device = if ml {
+        crate::host::host().map(|h| h.device.as_raw()).unwrap_or(null_mut())
+    } else { null_mut() };
+    let ml_generator = if device.is_null() { None } else {
+        find_provider(query, CREATE, device, b"4.0.2")
+    };
+    let ml_providers = if direct || device.is_null() { None } else {
+        ml_generator.zip(find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0"))
+            .map(|(generator, swapchain)| Providers { generator, swapchain })
+    };
+    let selected = select_version(direct, legacy_generator, ml_generator, legacy_providers, ml_providers)
+        .ok_or_else(|| "no compatible native frame-generation provider for requested presentation path".to_string())?;
+    if ml && selected == 3 {
+        tracing::warn!(direct, "native ML provider unavailable; selecting analytical FG3");
+    }
     // SAFETY: the API's exports, with their signatures.
     let api = unsafe {
         Api {
@@ -361,10 +388,24 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
             query,
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
             legacy_providers,
+            ml_providers,
+            legacy_generator,
+            ml_generator,
         }
     };
-    let _ = API.set(api);
+    API.set(api).map_err(|_| "frame-generation API already initialized".to_string())?;
+    SELECTED_VERSION.store(selected, Ordering::Release);
+    tracing::info!(requested_ml = ml, direct, selected, "FidelityFX native frame-generation provider");
     Ok(path.display().to_string())
+}
+
+fn select_version(direct: bool, legacy: Option<u64>, ml: Option<u64>, legacy_pair: Option<Providers>, ml_pair: Option<Providers>) -> Option<u32> {
+    let (has_legacy, has_ml) = if direct {
+        (legacy.is_some(), ml.is_some())
+    } else {
+        (legacy_pair.is_some(), ml_pair.is_some())
+    };
+    if has_ml { Some(4) } else if has_legacy { Some(3) } else { None }
 }
 
 fn api() -> Option<&'static Api> {
@@ -377,7 +418,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn ml_enabled() -> bool {
-    api().is_some_and(|api| api.legacy_providers.is_none())
+    loaded_version() == 4
 }
 
 /// What frame generation needs of an upscaled frame (see
@@ -441,22 +482,24 @@ impl Context {
         unsafe { (self.api.dispatch)(&mut { self.handle }, desc) }
     }
 
-    fn provider(&self) -> String {
+    fn provider(&self) -> (u64, String) {
         let mut q = ProviderVersion { header: header(PROVIDER_VERSION), id: 0, name: null() };
         // SAFETY: a provider query on our context.
         let code = unsafe { (self.api.query)(&mut { self.handle }, &mut q.header) };
         if code != OK || q.name.is_null() {
-            return String::new();
+            return (0, String::new());
         }
         // SAFETY: a NUL-terminated name the DLL keeps.
-        unsafe { CStr::from_ptr(q.name) }.to_string_lossy().into_owned()
+        (q.id, unsafe { CStr::from_ptr(q.name) }.to_string_lossy().into_owned())
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: owned, and no present is in flight when it is released.
-        unsafe { (self.api.destroy)(&mut self.handle, null()) };
+        if !self.handle.is_null() {
+            unsafe { (self.api.destroy)(&mut self.handle, null()) };
+        }
     }
 }
 
@@ -500,10 +543,13 @@ const HUDLESS_SLOTS: usize = 3;
 pub(crate) struct Presentation {
     api: &'static Api,
     generator_provider: u64,
+    ml: bool,
     proxy: Context,
     generator: Option<Box<Generator>>,
     key: Option<([u32; 2], [u32; 2], u32)>,
     armed: bool,
+    // Fail closed for this proxy after a configure/dispatch failure.
+    blocked: bool,
     next_id: u64,
     continuous: u64,
     last_frame: u64,
@@ -532,7 +578,7 @@ impl Presentation {
     /// proxy is refused (the presenter makes a plain one).
     pub(crate) fn create(
         factory: &IDXGIFactory2,
-        device: &ID3D12Device,
+        _device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
@@ -542,18 +588,39 @@ impl Presentation {
             tracing::warn!(format = desc.Format.0, "FidelityFX frame generation: only an RGBA8 swap chain; presenting without it");
             return None;
         }
-        let providers = if let Some(legacy) = api.legacy_providers {
-            legacy
-        } else {
-            let (Some(generator), Some(swapchain)) = (
-                find_provider(api.query, CREATE, device.as_raw(), b"4.0.2"),
-                find_provider(api.query, SWAPCHAIN_CREATE, device.as_raw(), b"4.0.0"),
-            ) else {
-                tracing::warn!("FidelityFX frame generation: the GPU did not offer the 4.0.2 generator and 4.0.0 proxy; off");
-                return None;
-            };
-            Providers { generator, swapchain }
-        };
+        let try_ml = loaded_version() == 4;
+        if try_ml && let Some(providers) = api.ml_providers {
+            match Self::create_provider(api, factory, queue, hwnd, desc, providers, true) {
+                Ok(result) => return Some(result),
+                Err(true) => {
+                    // An output object may already exist: do not create a
+                    // second proxy for this window in the same attempt.
+                    return None;
+                }
+                Err(false) => tracing::warn!("native ML proxy refused; trying analytical FG3"),
+            }
+        }
+        let providers = api.legacy_providers?;
+        match Self::create_provider(api, factory, queue, hwnd, desc, providers, false) {
+            Ok(result) => {
+                SELECTED_VERSION.store(3, Ordering::Release);
+                Some(result)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Error true means a proxy/output was made (or its ownership is
+    /// uncertain); never attempt a second provider on that window here.
+    fn create_provider(
+        api: &'static Api,
+        factory: &IDXGIFactory2,
+        queue: &ID3D12CommandQueue,
+        hwnd: HWND,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+        providers: Providers,
+        ml: bool,
+    ) -> Result<(IDXGISwapChain3, Self), bool> {
         let mut version = Version { header: header(SWAPCHAIN_VERSION), version: 4 << 22 };
         let mut provider = ProviderOverride {
             header: Header { kind: OVERRIDE_VERSION, next: &mut version.header },
@@ -569,29 +636,36 @@ impl Presentation {
             factory: factory.as_raw(),
             queue: queue.as_raw(),
         };
-        let proxy = Context::create(api, &mut args.header)
-            .inspect_err(|code| tracing::warn!(code, "FidelityFX frame generation: no proxy swap chain; presenting without it"))
-            .ok()?;
+        let proxy = match Context::create(api, &mut args.header) {
+            Ok(proxy) => proxy,
+            Err(code) => {
+                tracing::warn!(code, ml, "FidelityFX frame generation: proxy creation refused");
+                return Err(!output.is_null());
+            }
+        };
         if output.is_null() {
-            return None;
+            return Err(true);
         }
         // SAFETY: the SDK returned an owned IDXGISwapChain4 reference.
-        let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
-        let proxy_provider = proxy.provider();
-        if api.legacy_providers.is_none() && proxy_provider != "4.0.0" {
-            tracing::warn!(provider = proxy_provider, "FidelityFX frame generation: unexpected ML proxy provider; off");
-            return None;
+        let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().map_err(|_| true)?;
+        let (proxy_id, proxy_provider) = proxy.provider();
+        let expected = if ml { proxy_provider == "4.0.0" } else { proxy_provider.starts_with("3.") };
+        if proxy_id != providers.swapchain || !expected {
+            tracing::warn!(provider = proxy_provider, proxy_id, requested = providers.swapchain, "FidelityFX frame generation: unexpected proxy provider; off");
+            return Err(true);
         }
         tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
-        Some((
+        Ok((
             swap_chain,
             Self {
                 api,
                 generator_provider: providers.generator,
+                ml,
                 proxy,
                 generator: None,
                 key: None,
                 armed: false,
+                blocked: false,
                 next_id: 0,
                 continuous: 0,
                 last_frame: 0,
@@ -716,19 +790,24 @@ impl Presentation {
     /// Frame generation off for the coming presents (another size, or no
     /// upscaled frame): waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
-        if !self.armed {
-            return;
-        }
+        ACTIVE.store(false, Ordering::Relaxed);
+        if !self.armed { return; }
+        let mut disabled = true;
         if let Some(g) = &self.generator {
             let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
             let code = g.context.configure(&mut self.config(chain, false, [0; 2], empty));
-            if code != OK {
-                tracing::warn!(code, "FidelityFX frame generation: not switched off");
+            disabled = code == OK;
+            if !disabled {
+                tracing::warn!(code, "FidelityFX frame generation: not switched off; retaining callback context");
             }
         }
-        let _ = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
-        self.armed = false;
-        ACTIVE.store(false, Ordering::Relaxed);
+        let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
+        if disabled && waited == OK {
+            self.armed = false;
+        } else {
+            self.blocked = true;
+            tracing::warn!(waited, disabled, "FidelityFX frame generation: proxy did not confirm disable and drain");
+        }
     }
 
     fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2], hudless: Resource) -> Configure {
@@ -763,14 +842,18 @@ impl Presentation {
         frame: u64,
         hudless: Option<&ID3D12Resource>,
     ) -> bool {
-        if ml_enabled() {
+        if self.blocked {
+            self.disable(chain);
+            return false;
+        }
+        if self.ml {
             camera::clear();
         }
         let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
             self.disable(chain);
             return false;
         };
-        let pose = if ml_enabled() {
+        let pose = if self.ml {
             if self.missing_camera_warning.observe(input.pose.is_some()) {
                 tracing::warn!(
                     upscales = camera::WARNING_AFTER_UPSCALES,
@@ -791,7 +874,9 @@ impl Presentation {
         if self.key != Some(key) {
             self.renew(chain, device, key);
         }
+        if self.blocked { return false; }
         let Some(g) = &self.generator else { return false };
+        let was_armed = self.armed;
         let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
         let mut hudless_active = false;
         let hudless_res = match hudless.filter(|_| !self.hudless_disabled) {
@@ -806,6 +891,9 @@ impl Presentation {
             }
             None => empty,
         };
+        // Even a failed configure may have installed a callback. Mark
+        // the context as needing a drain before attempting configuration.
+        self.armed = true;
         let mut code = g.context.configure(&mut self.config(chain, true, display, hudless_res));
         if code != OK && hudless_active {
             tracing::warn!(code, "FidelityFX frame generation: configure with HUD-less failed; retrying without HUD-less");
@@ -815,10 +903,11 @@ impl Presentation {
         }
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
+            self.blocked = true;
             self.disable(chain);
             return false;
         }
-        let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
+        let reset = input.frame.reset || !was_armed || self.last_frame + 1 != frame;
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
@@ -850,6 +939,7 @@ impl Presentation {
         let code = g.context.dispatch(&mut prepare.header);
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: prepare failed");
+            self.blocked = true;
             self.disable(chain);
             return false;
         }
@@ -869,7 +959,7 @@ impl Presentation {
                 motion_scale = ?input.frame.motion_scale,
                 frame_time_ms = input.frame.frame_time_ms,
                 flags = format_args!("{flags:#x}"),
-                camera_pose = ml_enabled(),
+                camera_pose = self.ml,
                 "FidelityFX frame generation: inputs dispatched"
             );
         }
@@ -879,6 +969,7 @@ impl Presentation {
     /// A new generator for (display, render, flags).
     fn renew(&mut self, chain: &IDXGISwapChain3, device: &ID3D12Device, key: ([u32; 2], [u32; 2], u32)) {
         self.disable(chain);
+        if self.armed || self.blocked { return; }
         self.generator = None;
         self.key = Some(key);
         self.next_id = 0;
@@ -899,9 +990,9 @@ impl Presentation {
         let mut args = Create { header: Header { kind: CREATE, next: &mut provider.header }, flags, display: screen, max_render: render, format: RGBA8_UNORM };
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
-                let provider = context.provider();
-                let expected = if ml_enabled() { provider == "4.0.2" } else { provider.starts_with("3.") };
-                if expected {
+                let (provider_id, provider) = context.provider();
+                let expected = if self.ml { provider == "4.0.2" } else { provider.starts_with("3.") };
+                if expected && provider_id == self.generator_provider {
                     tracing::info!(provider, ?screen, ?render, "FidelityFX frame generation: generator for the upscaled frames");
                     self.generator = Some(Box::new(Generator { context, generated: AtomicU64::new(0), error: AtomicU32::new(0) }));
                 } else {
@@ -919,6 +1010,7 @@ impl Presentation {
         let error = g.error.load(Ordering::Relaxed);
         if error != OK {
             tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
+            self.blocked = true;
             self.disable(chain);
         } else {
             let generated = g.generated.load(Ordering::Relaxed);
@@ -961,6 +1053,216 @@ impl Presentation {
     }
 }
 
+/// Native direct generation experiment, adapted from XMEM f35459c.
+/// No proxy context, callbacks, extra graphics queue or VKD3D variables.
+/// The host must execute and wait this list before reusing or dropping it.
+pub(crate) fn direct_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT").is_some_and(|v| v == "1"))
+}
+
+pub(crate) struct Direct {
+    api: &'static Api,
+    context: Option<Context>,
+    provider: u64,
+    ml: bool,
+    key: Option<([u32; 2], [u32; 2], u32)>,
+    scene: Option<ID3D12Resource>,
+    output: Option<ID3D12Resource>,
+    next_id: u64,
+    last_frame: Option<u64>,
+    blocked: bool,
+}
+
+impl Direct {
+    pub(crate) fn new() -> Option<Self> {
+        if !direct_requested() { return None; }
+        let api = api()?;
+        let ml = loaded_version() == 4;
+        let provider = if ml { api.ml_generator? } else { api.legacy_generator? };
+        Some(Self { api, context: None, provider, ml, key: None,
+            scene: None, output: None, next_id: 0, last_frame: None, blocked: false })
+    }
+
+    fn reset_history(&mut self) {
+        self.last_frame = None;
+        ACTIVE.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn skipped(&mut self) {
+        self.reset_history();
+        let _ = take_inputs();
+    }
+
+    /// Counts actual successful generated-frame Presents, not dispatches.
+    pub(crate) fn presented(&mut self, shown: bool) {
+        if shown {
+            TOTAL_GENERATED.fetch_add(1, Ordering::Relaxed);
+            ACTIVE.store(true, Ordering::Relaxed);
+        } else {
+            self.last_frame = None;
+            ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn renew(&mut self, device: &ID3D12Device, key: ([u32; 2], [u32; 2], u32)) -> bool {
+        use windows::Win32::Graphics::Direct3D12::*;
+        // Every earlier direct command list was waited for by the host.
+        self.context = None;
+        self.scene = None;
+        self.output = None;
+        self.key = None;
+        self.last_frame = None;
+        self.next_id = 0;
+        let (display, render, flags) = key;
+        let mut backend = BackendDx12 { header: header(BACKEND_DX12), device: device.as_raw() };
+        let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: (4 << 22) | 2 };
+        let mut provider = ProviderOverride { header: Header { kind: OVERRIDE_VERSION, next: &mut version.header }, id: self.provider };
+        let mut args = Create { header: Header { kind: CREATE, next: &mut provider.header }, flags, display, max_render: render, format: RGBA8_UNORM };
+        let Ok(context) = Context::create(self.api, &mut args.header) else { return false; };
+        let (id, name) = context.provider();
+        if id != self.provider || if self.ml { name != "4.0.2" } else { !name.starts_with("3.") } { return false; }
+        let texture = |flags| {
+            let mut output: Option<ID3D12Resource> = None;
+            let result = unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: u64::from(display[0]), Height: display[1],
+                        DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: flags,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, None, &mut output)
+            };
+            result.ok().and(output)
+        };
+        let Some(scene) = texture(D3D12_RESOURCE_FLAG_NONE) else { return false; };
+        let Some(output) = texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) else { return false; };
+        self.context = Some(context);
+        self.scene = Some(scene);
+        self.output = Some(output);
+        self.key = Some(key);
+        let screen = display;
+        tracing::info!(provider = name, ?screen, ?render, "native direct FG generator, no swapchain proxy");
+        true
+    }
+
+    /// Record Prepare and Dispatch into the caller's synchronous list.
+    /// On return the title source has its original state and the output
+    /// is in ALL_SHADER_RESOURCE. The list must run even after refusal.
+    pub(crate) fn record(&mut self, device: &ID3D12Device, list: &HostList,
+        scene: &ID3D12Resource, source_state: D3D12_RESOURCE_STATES, display: [u32; 2], frame: u64)
+        -> Option<ID3D12Resource>
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        ACTIVE.store(false, Ordering::Relaxed);
+        if self.blocked { self.skipped(); return None; }
+        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
+            self.reset_history(); return None;
+        };
+        if self.ml && input.pose.is_none() {
+            self.reset_history();
+            return None;
+        }
+        let key = (display, input.frame.render, input.frame.flags & MOTION_DEPTH_FLAGS);
+        if self.key != Some(key) && !self.renew(device, key) {
+            // A context/texture creation refusal happens before any direct
+            // GPU commands are recorded. It is safe to try the analytical
+            // generator once, without constructing a swapchain proxy.
+            let recovered = if self.ml && let Some(legacy) = self.api.legacy_generator {
+                self.ml = false;
+                self.provider = legacy;
+                if self.renew(device, key) {
+                    SELECTED_VERSION.store(3, Ordering::Release);
+                    tracing::warn!("native direct ML generator refused; using analytical FG3");
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !recovered {
+                self.blocked = true;
+                self.reset_history();
+                return None;
+            }
+        }
+        let pose = if self.ml { input.pose? } else { camera::Pose::LEGACY };
+        let g = self.context.as_ref()?;
+        let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
+        let id = self.next_id;
+        let reset = input.frame.reset || self.last_frame.and_then(|f| f.checked_add(1)) != Some(frame);
+        let mut config = Configure {
+            header: header(CONFIGURE), swapchain: null_mut(), present_callback: null(), present_user: null_mut(),
+            generate_callback: None, generate_user: null_mut(), enabled: true, allow_async: false,
+            hudless: empty, flags: NO_SWAPCHAIN_CONTEXT_NOTIFY, only_generated: false,
+            rect: [0, 0, display[0] as i32, display[1] as i32], id,
+        };
+        let code = g.configure(&mut config);
+        if code != OK {
+            tracing::warn!(code, "native direct FG configuration refused; ordinary frames only");
+            self.blocked = true;
+            return None;
+        }
+        let mut barriers = Vec::new();
+        let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
+        let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+        if !barriers.is_empty() { unsafe { list.list.ResourceBarrier(&barriers) }; }
+        list.keep(&input.depth.texture);
+        list.keep(&input.motion.texture);
+        let mut prep = Prepare { header: header(PREPARE), id, flags: 0, list: list.list.as_raw(),
+            render: input.frame.render, jitter: input.frame.jitter, scale: input.frame.motion_scale,
+            time_ms: input.frame.frame_time_ms, reset, camera: input.frame.camera, depth, motion,
+            camera_position: pose.position, camera_up: pose.up, camera_right: pose.right, camera_forward: pose.forward };
+        let code = g.dispatch(&mut prep.header);
+        if code != OK {
+            tracing::warn!(code, "native direct FG Prepare failed");
+            self.blocked = true; return None;
+        }
+        self.next_id += 1;
+        self.last_frame = Some(frame);
+        let output = self.output.as_ref()?.clone();
+        let owned_scene = self.scene.as_ref()?.clone();
+        let read_state = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+        // Copy the compatible title plane into a typed, owned SDK input.
+        // The SDK never receives a typeless or title-owned scene resource.
+        let mut before = vec![crate::host::transition(&owned_scene, read_state, D3D12_RESOURCE_STATE_COPY_DEST)];
+        if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            before.push(crate::host::transition(scene, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        unsafe {
+            list.list.ResourceBarrier(&before);
+            list.list.CopyResource(&owned_scene, scene);
+            let mut after = vec![crate::host::transition(&owned_scene, D3D12_RESOURCE_STATE_COPY_DEST, read_state)];
+            if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                after.push(crate::host::transition(scene, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state));
+            }
+            list.list.ResourceBarrier(&after);
+        }
+        list.keep(scene);
+        list.keep(&owned_scene);
+        list.keep(&output);
+        let resource = |r: &ID3D12Resource, usage| Resource { resource: r.as_raw(),
+            description: [2, RGBA8_UNORM, display[0], display[1], 1, 1, 0, usage],
+            state: FFX_COMPUTE_READ | (1 << 3) };
+        let mut dispatch = Generate { header: header(DIRECT_DISPATCH), list: list.list.as_raw(),
+            color: resource(&owned_scene, 0), output: [resource(&output, 1 << 1), empty, empty, empty],
+            count: 1, reset, transfer: 0, luminance: [0.0, 0.0],
+            rect: [0, 0, display[0] as i32, display[1] as i32], id };
+        let code = g.dispatch(&mut dispatch.header);
+        if code != OK {
+            tracing::warn!(code, "native direct FG dispatch failed");
+            self.blocked = true; return None;
+        }
+        // Never present the reset/first frame as an interpolated frame.
+        (!reset && dispatch.count == 1).then_some(output)
+    }
+}
+
 /// `copy` as frame generation reads it (compute read), moved there in
 /// `list` (`barriers` gets the transition, if any).
 fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) -> Resource {
@@ -971,6 +1273,16 @@ fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barrier
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_provider_selection_does_not_require_a_proxy() {
+        let pair = Providers { generator: 1, swapchain: 2 };
+        assert_eq!(select_version(true, Some(1), None, None, None), Some(3));
+        assert_eq!(select_version(true, Some(1), Some(3), None, None), Some(4));
+        assert_eq!(select_version(false, Some(1), Some(3), None, None), None);
+        assert_eq!(select_version(false, Some(1), Some(3), Some(pair), None), Some(3));
+        assert_eq!(select_version(true, None, None, None, None), None);
+    }
 
     #[test]
     fn without_the_dll_frame_generation_stays_off() {

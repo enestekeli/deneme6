@@ -817,6 +817,82 @@ fn once() -> bool {
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    digest_with_zero::<false>(bytes).0
+}
+
+fn digest_with_zero<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
+    // XMEM #507: process-wide selection, no mixed digest algorithms.
+    // Keep the previous default until the native A/B has been measured.
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AES.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_TEXTURE_AESNI").is_some_and(|v| v == "1")
+                && std::arch::is_x86_feature_detected!("aes");
+            tracing::info!(on, "texture AES-NI digest");
+            on
+        }) {
+            // SAFETY: runtime feature check above; routine uses only slice bytes.
+            return unsafe { digest_aesni::<ZERO>(bytes) };
+        }
+    }
+    digest_scalar_with_zero::<ZERO>(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+fn digest_aesni<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
+    use std::arch::x86_64::*;
+    const SEED: [u64; 8] = [
+        0xc2b2_ae3d_27d4_eb4f, 0x9e37_79b9_7f4a_7c15,
+        0xeb44_acca_b455_d165, 0x1d8e_4e27_c47d_124f,
+        0x5899_65cc_7537_4cc3, 0x8ebc_6af0_9c88_c6e3,
+        0xe703_7ed1_a0b4_28db, 0xa076_1d64_78bd_642f,
+    ];
+    // SAFETY: every load is a complete 16-byte block or a local padded
+    // tail. The caller checks AES support before entering this routine.
+    unsafe {
+        let mut v = std::array::from_fn::<_, 4, _>(|i| _mm_loadu_si128(SEED.as_ptr().add(i * 2).cast()));
+        let mut nonzero = _mm_setzero_si128();
+        let mut chunks = bytes.chunks_exact(64);
+        for block in &mut chunks {
+            for (i, lane) in v.iter_mut().enumerate() {
+                let d = _mm_loadu_si128(block.as_ptr().add(i * 16).cast());
+                if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+                *lane = _mm_aesenc_si128(*lane, d);
+            }
+        }
+        let mut tail = chunks.remainder().chunks_exact(16);
+        for block in &mut tail {
+            let d = _mm_loadu_si128(block.as_ptr().cast());
+            if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+            v[0] = _mm_aesenc_si128(v[0], d);
+        }
+        if !tail.remainder().is_empty() {
+            let mut padded = [0u8; 16];
+            padded[..tail.remainder().len()].copy_from_slice(tail.remainder());
+            let d = _mm_loadu_si128(padded.as_ptr().cast());
+            if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+            v[3] = _mm_aesenc_si128(v[3], d);
+        }
+        let length = _mm_set_epi64x(bytes.len() as i64, SEED[1] as i64);
+        let key = _mm_set_epi64x(0xc0ac_29b7_c97c_50ddu64 as i64, 0x3f84_d5b5_b547_0917u64 as i64);
+        let mut out = _mm_aesenc_si128(v[0], length);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[1]), key);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[2]), length);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[3]), key);
+        let mut result = [0u8; 16];
+        _mm_storeu_si128(result.as_mut_ptr().cast(), out);
+        let blank = ZERO && _mm_movemask_epi8(_mm_cmpeq_epi8(nonzero, _mm_setzero_si128())) == 0xffff;
+        (Digest(u128::from_le_bytes(result)), blank)
+    }
+}
+
+pub(crate) fn digest_scalar(bytes: &[u8]) -> Digest {
+    digest_scalar_with_zero::<false>(bytes).0
+}
+
+fn digest_scalar_with_zero<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -837,10 +913,12 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         u64::from_le_bytes(w)
     };
     let mut lanes = [K[0], K[1], K[2], K[3]];
+    let mut nonzero = 0u64;
     let mut step = |block: &[u8; 64]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let a = word(&block[16 * i..16 * i + 8]);
             let b = word(&block[16 * i + 8..16 * i + 16]);
+            if ZERO { nonzero |= a | b; }
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
@@ -857,7 +935,7 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let len = bytes.len() as u64;
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+    (Digest(u128::from(low) << 64 | u128::from(high)), ZERO && nonzero == 0)
 }
 
 /// See [`digest`].
@@ -1471,10 +1549,11 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                if read.iter().all(|&b| b == 0) {
+                let (hash, blank) = digest_with_zero::<true>(read);
+                if blank {
                     return false;
                 }
-                last.convert(Some(digest(read)), || self.detile(read))
+                last.convert(Some(hash), || self.detile(read))
             });
             #[cfg(feature = "diagnostics")]
             if changed {
@@ -2508,6 +2587,58 @@ mod allocation_costs {
                 println!("{name}, {how}: {:.1} us a look", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
             }
             crate::inplace::views_gone(noted, blocks * BLOCK);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aes_digest_distinguishes_lengths_and_single_byte_changes() {
+        if !std::arch::is_x86_feature_detected!("aes") { return; }
+        // SAFETY: feature checked above.
+        let hash = |b: &[u8]| unsafe { super::digest_aesni::<false>(b).0 };
+        let mut bytes = [0u8; 257];
+        let mut hashes: Vec<_> = (0..=bytes.len()).map(|n| hash(&bytes[..n]).0).collect();
+        for i in 0..bytes.len() {
+            bytes[i] = 1;
+            hashes.push(hash(&bytes).0);
+            bytes[i] = 0;
+        }
+        let n = hashes.len();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), n);
+        let copy = bytes.to_vec();
+        assert_eq!(hash(&bytes), hash(&copy));
+    }
+
+    #[test]
+    fn fused_blank_scan_preserves_digest_and_detects_every_tail() {
+        let mut bytes = [0u8; 129];
+        for n in 0..=bytes.len() {
+            let slice = &bytes[..n];
+            assert_eq!(super::digest_scalar_with_zero::<true>(slice), (super::digest_scalar(slice), true));
+            assert_eq!(super::digest_with_zero::<true>(slice), (super::digest(slice), true));
+            if n != 0 {
+                bytes[n - 1] = 1;
+                let slice = &bytes[..n];
+                assert_eq!(super::digest_scalar_with_zero::<true>(slice), (super::digest_scalar(slice), false));
+                assert_eq!(super::digest_with_zero::<true>(slice), (super::digest(slice), false));
+                bytes[n - 1] = 0;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            // SAFETY: feature checked above.
+            unsafe {
+                for n in 0..=bytes.len() {
+                    assert_eq!(super::digest_aesni::<true>(&bytes[..n]), (super::digest_aesni::<false>(&bytes[..n]).0, true));
+                    if n != 0 {
+                        bytes[n - 1] = 0x80;
+                        assert_eq!(super::digest_aesni::<true>(&bytes[..n]), (super::digest_aesni::<false>(&bytes[..n]).0, false));
+                        bytes[n - 1] = 0;
+                    }
+                }
+            }
         }
     }
 

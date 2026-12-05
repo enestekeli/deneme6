@@ -55,6 +55,9 @@ mod book;
 mod framegen;
 #[cfg(windows)]
 mod host;
+// Ordered sender primitive; CPU-only tests also run on non-Windows hosts.
+#[cfg(any(windows, test))]
+mod submit_handoff;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

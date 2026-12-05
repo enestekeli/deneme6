@@ -215,7 +215,7 @@ extern "C" fn rehydrate(
         ITEMS.fetch_add(u64::from(count), Ordering::Relaxed);
     }
     let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-    if calls.is_power_of_two() || calls % 500 == 0 {
+    if calls.is_power_of_two() || calls.is_multiple_of(500) {
         tracing::info!(
             calls,
             items = ITEMS.load(Ordering::Relaxed),

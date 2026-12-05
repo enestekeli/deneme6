@@ -409,6 +409,26 @@ fn batches() -> u8 {
     })
 }
 
+// Adapted from xmem #445: a ray-tracing dispatch may read an in-place
+// argument record written after an earlier clamp. Opt in on this fork.
+fn rt_clamp_alone(kind: u32, in_place: bool, hashes: impl Iterator<Item = impl AsRef<str>>) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_CLAMP_ALONE").is_some_and(|v| v == "1"))
+        && kind == 2 && in_place && hashes.into_iter().any(|h| rt_trace_hash(h.as_ref()))
+}
+fn rt_trace_hash(hash: &str) -> bool {
+    ["0873f80dd84a3c5c", "e8c962358d862e3f", "afeea48bbb9913ad",
+     "a1b20bc47e3c9597", "17829ac71aab4e8d"].iter().any(|prefix| hash.starts_with(prefix))
+}
+
+#[cfg(test)]
+#[test]
+fn rt_clamp_recognizes_only_trace_hashes() {
+    assert!(rt_trace_hash("a1b20bc47e3c9597"));
+    assert!(rt_trace_hash("0873f80dd84a3c5c01234567"));
+    assert!(!rt_trace_hash("0000000000000000"));
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -3564,6 +3584,11 @@ impl State {
                 continue;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
+            // XMEM #550: a GPU-written alias is not a CPU texture upload.
+            // Route it through readable() to record the alias copy, rather
+            // than accepting a matching hash or scheduling an ahead upload.
+            let is_alias = title_fills && crate::resource::private_alias_on()
+                && crate::resource::alias_of(resource).is_some();
             if !title_fills {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
@@ -3573,13 +3598,13 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
+            let tabled = !is_alias && crate::texture::is_staged(resource);
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            let same = !is_alias && !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
@@ -3603,7 +3628,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if !is_alias && late && !tabled && texture.is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -3863,6 +3888,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => crate::ambient::ALPHA,
             Role::Reflect => REFLECT,
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
@@ -3901,7 +3927,7 @@ impl State {
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -5310,6 +5336,28 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        signature: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        if builder && !crate::pipeline::builder_runs() {
+            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let ran = self.execute_indirect_inner(list, signature, arguments, count);
+        // Direct dispatch already rests the builder on a binding failure.
+        // Indirect failures (missing argument/counter, clamp, signature,
+        // binding) also leave the next stages' input undefined.
+        if builder && !ran {
+            crate::pipeline::builder_rests("one of its indirect dispatches could not be recorded");
+        }
+        ran
+    }
+
+    fn execute_indirect_inner(
+        &mut self,
+        list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -5317,10 +5365,6 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        }
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            BUILDER_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         const DRAW: u32 = 0;
@@ -5393,7 +5437,13 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let alone = rt_clamp_alone(kind, args.in_place(), p.stages.iter().map(|s| s.shader.hash.as_str()));
+        if alone {
+            self.batch = None;
+            self.window = None;
+            self.fenced = false;
+        }
+        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
