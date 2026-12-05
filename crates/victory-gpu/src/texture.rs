@@ -407,7 +407,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
+    let before = list.transition_copy(from_copy.clone(), COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
             texture,
@@ -422,7 +422,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    if let Some(barrier) = list.move_texture(&to_copy, COPY_DEST) {
+        // SAFETY: the list holds the exact destination allocation.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -483,7 +486,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {
-        crate::list::ensure_state(list, source, before);
+        if let Some(barrier) = list.move_texture(&from_copy, before) {
+            // SAFETY: the source allocation stays held by the list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
     }
     true
 }
