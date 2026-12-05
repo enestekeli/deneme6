@@ -220,10 +220,6 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
-    land_with_scratch(back, &mut Vec::new());
-}
-
 /// Reuse only the CPU tiling workspace, never the GPU readback resource.
 /// A caller can keep one workspace for a sequential batch of landed backs.
 pub(crate) fn land_with_scratch(back: &Back, tiled: &mut Vec<u8>) {
@@ -313,7 +309,7 @@ mod tests {
         let ptr = bytes.as_ptr();
         assert!(prepare_scratch(&mut bytes, 64));
         assert_eq!(bytes.as_ptr(), ptr);
-        assert_eq!(bytes, vec![7; 64]);
+        assert_eq!(bytes.as_slice(), &[7; 64]);
         assert!(prepare_scratch(&mut bytes, 128));
         assert_eq!(bytes.as_ptr(), ptr);
         assert_eq!(&bytes[..64], &[7; 64]);
