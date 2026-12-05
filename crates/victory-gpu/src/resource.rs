@@ -1697,6 +1697,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // view of it starts below level 0. Every other texture, and this
         // one if the card will not have it so, is made as before.
         const TEXTURE_2D: u32 = 3;
+        // XMEM #550, first-use case only. A source target that becomes
+        // known later needs a separate descriptor-safe replacement path.
+        static PRIVATE_ALIAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let private_alias = *PRIVATE_ALIAS.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PRIVATE").is_some_and(|v| v == "1"))
+            && alias_of(this).is_some();
         let mut tiled = None;
         let mut texture = None;
         let shape_fits = fills(&r.desc)
@@ -1704,7 +1709,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if shape_fits && !private_alias && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1715,7 +1720,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, true) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1731,7 +1736,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // pick by index among them.
         let mut base = 0;
         let mut prefill = None;
-        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if texture.is_none() && shape_fits && !private_alias && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1749,7 +1754,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture_as(&r.desc.from_level(base), r.host.state, clear, false, !private_alias),
         };
         let Some(texture) = texture else {
             // Only permanently mark `refused` when the GPU genuinely rejected
@@ -1788,7 +1793,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
+        host.filled = fills(&r.desc) && !private_alias;
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -2546,7 +2551,8 @@ pub(crate) fn let_go_idle() {
                 None
             } else {
                 let idle = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
+                    host.filled
+                        && crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
                         && (!stale || !crate::texture::committed(r.data().cast_const(), 1))
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::references(&host.texture) == 1
@@ -2948,25 +2954,16 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
-}
-
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// A host texture like the title's, without console layout and flags.
+/// `reserved`: without memory of its own, to be given tiles level by level.
+/// `allow_pool`: only for textures whose contents are CPU-reconstructible.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
     reserved: bool,
+    allow_pool: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -3024,7 +3021,7 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if allow_pool && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
