@@ -2106,8 +2106,15 @@ fn take_prelude() -> Option<Prelude> {
 
 fn give_prelude(prelude: Prelude) {
     let mut idle = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-    if idle.len() < PRELUDES_MOST.0 {
+    let limit = if crate::residency::critical_commit() { 0 }
+        else if crate::residency::pressured() { PRELUDES_MOST.1 }
+        else { PRELUDES_MOST.0 };
+    if idle.len() < limit {
         idle.push(IdlePrelude(prelude));
+    } else {
+        // Driver object destruction must not hold the shared pool lock.
+        drop(idle);
+        drop(prelude);
     }
 }
 
@@ -3266,13 +3273,13 @@ fn give_uploads(entries: Vec<UploadEntry>) {
     if entries.is_empty() {
         return;
     }
-    let budget = upload_pool_budget();
     let mut dropped = Vec::new();
     {
         let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let budget = upload_pool_budget();
         for entry in entries {
             if entry.size <= UPLOAD_POOL_MAX_ONE
-                && pool.bytes + entry.size <= budget
+                && entry.size <= budget.saturating_sub(pool.bytes)
                 && references(&entry.buffer) == 1
             {
                 pool.bytes += entry.size;
