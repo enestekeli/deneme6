@@ -8,11 +8,11 @@ Primary references:
 
 | ID | Source | Work | State |
 |---|---|---|---|
-| X01 | XMEM #507 | AES-NI texture digest and zero check; scalar fallback | partial: 930b8e3, 0fcd503, 58c3748 |
-| X02 | XMEM #355 | incremental sweep and texture creation lock reduction | partial: ce78e31 |
+| X01 | XMEM #507 | AES-NI texture digest and zero check; scalar fallback | staged: 930b8e3, 0fcd503, 58c3748, d528ab5 (AES-NI/scalar; no AVX-512 port) |
+| X02 | XMEM #355 | incremental sweep and texture creation lock reduction | staged native adaptation: ce78e31, 9c0c67f, 6c234a3 |
 | X03 | XMEM #512 | background landing with bounded backlog | staged: c2f2e58 |
-| X04 | XMEM #513 | guard lock contention, bounded claims | partial: 470c71d |
-| X05 | XMEM #550 | alias texture ownership and descriptor refresh | partial: 61fa583 |
+| X04 | XMEM #513 | guard lock contention, bounded claims | staged native applicable portion: 470c71d, 4b5af5d |
+| X05 | XMEM #550 | alias texture ownership and descriptor refresh | partial: 61fa583, cd44859, 3aab574 |
 | X06 | XMEM #557 | neutral color fallback, not integer/depth views | queued |
 | X07 | XMEM #511 | stack barrier arrays | queued |
 | X08 | XMEM #511 | batched list counters | queued |
@@ -54,3 +54,11 @@ Last checked failure: e4b717d run 47576230189. New CI and Windows runtime valida
 - VICTORY_ALIAS_PRIVATE=1: already-known placed aliases use private full-mip non-pooled allocation and are excluded from CPU-reconstructible idle eviction. View-first alias replacement and descriptor refresh still open. Do not mark #550 complete.
 
 All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits after Clippy passed; final batch CI and native testing pending. No game asset imports, shader cache changes or local gameplay tests.
+
+## XMEM P0 follow-up
+
+- d528ab5: fused zero detection with the selected AES-NI/scalar digest for partial mappings; preserve the old rule that blank partial reads do not replace the last uploaded hash. Ordinary digest and persistent texstore scalar key remain unchanged. Tests check every tail length through 129 bytes and a changed final byte for both algorithms.
+- 9c0c67f / 6c234a3: move placed-resource construction outside the lookup shard write lock, serialize creation per shard, double-check the existing entry, publish only after initialization. Added concurrent identity test. The local bounded texture sweep and worker rotation are retained rather than importing the different upstream sweep planner.
+- 4b5af5d: collect newly mapped hole candidates outside the exclusive GUARDS lock and revalidate in batches of 32. Shared initial lookup and chunked protection already present. Upstream lazy materialization outside GUARDS requires a backend not present here; no claim of a fully lock-free journal.
+- cd44859 / 3aab574: the existing private-alias opt-in also bypasses CPU hash equality and ahead uploads for recognized bindless aliases, routing through readable() and the existing GPU alias-copy path. Full view-first resource replacement with canonical and placed descriptor rebuilding remains open: this fork has no upstream records.rs implementation, and changing a referenced allocation without coordinating recording/submission and descriptor lifetime is not safe. Do not mark #550 complete.
+- Last confirmed green CI: 6c571ee, run 47578304413, all four checks passed. New follow-up requires CI and native validation. No shader cache or game files changed. No FPS claims.
