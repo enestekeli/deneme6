@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && 'full' || 'fast' }}
+  group: ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'full' && '-full' || '' }}
   cancel-in-progress: true
 
 env:
