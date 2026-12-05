@@ -1485,6 +1485,13 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
+    // Alias copies need their full mip chain. Never detach an allocation
+    // still named by a list or descriptor merely because a source target
+    // was registered later. The idle sweep can replace it after the last
+    // reference and the ordinary borrowed-resource grace period.
+    if private_alias_on() && alias_of(this).is_some() {
+        return;
+    }
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
@@ -1626,6 +1633,14 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
 pub(crate) fn private_alias_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PRIVATE").is_some_and(|v| v == "1"))
+}
+
+/// A cheap prefilter for descriptor passes: only resolve a placed view
+/// when a GPU source at its address actually exists.
+#[cfg(windows)]
+pub(crate) fn alias_candidate_at(address: u64) -> bool {
+    private_alias_on()
+        && TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address)
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -2533,6 +2548,12 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
             continue;
         }
+        // View-first alias migration: never discard bytes from a texture
+        // the GPU wrote independently. Reuse the sweep's lifetime rules.
+        let alias_idle = private_alias_on()
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, 1000, IDLE_FRAMES)
+            && alias_of(at as This).is_some();
         // AMD 2dc89da: reclaim idle placed copies whose original memory is gone.
         // Preserve the existing pressure sweep limits and ownership checks.
         let stale = idle_ms > 5_000 && stale_checks < 1024
@@ -2543,7 +2564,7 @@ pub(crate) fn let_go_idle() {
                 stale_checks += 1;
                 !crate::texture::committed(r.data().cast_const(), 1)
             };
-        let idle_here = if stale { 5_000 } else { idle_ms };
+        let idle_here = if alias_idle { 1000 } else if stale { 5_000 } else { idle_ms };
         if !crate::host::long_ago(used, idle_here, IDLE_FRAMES) {
             continue;
         }
@@ -2565,7 +2586,11 @@ pub(crate) fn let_go_idle() {
                     // Under the lock: the next use must not find the staging
                     // state of the texture let go (it says "uploaded").
                     crate::texture::unstage(at as This);
-                    r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.wanted.store(if alias_idle { 0 } else { u32::MAX }, Relaxed);
+                    if alias_idle {
+                        r.host.reduced.store(0, Relaxed);
+                        r.host.grown.store(true, Relaxed);
+                    }
                     r.host.used.store(0, Relaxed);
                     made.take()
                 } else {
@@ -2574,6 +2599,13 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if alias_idle {
+                static MIGRATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = MIGRATED.fetch_add(1, Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(n, "idle view-first alias released for private full-mip recreation");
+                }
+            }
             if stale { stale_bytes += host.bytes; }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
@@ -3251,6 +3283,13 @@ fn hand_out_resource(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            if private_alias_on() {
+                // Already-served placed slots may have been treated as
+                // CPU textures before this source appeared.
+                if let Some(bytes) = footprint(&desc).map(|f| f.size as usize) {
+                    crate::descriptor::host::remapped(resource.data() as usize, bytes);
+                }
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
