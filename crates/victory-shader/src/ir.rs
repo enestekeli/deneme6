@@ -307,16 +307,17 @@ fn unspill(
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
     for inst in list.iter() {
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
-        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+        let Ok(kept) = effects_into(inst, &fields, name, lanes, vgprs, &mut reads, &mut writes) else {
             return Vec::new();
         };
         let mut codes = Vec::new();
         let mut from = Vec::new();
-        if let Some((reads, writes)) = effects {
+        if kept {
             for &reg in &writes {
                 if let Reg::S(c) = reg {
                     codes.push(c);
@@ -333,7 +334,7 @@ fn unspill(
             // ordinary ones. (Relative writes still do.)
             let relative = name == "v_movrels_b32";
             let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+            for (k, &reg) in reads.iter().chain(&writes).enumerate() {
                 if relative && k < n_reads && matches!(reg, Reg::V(_)) {
                     continue;
                 }
@@ -1319,6 +1320,9 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
 }
 
 fn remove_trivial_phis_steps(blocks: &mut [Block], values: u32) -> usize {
+    if blocks.iter().all(|b| b.phis.is_empty()) {
+        return 0;
+    }
     fn find(replaced: &mut [Value], v: Value, steps: &mut usize) -> Value {
         let mut root = v;
         while replaced[root.0 as usize] != root {
@@ -1420,15 +1424,32 @@ fn effects(
     lanes: u8,
     vgprs: u16,
 ) -> Result<Option<Effects>, ShaderError> {
+    // Preserve per-instruction allocation lifetime for build, unlike
+    // the spill scan which consumes its scratch vectors immediately.
+    let (mut r, mut w) = (Vec::new(), Vec::new());
+    Ok(effects_into(inst, fields, name, lanes, vgprs, &mut r, &mut w)?.then_some((r, w)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effects_into(
+    inst: &Instruction,
+    fields: &Fields,
+    name: &'static str,
+    lanes: u8,
+    vgprs: u16,
+    r: &mut Vec<Reg>,
+    w: &mut Vec<Reg>,
+) -> Result<bool, ShaderError> {
+    r.clear();
+    w.clear();
     if DROPPED.contains(&name) {
-        return Ok(None);
+        return Ok(false);
     }
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,
         what: name,
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
-    let (mut r, mut w) = (Vec::new(), Vec::new());
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
         add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
@@ -1448,16 +1469,16 @@ fn effects(
                 return Err(unsupported());
             }
             for s in src {
-                regs(s, &mut r)?;
+                regs(s, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
                 // These change (or may keep) the destination's old value.
                 if name.starts_with("s_bitset")
                     || name.starts_with("s_cmov")
                     || matches!(name, "s_addk_i32" | "s_mulk_i32")
                 {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                 }
             }
             if matches!(name, "s_addc_u32" | "s_subb_u32" | "s_cmovk_i32")
@@ -1498,19 +1519,19 @@ fn effects(
             ..
         } => match name {
             "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
-                regs(data.as_ref().ok_or_else(unsupported)?, &mut w)?;
+                regs(data.as_ref().ok_or_else(unsupported)?, w)?;
             }
             "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
             _ if name.contains("_load_") || name.contains("_store_") => {
-                regs(base, &mut r)?;
-                regs(soffset, &mut r)?;
+                regs(base, r)?;
+                regs(soffset, r)?;
                 let data = data.as_ref().ok_or_else(unsupported)?;
                 regs(
                     data,
                     if name.contains("_load_") {
-                        &mut w
+                        w
                     } else {
-                        &mut r
+                        r
                     },
                 )?;
             }
@@ -1536,9 +1557,9 @@ fn effects(
             };
             for (i, s) in v.src.iter().enumerate() {
                 if i == 0 && src_indexed {
-                    indexed(s, &mut r)?;
+                    indexed(s, r)?;
                 } else {
-                    regs(s, &mut r)?;
+                    regs(s, r)?;
                 }
             }
             // GFX10 compares into EXEC write nothing else.
@@ -1546,25 +1567,25 @@ fn effects(
                 w.extend(mask(EXEC));
             } else if let Some(d) = &v.dst {
                 if dst_indexed {
-                    indexed(d, &mut w)?;
+                    indexed(d, w)?;
                 } else {
-                    regs(d, &mut w)?;
+                    regs(d, w)?;
                 }
             }
             if let Some(c) = &v.carry {
-                regs(c, &mut w)?;
+                regs(c, w)?;
             }
             match name {
                 "v_swap_b32" => {
-                    regs(&v.src[0], &mut w)?;
+                    regs(&v.src[0], w)?;
                     if let Some(d) = &v.dst {
-                        regs(d, &mut r)?;
+                        regs(d, r)?;
                     }
                 }
                 "v_swaprel_b32" => {
-                    indexed(&v.src[0], &mut w)?;
+                    indexed(&v.src[0], w)?;
                     if let Some(d) = &v.dst {
-                        indexed(d, &mut r)?;
+                        indexed(d, r)?;
                     }
                 }
                 "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
@@ -1575,9 +1596,9 @@ fn effects(
             }
         }
         Fields::Vintrp { dst, src, .. } => {
-            regs(src, &mut r)?;
+            regs(src, r)?;
             r.push(Reg::S(M0));
-            regs(dst, &mut w)?;
+            regs(dst, w)?;
         }
         Fields::Ds {
             dst,
@@ -1587,10 +1608,10 @@ fn effects(
             ..
         } => {
             for o in addr.iter().chain(data) {
-                regs(o, &mut r)?;
+                regs(o, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
             }
             if *gds
                 || name.starts_with("ds_gws")
@@ -1612,24 +1633,24 @@ fn effects(
             ..
         } => {
             if *offen || *idxen {
-                regs(addr, &mut r)?;
+                regs(addr, r)?;
             }
-            regs(rsrc, &mut r)?;
-            regs(soffset, &mut r)?;
+            regs(rsrc, r)?;
+            regs(soffset, r)?;
             if *lds {
                 r.push(Reg::S(M0));
             }
             if let Some(d) = data {
                 if name.contains("_load_") {
                     if !lds {
-                        regs(d, &mut w)?;
+                        regs(d, w)?;
                     }
                 } else if name.contains("_store_") {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                 } else if name.contains("_atomic_") {
-                    regs(d, &mut r)?;
+                    regs(d, r)?;
                     if cache.glc {
-                        regs(&atomic_result(d, name), &mut w)?;
+                        regs(&atomic_result(d, name), w)?;
                     }
                 } else {
                     return Err(unsupported());
@@ -1645,17 +1666,17 @@ fn effects(
             ..
         } => {
             for a in addr.iter().chain([rsrc]).chain(sampler) {
-                regs(a, &mut r)?;
+                regs(a, r)?;
             }
             if name.contains("_store") {
-                regs(data, &mut r)?;
+                regs(data, r)?;
             } else if name.contains("_atomic_") {
-                regs(data, &mut r)?;
+                regs(data, r)?;
                 if cache.glc {
-                    regs(&atomic_result(data, name), &mut w)?;
+                    regs(&atomic_result(data, name), w)?;
                 }
             } else {
-                regs(data, &mut w)?;
+                regs(data, w)?;
             }
         }
         Fields::Flat {
@@ -1666,15 +1687,15 @@ fn effects(
             ..
         } => {
             for o in [addr, data, saddr].into_iter().flatten() {
-                regs(o, &mut r)?;
+                regs(o, r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, w)?;
             }
         }
         Fields::Exp { src, .. } => {
             for s in src.iter().flatten() {
-                regs(s, &mut r)?;
+                regs(s, r)?;
             }
         }
     }
@@ -1687,7 +1708,7 @@ fn effects(
         seen.push(*reg);
         new
     });
-    Ok(Some((r, w)))
+    Ok(true)
 }
 
 /// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result
