@@ -1071,7 +1071,7 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// switching descriptor-visible generations. Never wait on this lock from
 /// inside a resource or descriptor lock.
 pub(crate) fn idle_submission_guard() -> Option<std::sync::MutexGuard<'static, u64>> {
-    let host = made_host()?;
+    let host = HOST.get()?.as_ref()?;
     let guard = host.submitted.try_lock().ok()?;
     let (started, finished) = submissions();
     (started == finished).then_some(guard)
