@@ -888,6 +888,21 @@ fn sweep_async() -> bool {
     })
 }
 
+fn sweep_sliced() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    sweep_async() && *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_SLICED").is_some_and(|v| v == "1"))
+}
+
+fn sweep_idle_step() {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    match NEXT.fetch_add(1, Ordering::Relaxed) % 4 {
+        0 => crate::pipeline::trim_library(),
+        1 => crate::shadow::let_go_idle(),
+        2 => crate::texture::let_go_idle(),
+        _ => crate::resource::let_go_idle(),
+    }
+}
+
 /// Wakes the background sweep thread without blocking the submitting thread.
 fn schedule_sweep_async() {
     static WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
@@ -952,6 +967,9 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
+        if sweep_sliced() && current_pressure_level() == 0 {
+            sweep_idle_step();
+        }
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1019,6 +1037,12 @@ fn sweep() {
     }
     let incremental = sweep_async() && !host_pressure;
     crate::pool::room(mem, host_pressure);
+    // XMEM #355: separate ordinary idle scans across worker wakeups.
+    // Pressure and synchronous/drained sweeps retain the full pass.
+    if sweep_sliced() && !host_pressure && current_pressure_level() == 0 {
+        sweep_idle_step();
+        return;
+    }
     if incremental {
         std::thread::yield_now();
     }
@@ -7564,7 +7588,7 @@ impl Host {
         if sweep_async() {
             let now = now_ms();
             let last = SWEPT.load(Ordering::Relaxed);
-            if now >= last + 1000
+            if now >= last + if sweep_sliced() { 250 } else { 1000 }
                 && SWEPT
                     .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
