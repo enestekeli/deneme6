@@ -275,7 +275,8 @@ unsafe impl Send for Through {}
 unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<(usize, u32), Arc<Through>>>> = Mutex::new(None);
+type AliasCopyBuffers = HashMap<(usize, u32), Arc<Through>>;
+static THROUGH: Mutex<Option<AliasCopyBuffers>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -297,18 +298,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let ready = copy_alias(list, placed, source, to_copy.clone(), &from_copy, true);
-    if ready && let Some((candidate, submitted)) = crate::resource::prepare_alias_migration(placed, &to_copy) {
-        if copy_alias(list, placed, source, candidate.clone(), &from_copy, false) {
-            // A private, unpublished SRV is fully copied and left readable
-            // before it is ever allowed to become the visible generation.
-            if let Some(barrier) = list.move_texture(&candidate, 0xc0) {
-                // SAFETY: the list holds this exact candidate allocation.
-                unsafe { list.list.ResourceBarrier(&[barrier]) };
-            }
-            list.defer_host(move || {
-                submitted.fetch_max(crate::host::submissions().0, std::sync::atomic::Ordering::Release);
-            });
+    if ready
+        && let Some((candidate, submitted)) = crate::resource::prepare_alias_migration(placed, &to_copy)
+        && copy_alias(list, placed, source, candidate.clone(), &from_copy, false)
+    {
+        // A private, unpublished SRV is fully copied and left readable
+        // before it is ever allowed to become the visible generation.
+        if let Some(barrier) = list.move_texture(&candidate, 0xc0) {
+            // SAFETY: the list holds this exact candidate allocation.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
         }
+        list.defer_host(move || {
+            submitted.fetch_max(crate::host::submissions().0, std::sync::atomic::Ordering::Release);
+        });
     }
     ready
 }
