@@ -6227,7 +6227,7 @@ impl Host {
                         ..Default::default()
                     })
                 })?;
-                tracing::info!(priority = unsafe { queue.GetDesc() }.Priority, amd, "native relay copy queue created");
+                tracing::info!(priority = queue.GetDesc().Priority, amd, "native relay copy queue created");
                 Ok(((allocator, list), queue))
             })()
         });
