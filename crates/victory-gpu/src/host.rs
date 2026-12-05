@@ -12325,9 +12325,9 @@ impl Host {
             let capture = false;
             if (overlay.is_none() || (planes.is_some() && p.composer.is_some()))
                 && !capture && format == DXGI_FORMAT_R8G8B8A8_UNORM
-                && desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+                && matches!(desc.Format.0, 27 | 28) // RGBA8 TYPELESS or UNORM, copied to typed SDK input
+                && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && desc.SampleDesc.Count == 1 && desc.MipLevels == 1 && desc.DepthOrArraySize == 1
-                && desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
             {
                 self.present_direct_generated(p, texture, state, planes.map(|(over, st, _, fmt)| (over, st, fmt)), frame);
             } else if let Some(fg) = &mut p.direct_fg {
