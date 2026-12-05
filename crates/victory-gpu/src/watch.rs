@@ -3317,6 +3317,22 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
 fn protect_claimed(g: &Guards, from: usize, to: usize) {
+    // XMEM #513: bound the direct span held by a single claim set.
+    // Alias claims remain with the run until its protection is complete.
+    static CHUNKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CHUNKED.get_or_init(|| std::env::var_os("VICTORY_WATCH_CHUNKED_PROTECT").is_some_and(|v| v == "1")) {
+        protect_claimed_run(g, from, to);
+        return;
+    }
+    let mut start = from;
+    while start < to {
+        let end = start.saturating_add(32).min(to);
+        protect_claimed_run(g, start, end);
+        start = end;
+    }
+}
+
+fn protect_claimed_run(g: &Guards, from: usize, to: usize) {
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
