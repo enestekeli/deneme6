@@ -178,6 +178,7 @@ struct Through {
     buffer: ID3D12Resource,
     written: AliasShape,
     read: AliasShape,
+    source_first: u32,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -227,6 +228,44 @@ fn alias_shape_invalidates_old_footprints() {
     assert!(saved != AliasShape::of(&D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT, ..d }));
 }
 
+/// A view-first allocation can already be named by live descriptors.
+/// Copy its held mip suffix in place, rather than replace it under those
+/// descriptors. Reduced allocations in this fork are single-layer 2D.
+fn alias_source_first(from: AliasShape, to: AliasShape, from_base: u32, to_base: u32, allow_suffix: bool) -> Option<u32> {
+    let first = to_base.checked_sub(from_base)?;
+    if first == 0 {
+        return (from.levels == to.levels).then_some(0);
+    }
+    if !allow_suffix || from.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+        || from.dimension != to.dimension || from.layers != 1 || to.layers != 1
+        || first >= u32::from(from.levels)
+        || first + u32::from(to.levels) != u32::from(from.levels)
+        || (from.width >> first.min(63)).max(1) != to.width
+        || (from.height >> first.min(31)).max(1) != to.height
+    {
+        return None;
+    }
+    Some(first)
+}
+
+#[cfg(test)]
+#[test]
+fn alias_suffix_matches_only_the_held_mips() {
+    let d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 128,
+        DepthOrArraySize: 1, MipLevels: 9, ..Default::default()
+    };
+    let from = AliasShape::of(&d);
+    let to = AliasShape::of(&D3D12_RESOURCE_DESC { Width: 64, Height: 32, MipLevels: 7, ..d });
+    assert_eq!(alias_source_first(from, to, 0, 2, true), Some(2));
+    assert_eq!(alias_source_first(from, to, 0, 2, false), None);
+    assert_eq!(alias_source_first(from, to, 0, 1, true), None);
+    assert_eq!(alias_source_first(from, from, 0, 0, true), Some(0));
+    assert_eq!(alias_source_first(to, from, 2, 0, true), None);
+    let array = AliasShape::of(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d });
+    assert_eq!(alias_source_first(array, to, 0, 2, true), None);
+}
+
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
@@ -254,20 +293,24 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(to_copy), Some(from_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
     let (written, read) = (AliasShape::of(&of_from), AliasShape::of(&of_to));
+    let Some(source_first) = alias_source_first(written, read, from_copy.base, to_copy.base, crate::resource::private_alias_on()) else {
+        return false;
+    };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        if map.get(&(placed as usize)).is_some_and(|t| t.written != written || t.read != read) {
+        if map.get(&(placed as usize)).is_some_and(|t| t.written != written || t.read != read || t.source_first != source_first) {
             // Recorded lists keep their own COM reference to the old buffer.
             map.remove(&(placed as usize));
             static STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -288,8 +331,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     };
                     u32::from(d.MipLevels) * layers
                 };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                let parts = count(&of_to);
+                if parts == 0 || parts > ALIAS_PARTS || source_first.checked_add(parts) != Some(count(&of_from)) {
                     return false;
                 }
                 let mut rows = [(); 2]
@@ -300,7 +343,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 unsafe {
                     host.device.GetCopyableFootprints(
                         &of_from,
-                        0,
+                        source_first,
                         parts,
                         0,
                         Some(rows[0].as_mut_ptr()),
@@ -352,6 +395,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     buffer,
                     written,
                     read,
+                    source_first,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -409,7 +453,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, through.source_first as usize + index), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
@@ -421,6 +465,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    if crate::resource::private_alias_on() && to_copy.grown.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some((at, _)) = crate::resource::texture_memory(placed)
+    {
+        // Publish the existing mip-change notification only when the
+        // recorded copy is actually submitted, and only after its fence.
+        let at = at as u64;
+        list.defer_host(move || {
+            if to_copy.grown.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                crate::descriptor::host::levels_changed_after(at);
+            }
+        });
+    }
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
