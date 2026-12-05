@@ -1255,6 +1255,9 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// A privately allocated replacement, never visible through host_copy
+    /// before its GPU copy completes and the old generation is quiescent.
+    alias_pending: std::sync::Mutex<Option<AliasMigration>>,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1728,6 +1731,102 @@ pub(crate) fn host_retryable(this: This) -> bool {
         && !resource(this).host.refused.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Keep speculative migration memory bounded on 12 GiB cards. A candidate
+/// is only a preparation step; never expose it to a live descriptor yet.
+#[cfg(windows)]
+static ALIAS_PENDING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+struct AliasMigration {
+    old_serial: u64,
+    copy: std::sync::Arc<HostTexture>,
+    submitted: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(windows)]
+impl Drop for AliasMigration {
+    fn drop(&mut self) {
+        ALIAS_PENDING_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// An explicit opt-in for preparing a replacement while the old allocation
+/// is still in use. Limit to read-only, non-tiled 2D aliases.
+#[cfg(windows)]
+fn alias_prepare_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    private_alias_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_ACTIVE_MIGRATION").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_alias_migration(
+    this: This,
+    old: &std::sync::Arc<HostTexture>,
+) -> Option<(std::sync::Arc<HostTexture>, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !alias_prepare_on() || !old.filled || old.tiled.is_some() || !room_lately() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension != 3 || r.desc.depth_or_array_size != 1 || r.desc.sample_count > 1
+        || crate::texture::host_wrote(this as usize)
+        || alias_of(this).is_none()
+    {
+        return None;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if !made.as_ref().is_some_and(|(current, twin)| current.serial == old.serial && twin.is_none()) {
+        return None;
+    }
+    let mut pending = r.host.alias_pending.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.as_ref().is_some_and(|p| p.old_serial != old.serial) {
+        *pending = None;
+    }
+    if pending.is_none() {
+        // Reserve no more than 4 candidates, each at most 16 MiB.
+        if footprint(&r.desc).is_none_or(|f| f.size > 16 << 20)
+            || ALIAS_PENDING_COUNT.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_err()
+        {
+            return None;
+        }
+        let clear = r.host.clear.as_ref().map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+        let Some(texture) = host_texture_as(&r.desc, r.host.state, clear, false, false) else {
+            ALIAS_PENDING_COUNT.fetch_sub(1, Relaxed);
+            return None;
+        };
+        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let copy = std::sync::Arc::new(HostTexture::new(texture, state));
+        if copy.bytes > 16 << 20 {
+            ALIAS_PENDING_COUNT.fetch_sub(1, Relaxed);
+            return None;
+        }
+        *pending = Some(AliasMigration {
+            old_serial: old.serial,
+            copy,
+            submitted: Default::default(),
+        });
+    }
+    pending.as_ref().map(|p| (p.copy.clone(), p.submitted.clone()))
+}
+
+#[cfg(any(windows, test))]
+fn alias_migration_ready(submitted: u64, started: u64, finished: u64, old_refs: usize, new_refs: usize, old_com: u32) -> bool {
+    submitted != 0 && submitted <= finished && started == finished
+        && old_refs == 1 && new_refs == 1 && old_com == 1
+}
+
+#[cfg(test)]
+#[test]
+fn alias_migration_publication_requires_copy_and_quiescence() {
+    assert!(alias_migration_ready(5, 5, 5, 1, 1, 1));
+    assert!(!alias_migration_ready(0, 5, 5, 1, 1, 1));
+    assert!(!alias_migration_ready(6, 6, 5, 1, 1, 1));
+    assert!(!alias_migration_ready(5, 6, 5, 1, 1, 1));
+    assert!(!alias_migration_ready(5, 5, 5, 2, 1, 1));
+    assert!(!alias_migration_ready(5, 5, 5, 1, 2, 1));
+    assert!(!alias_migration_ready(5, 5, 5, 1, 1, 2));
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
@@ -1738,6 +1837,42 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // A staged candidate was copied alongside the live generation. Only
+    // publish after the recorded commands, descriptors and borrowed-resource
+    // grace period no longer name the old generation. A failed or abandoned
+    // copy is never visible. The opt-in is intentionally conservative.
+    if make && alias_prepare_on() {
+        let mut pending = r.host.alias_pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pending.as_ref() {
+            let valid = made.as_ref().is_some_and(|(old, twin)| old.serial == p.old_serial && twin.is_none())
+                && alias_of(this).is_some() && !crate::texture::host_wrote(this as usize);
+            if !valid {
+                *pending = None;
+            } else if crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
+                && let Some((old, _)) = made.as_ref()
+                && crate::host::with_idle_submission(|| {
+                    let (started, finished) = crate::host::submissions();
+                    alias_migration_ready(
+                        p.submitted.load(std::sync::atomic::Ordering::Acquire), started, finished,
+                        std::sync::Arc::strong_count(old), std::sync::Arc::strong_count(&p.copy),
+                        crate::host::references(&old.texture),
+                    )
+                }).unwrap_or(false)
+                && let Some(p) = pending.take()
+            {
+                crate::texture::unstage(this);
+                r.host.wanted.store(0, Relaxed);
+                r.host.reduced.store(0, Relaxed);
+                r.host.grown.store(false, Relaxed);
+                r.host.refused.store(false, Relaxed);
+                KINDS[6].fetch_add(1, Relaxed);
+                if let Some(old) = made.replace((p.copy.clone(), None)) {
+                    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+                }
+                crate::descriptor::texture_made(this as usize);
+            }
+        }
+    }
     // View-first alias: proactively upgrade when it is safe to do so,
     // even if the periodic sweep has not run. No live slot or recorded
     // list may still refer to the old copy. Keep it until allocation
@@ -3329,6 +3464,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            alias_pending: std::sync::Mutex::new(None),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
