@@ -3330,6 +3330,7 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    address_copies: Option<(usize, usize)>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3389,6 +3390,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.address_copies = None;
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -9245,6 +9247,24 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+    }
+
+    /// The memory module's copy table is append-only. Batch the directory
+    /// and its new suffix under one deferred lock, invalidating on writes.
+    pub(crate) fn refresh_address_copies(&self, directory: &std::sync::Arc<crate::shadow::Shadow>,
+        copies: &[std::sync::Arc<crate::shadow::Shadow>]) {
+        let mut d = self.deferred();
+        let id = std::sync::Arc::as_ptr(directory) as usize;
+        let first = d.address_copies.filter(|(old, n)| *old == id && *n <= copies.len()).map(|(_, n)| n);
+        let mut refresh = |shadow: &std::sync::Arc<crate::shadow::Shadow>| {
+            let (start, len) = shadow.span();
+            let (address, len) = (start as usize, len as usize);
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if d.refreshed.insert(key) { d.copies.push(Step::Refresh(shadow.clone(), address, len)); }
+        };
+        if first.is_none() { refresh(directory); }
+        for shadow in &copies[first.unwrap_or(0)..] { refresh(shadow); }
+        d.address_copies = Some((id, copies.len()));
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
