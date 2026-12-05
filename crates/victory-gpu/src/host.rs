@@ -4605,6 +4605,8 @@ fn land() {
 /// at the next call that settles, and a title thread that polls such a
 /// value while the submitting thread waits for that thread would never
 /// see it.
+static LATE_HELPER_READY: AtomicBool = AtomicBool::new(false);
+
 fn late_helper() {
     relay_priority();
     crate::cores::keep_on_fast_cores("victory-late-wait");
@@ -4616,6 +4618,7 @@ fn late_helper() {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
+    LATE_HELPER_READY.store(true, Ordering::Release);
     loop {
         let target = {
             let mut line = line();
@@ -7069,6 +7072,22 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        // XMEM #512: recycle fence-completed lists on the existing helper.
+        // Never defer under pressure, or without a live helper. The queue
+        // remains bounded in both flight groups and detached list count.
+        static ASIDE: OnceLock<bool> = OnceLock::new();
+        if !tight && LATE_HELPER_READY.load(Ordering::Acquire)
+            && *ASIDE.get_or_init(|| std::env::var_os("VICTORY_LAND_ASIDE").is_some_and(|v| v == "1"))
+        {
+            let mut l = line();
+            let count = l.landed.iter().map(|(lists, _)| lists.len()).sum::<usize>();
+            if l.landed.len() <= 8 && count <= 128 {
+                l.poke = true;
+                drop(l);
+                LINE_MOVED.notify_one();
+                return;
+            }
+        }
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
     }
