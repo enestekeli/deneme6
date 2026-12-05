@@ -8,11 +8,11 @@ Primary references:
 
 | ID | Source | Work | State |
 |---|---|---|---|
-| X01 | XMEM #507 | AES-NI texture digest and zero check; scalar fallback | queued |
-| X02 | XMEM #355 | incremental sweep and texture creation lock reduction | queued |
-| X03 | XMEM #512 | background landing with bounded backlog | queued |
-| X04 | XMEM #513 | guard lock contention, bounded claims | queued |
-| X05 | XMEM #550 | alias texture ownership and descriptor refresh | queued |
+| X01 | XMEM #507 | AES-NI texture digest and zero check; scalar fallback | partial: 930b8e3, 0fcd503, 58c3748 |
+| X02 | XMEM #355 | incremental sweep and texture creation lock reduction | partial: ce78e31 |
+| X03 | XMEM #512 | background landing with bounded backlog | staged: c2f2e58 |
+| X04 | XMEM #513 | guard lock contention, bounded claims | partial: 470c71d |
+| X05 | XMEM #550 | alias texture ownership and descriptor refresh | partial: 61fa583 |
 | X06 | XMEM #557 | neutral color fallback, not integer/depth views | queued |
 | X07 | XMEM #511 | stack barrier arrays | queued |
 | X08 | XMEM #511 | batched list counters | queued |
@@ -44,3 +44,13 @@ Order: CI recovery; CPU preparation; memory and retirement; rendering correctnes
 CI recovery: f82e890 and 49c54b6 extract pure range arithmetic/test helpers from host.rs, preserving the policy limit. 3d96905 checks individual descriptor entries rather than global table size in parallel tests. No tests disabled. BC7 legacy A/B switch VICTORY_BCPACK_OLD_BC7=1; default corrected. The local DirectStorage implementation has no LARP dstorage/store.rs; persistent decoded-byte cache behavior must be checked before assuming cache compatibility. Do not delete shader caches. Opus scratch is connection-owned, limited by existing decoder frame/channel bounds.
 
 Last checked failure: e4b717d run 47576230189. New CI and Windows runtime validation pending. Only source files changed; no imported game data, no local benchmarks. No Linux-only residency backend or NVIDIA-specific features ported blindly.
+
+## XMEM P0 first implementation batch
+
+- VICTORY_TEXTURE_AESNI=1: runtime AES feature check with scalar fallback; in-memory digest only. Persistent texstore keys explicitly use the original scalar algorithm. No AVX-512 requirement. Fused zero scan not ported: this fork's texture flow differs. Added boundary/changed-byte test.
+- VICTORY_WATCH_CHUNKED_PROTECT=1: release direct protection claims after each 32-block run; alias coverage stays within each run. Shared hole lookup already present. Upstream lazy-page materialization path differs; active journal locking remains.
+- VICTORY_LAND_ASIDE=1: existing late helper recycles fence-completed lists; synchronous fallback when shared memory is tight, helper not ready, or backlog exceeds 8 groups/128 detached lists. These are admission thresholds, not an absolute cap on all in-flight GPU allocations.
+- VICTORY_SWEEP_SLICED=1: on existing background sweep worker, rotate four idle scans at 250 ms wake intervals; full pressure maintenance remains once per second, with full scans under pressure. Synchronous path unchanged. Existing local texture scan already bounded under pressure. Upstream texture creation outside table lock not ported.
+- VICTORY_ALIAS_PRIVATE=1: already-known placed aliases use private full-mip non-pooled allocation and are excluded from CPU-reconstructible idle eviction. View-first alias replacement and descriptor refresh still open. Do not mark #550 complete.
+
+All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits after Clippy passed; final batch CI and native testing pending. No game asset imports, shader cache changes or local gameplay tests.
