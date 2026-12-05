@@ -404,6 +404,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
+    let first = if crate::resource::private_alias_on() {
+        // Do not let a title-object cache hit skip the first copy into a
+        // different allocation, or a copy from a newly replaced source.
+        first | list.first_alias_generation(to_copy.serial, from_copy.serial)
+    } else {
+        first
+    };
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
