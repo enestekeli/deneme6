@@ -3493,8 +3493,12 @@ fn placed_shards() -> &'static [std::sync::RwLock<std::collections::HashMap<(u64
 #[cfg(windows)]
 #[inline]
 fn placed_shard(address: u64) -> &'static std::sync::RwLock<std::collections::HashMap<(u64, [u32; 14]), usize>> {
-    let idx = ((address >> 12) ^ (address >> 24)) as usize & (PLACED_SHARDS - 1);
-    &placed_shards()[idx]
+    &placed_shards()[placed_shard_index(address)]
+}
+
+#[cfg(windows)]
+fn placed_shard_index(address: u64) -> usize {
+    ((address >> 12) ^ (address >> 24)) as usize & (PLACED_SHARDS - 1)
 }
 
 /// The placed textures asked for with filler words set, as asked
@@ -3676,8 +3680,13 @@ fn lookup_placed_texture(address: u64, desc: &[u32; 14]) -> Option<This> {
     if let Some(&r) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
         return Some(r as This);
     }
-    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&r) = map.get(&(address, *desc)) {
+    // XMEM #355: serialize makers of this shard, not readers of its map.
+    // Creation registers the resource and can allocate a host texture.
+    // Do not hold the map lock across that work.
+    static MAKING: [std::sync::Mutex<()>; PLACED_SHARDS] =
+        [const { std::sync::Mutex::new(()) }; PLACED_SHARDS];
+    let _making = MAKING[placed_shard_index(address)].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&r) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&(address, *desc)) {
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3698,12 +3707,13 @@ fn lookup_placed_texture(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    // Publish only the fully initialized permanent registry object.
+    shard.write().unwrap_or_else(|e| e.into_inner()).insert((address, *desc), out as usize);
     Some(out)
 }
 
