@@ -294,6 +294,11 @@ fn unspill(
             _ => None,
         }
     }
+    // XMEM #547: no lane parking instructions means no scalar spill
+    // recovery is possible. Avoid allocating the per-instruction tables.
+    if !list.iter().any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32"))) {
+        return Vec::new();
+    }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
     let mut stores = [false; 256];
