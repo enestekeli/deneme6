@@ -5384,6 +5384,18 @@ fn readback_span_checks_padding_and_overflow() {
     assert_eq!(readback_span(256, usize::MAX), None);
 }
 
+/// The compare result offset is a u32 word index, not a byte index.
+fn compare_fits(at: u32, pieces: u32, bytes: u64) -> bool {
+    at.checked_add(pieces).is_some_and(|end| u64::from(end) * 4 <= bytes)
+}
+
+#[test]
+fn compare_result_capacity_never_wraps_word_offsets() {
+    assert!(compare_fits(10, 6, 64));
+    assert!(!compare_fits(10, 7, 64));
+    assert!(!compare_fits(u32::MAX, 1, u64::MAX));
+}
+
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
@@ -5944,8 +5956,9 @@ impl Host {
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
+        let declared_ids: std::collections::HashSet<_> = declared.iter().map(|(s, _)| Arc::as_ptr(s)).collect();
         let looked: Vec<crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
+            picked.looked.iter().filter(|l| !declared_ids.contains(&Arc::as_ptr(&l.0))).cloned().collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_QUEUE_ORDER, &QUEUE_ORDER));
@@ -5970,6 +5983,7 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut dirty_ids: std::collections::HashSet<_> = dirty.iter().map(|(s, _)| Arc::as_ptr(s)).collect();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
@@ -5977,7 +5991,7 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                if dirty_ids.insert(Arc::as_ptr(shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
             }
@@ -6017,6 +6031,7 @@ impl Host {
     ) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake { declared, looked, sent_as, dirty, whole, own } = take;
+        let whole_ids: std::collections::HashSet<_> = whole.iter().map(Arc::as_ptr).collect();
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut up = None;
@@ -6043,7 +6058,7 @@ impl Host {
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
                     let mut sent = Vec::new();
-                    let mut transitioned = Vec::new();
+                    let mut transitioned = std::collections::HashSet::new();
                     if let Some(own) = &own {
                         // With `upq`: the submission's own memory (the PC's)
                         // comes whole into a buffer of ours in the card's on
@@ -6093,8 +6108,7 @@ impl Host {
                         // it: codec-d/cool_fox 641835a4.)
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
-                                transitioned.push(raw);
+                            if transitioned.insert(raw) {
                                 sent.push(transition(
                                     &shadow.buffer,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -6119,7 +6133,7 @@ impl Host {
                             list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                             list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                             let joins = rehash_runs() || own.is_some();
-                            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            let runs: Vec<crate::shadow::CardSpan> = if whole_ids.contains(&Arc::as_ptr(shadow)) {
                                 vec![shadow.card_run(0, usize::MAX)]
                             } else {
                                 let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
@@ -6188,7 +6202,7 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let compared = twin && compare_fits(at, span.pieces, work.differs.2);
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -6206,7 +6220,7 @@ impl Host {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
+                && compare_fits(at, span.pieces, work.differs.2)
             {
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
