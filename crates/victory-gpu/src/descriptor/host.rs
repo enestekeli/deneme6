@@ -445,6 +445,21 @@ pub(crate) fn levels_changed_after(start: u64) {
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Fan out ready notifications to every registered view heap. The global
+/// queue is only a producer inbox, not the first heap's private work list.
+fn distribute_reshown() {
+    let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    if starts.is_empty() {
+        return;
+    }
+    let mut heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps.retain(|weak| {
+        let Some(spans) = weak.upgrade() else { return false };
+        spans.lock().unwrap_or_else(|e| e.into_inner()).queue_reshown(&starts);
+        true
+    });
+}
+
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
 /// has run ([`HostHeap::texture_slot_flip`]).
@@ -811,6 +826,8 @@ pub(crate) struct Spans {
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
     by_slot: std::collections::HashMap<u32, u64>,
+    /// Ready mip/alias refreshes for this heap, not consumed by another heap.
+    reshow: std::collections::BTreeSet<u64>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
     first: std::collections::HashMap<u32, (u32, u64)>,
@@ -849,6 +866,10 @@ pub(crate) enum Rule {
 const HEAD: u64 = 4096;
 
 impl Spans {
+    fn queue_reshown(&mut self, starts: &[u64]) {
+        self.reshow.extend(starts.iter().copied().filter(|start| self.by_start.contains_key(start)));
+    }
+
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
     fn bytes(&mut self, desc: &[u32; 14]) -> Option<u64> {
@@ -2661,8 +2682,6 @@ impl HostHeap {
     /// from, so that it shows the texture from that level ([`make`]). Only
     /// slots that are made; a slot draws read through a table is made by
     /// its draw. Returns how many it made.
-    /// shortcut: the starts are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
     /// Levels on demand (`crate::tiles`): the card has room, so the slots
     /// of up to [`Self::WAITING_A_PASS`] placed textures whose upload left
     /// a held level without tiles at least a second ago
@@ -2735,14 +2754,16 @@ impl HostHeap {
                 });
             }
         }
-        let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+        distribute_reshown();
+        let (starts, mut slots): (_, Vec<u32>) = {
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let starts = std::mem::take(&mut placed.reshow);
+            let slots = starts.iter().flat_map(|&start| placed.slots_at(start)).collect();
+            (starts, slots)
+        };
         if starts.is_empty() {
             return 0;
         }
-        let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
-        };
         slots.sort_unstable();
         slots.dedup();
         let mut remade = 0;
@@ -7317,6 +7338,21 @@ mod tests {
         spans.forget(4);
         spans.forget(7);
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
+    }
+
+    #[test]
+    fn alias_refresh_notifications_survive_independent_heap_passes() {
+        let mut first = Spans::default();
+        let mut second = Spans::default();
+        let start = 0x7fee_1000_0000;
+        first.note(1, start, start + 4096, true);
+        second.note(2, start, start + 4096, true);
+        first.queue_reshown(&[start, start, start + 8192]);
+        second.queue_reshown(&[start, start]);
+        assert_eq!(std::mem::take(&mut first.reshow).into_iter().collect::<Vec<_>>(), [start]);
+        assert_eq!(first.slots_at(start), [1]);
+        assert_eq!(std::mem::take(&mut second.reshow).into_iter().collect::<Vec<_>>(), [start]);
+        assert_eq!(second.slots_at(start), [2]);
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
