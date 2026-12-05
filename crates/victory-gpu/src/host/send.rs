@@ -215,9 +215,12 @@ pub(super) fn give_back(mut memory: Memory) {
     memory.idle_since = crate::host::now_ms();
     // Do not refill the spare pool while a critical trim is in effect.
     // Live in-flight buffers still retire normally; only spare memory goes.
-    let limit = return_limit(kept(), crate::residency::critical_commit());
+    let normal = kept();
     let dropped = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        // Sample after taking the same lock as trim: a returned buffer
+        // must not undo a completed critical trim using an older budget.
+        let limit = return_limit(normal, crate::residency::critical_commit());
         spare.push(memory);
         trim_to(&mut spare, limit, |m| m.size)
     };
@@ -225,13 +228,12 @@ pub(super) fn give_back(mut memory: Memory) {
 }
 
 pub(super) fn trim() {
-    let critical = crate::residency::critical_commit();
     // Under moderate host pressure, retain warm upload buffers to avoid
     // per-frame allocation, but never exceed the configured pool ceiling.
     let limit = kept().min(128 << 20);
     let dropped = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if critical {
+        if crate::residency::critical_commit() {
             std::mem::take(&mut *spare)
         } else {
             trim_to(&mut spare, limit, |m| m.size)
