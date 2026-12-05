@@ -1070,9 +1070,13 @@ impl Direct {
             scene: None, output: None, next_id: 0, last_frame: None, blocked: false })
     }
 
-    pub(crate) fn skipped(&mut self) {
+    fn reset_history(&mut self) {
         self.last_frame = None;
         ACTIVE.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn skipped(&mut self) {
+        self.reset_history();
         let _ = take_inputs();
     }
 
@@ -1139,16 +1143,17 @@ impl Direct {
         -> Option<ID3D12Resource>
     {
         use windows::Win32::Graphics::Direct3D12::*;
+        ACTIVE.store(false, Ordering::Relaxed);
         if self.blocked { self.skipped(); return None; }
         let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
-            self.skipped(); return None;
+            self.reset_history(); return None;
         };
         let pose = if self.ml {
-            let Some(pose) = input.pose else { self.skipped(); return None; };
+            let Some(pose) = input.pose else { self.reset_history(); return None; };
             pose
         } else { camera::Pose::LEGACY };
         let key = (display, input.frame.render, input.frame.flags & MOTION_DEPTH_FLAGS);
-        if self.key != Some(key) && !self.renew(device, key) { self.blocked = true; self.skipped(); return None; }
+        if self.key != Some(key) && !self.renew(device, key) { self.blocked = true; self.reset_history(); return None; }
         let g = self.context.as_ref()?;
         let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
         let id = self.next_id;
