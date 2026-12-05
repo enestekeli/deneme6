@@ -5920,8 +5920,10 @@ fn readable_checked(list: &HostList, kind: ResourceType, view: &View) -> bool {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let source = crate::resource::alias_of(*resource as This);
-            let aliased = source.is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let source = crate::resource::retained_alias_source(*resource as This);
+            let aliased = source.as_ref().is_some_and(|source| {
+                crate::texture::alias(list, *resource as This, source.resource())
+            });
             // On the private-alias path a refused GPU copy must not
             // overwrite a GPU-authored image with unrelated title bytes.
             let gpu_only = crate::resource::private_alias_on() && source.is_some();
