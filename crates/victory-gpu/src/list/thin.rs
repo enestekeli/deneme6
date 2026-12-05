@@ -313,6 +313,7 @@ impl Recording {
         // One permit per nonempty scheduled run, not one per 1024-word
         // chunk. Keep accounting through subsequent chunks of this run.
         let mut permit = None;
+        let mut stats = [0u64; 3];
         loop {
             // A scheduled recording has a single translating worker. Check for
             // work before acquiring a pressure permit, and reuse the existing
@@ -324,7 +325,7 @@ impl Recording {
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
-                    return;
+                    break;
                 };
                 (chunk, inner.back)
             };
@@ -342,9 +343,12 @@ impl Recording {
                 back
             } as This;
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            let (calls, closed) = {
+                let _counts = super::CountBatch::begin();
+                translate(back, &chunk, || self.abandoned.load(Acquire))
+            };
+            stats[0] += calls;
+            stats[1] += began.elapsed().as_micros() as u64;
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -354,8 +358,13 @@ impl Recording {
                 self.moved.notify_all();
                 drop(inner);
                 give_back(kept);
-                STATS[2].fetch_add(1, Relaxed);
+                stats[2] += 1;
                 crate::queue::line_moved();
+            }
+        }
+        for (dst, n) in STATS.iter().zip(stats) {
+            if n != 0 {
+                dst.fetch_add(n, Relaxed);
             }
         }
     }
