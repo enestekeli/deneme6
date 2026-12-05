@@ -246,6 +246,8 @@ struct Api {
     dispatch: CallFn,
     legacy_providers: Option<Providers>,
     ml_providers: Option<Providers>,
+    legacy_generator: Option<u64>,
+    ml_generator: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -255,7 +257,7 @@ struct Providers {
 }
 
 static API: OnceLock<Api> = OnceLock::new();
-// Selected native provider pair, not the user's requested version.
+// Selected native generator (direct) or generator/proxy pair, not the requested version.
 static SELECTED_VERSION: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -356,25 +358,27 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
     let query = unsafe { std::mem::transmute::<*const c_void, CallFn>(find(c"ffxQuery")?) };
     // Retain the analytical pair even when ML is selected, so a clean
     // ML proxy refusal can fall back without loading the DLL a second time.
-    let legacy_providers = find_provider(query, CREATE, null_mut(), b"3.")
-        .zip(find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."))
-        .map(|(generator, swapchain)| Providers { generator, swapchain });
-    let ml_providers = if ml {
-        let device = crate::host::host().map(|h| h.device.as_raw()).unwrap_or(null_mut());
-        if device.is_null() { None } else {
-            find_provider(query, CREATE, device, b"4.0.2")
-                .zip(find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0"))
-                .map(|(generator, swapchain)| Providers { generator, swapchain })
-        }
-    } else { None };
-    let selected = if ml_providers.is_some() { 4 } else if legacy_providers.is_some() {
-        if ml {
-            tracing::warn!("native ML generator/proxy pair unavailable; selecting analytical FG3");
-        }
-        3
-    } else {
-        return Err("no compatible native frame-generation provider pair".into());
+    let direct = direct_requested();
+    let legacy_generator = find_provider(query, CREATE, null_mut(), b"3.");
+    let legacy_providers = if direct { None } else {
+        legacy_generator.zip(find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."))
+            .map(|(generator, swapchain)| Providers { generator, swapchain })
     };
+    let device = if ml {
+        crate::host::host().map(|h| h.device.as_raw()).unwrap_or(null_mut())
+    } else { null_mut() };
+    let ml_generator = if device.is_null() { None } else {
+        find_provider(query, CREATE, device, b"4.0.2")
+    };
+    let ml_providers = if direct || device.is_null() { None } else {
+        ml_generator.zip(find_provider(query, SWAPCHAIN_CREATE, device, b"4.0.0"))
+            .map(|(generator, swapchain)| Providers { generator, swapchain })
+    };
+    let selected = select_version(direct, legacy_generator, ml_generator, legacy_providers, ml_providers)
+        .ok_or_else(|| "no compatible native frame-generation provider for requested presentation path".to_string())?;
+    if ml && selected == 3 {
+        tracing::warn!(direct, "native ML provider unavailable; selecting analytical FG3");
+    }
     // SAFETY: the API's exports, with their signatures.
     let api = unsafe {
         Api {
@@ -385,12 +389,23 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
             legacy_providers,
             ml_providers,
+            legacy_generator,
+            ml_generator,
         }
     };
     API.set(api).map_err(|_| "frame-generation API already initialized".to_string())?;
     SELECTED_VERSION.store(selected, Ordering::Release);
-    tracing::info!(requested_ml = ml, selected, "FidelityFX native frame-generation provider");
+    tracing::info!(requested_ml = ml, direct, selected, "FidelityFX native frame-generation provider");
     Ok(path.display().to_string())
+}
+
+fn select_version(direct: bool, legacy: Option<u64>, ml: Option<u64>, legacy_pair: Option<Providers>, ml_pair: Option<Providers>) -> Option<u32> {
+    let (has_legacy, has_ml) = if direct {
+        (legacy.is_some(), ml.is_some())
+    } else {
+        (legacy_pair.is_some(), ml_pair.is_some())
+    };
+    if has_ml { Some(4) } else if has_legacy { Some(3) } else { None }
 }
 
 fn api() -> Option<&'static Api> {
@@ -1063,9 +1078,9 @@ impl Direct {
     pub(crate) fn new() -> Option<Self> {
         if !direct_requested() { return None; }
         let api = api()?;
-        let ml = loaded_version() == 4 && api.ml_providers.is_some();
-        let provider = if ml { api.ml_providers? } else { api.legacy_providers? };
-        Some(Self { api, context: None, provider: provider.generator, ml, key: None,
+        let ml = loaded_version() == 4;
+        let provider = if ml { api.ml_generator? } else { api.legacy_generator? };
+        Some(Self { api, context: None, provider, ml, key: None,
             scene: None, output: None, next_id: 0, last_frame: None, blocked: false })
     }
 
@@ -1235,6 +1250,16 @@ fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barrier
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_provider_selection_does_not_require_a_proxy() {
+        let pair = Providers { generator: 1, swapchain: 2 };
+        assert_eq!(select_version(true, Some(1), None, None, None), Some(3));
+        assert_eq!(select_version(true, Some(1), Some(3), None, None), Some(4));
+        assert_eq!(select_version(false, Some(1), Some(3), None, None), None);
+        assert_eq!(select_version(false, Some(1), Some(3), Some(pair), None), Some(3));
+        assert_eq!(select_version(true, None, None, None, None), None);
+    }
 
     #[test]
     fn without_the_dll_frame_generation_stays_off() {
