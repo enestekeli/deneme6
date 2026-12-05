@@ -525,8 +525,34 @@ impl MirrorSlot {
 }
 static JOURNAL_MIRROR: [MirrorSlot; MIRROR_SLOTS] = [const { MirrorSlot::new() }; MIRROR_SLOTS];
 static MIRROR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIRROR_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIRROR_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn idle_snapshot(first: u64, kept: bool, last: u64) -> bool {
+    first & 1 == 0 && first == last && !kept
+}
+
+/// Like the shared-lock idle check in PORT_JOURNAL, but no lock on a
+/// stable epoch with no standing asking. Concurrent changes fall back.
+fn journal_idle_atomic() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !journal_mirror_on() { return false; }
+    let first = MIRROR_SEQ.load(SeqCst);
+    let kept = MIRROR_KEPT.load(SeqCst);
+    idle_snapshot(first, kept, MIRROR_SEQ.load(SeqCst))
+        && !MIRROR_BROKEN.load(SeqCst)
+}
+
+#[cfg(test)]
+#[test]
+fn journal_idle_snapshot_rejects_live_or_changing_asking() {
+    assert!(idle_snapshot(2, false, 2));
+    assert!(!idle_snapshot(2, true, 2));
+    assert!(!idle_snapshot(3, false, 3));
+    assert!(!idle_snapshot(2, false, 4));
+}
 fn journal_mirror_on() -> bool {
-    if cfg!(test) { return false; }
+    if cfg!(test) || MIRROR_BROKEN.load(std::sync::atomic::Ordering::SeqCst) { return false; }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| (std::env::var_os("VICTORY_JOURNAL_MIRROR").is_some_and(|v| v == "1")
         || std::env::var_os("VICTORY_LOCK_FREE_WATCH").is_some_and(|v| v == "1"))
@@ -557,7 +583,16 @@ impl std::ops::DerefMut for JournalMut {
 }
 impl Drop for JournalMut {
     fn drop(&mut self) {
-        if self.1 { MIRROR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        if self.1 {
+            use std::sync::atomic::Ordering::SeqCst;
+            // Publish only after the authoritative transaction. A panic
+            // can interrupt note_mirrored between the note and its mirror.
+            if std::thread::panicking() {
+                MIRROR_BROKEN.store(true, SeqCst);
+            }
+            MIRROR_KEPT.store(self.0.kept, SeqCst);
+            MIRROR_SEQ.fetch_add(1, SeqCst);
+        }
     }
 }
 fn mirror_clean(start: usize, end: usize, first: usize, taken: &[u64], ranged: u64) -> Option<bool> {
@@ -570,7 +605,7 @@ fn mirror_clean(start: usize, end: usize, first: usize, taken: &[u64], ranged: u
         let write = mirror_slot(first + i).get(first + i)?;
         if write > at.max(ranged) { clean = false; break; }
     }
-    (published(start, end) && MIRROR_SEQ.load(SeqCst) == seq).then_some(clean)
+    (published(start, end) && MIRROR_SEQ.load(SeqCst) == seq && !MIRROR_BROKEN.load(SeqCst)).then_some(clean)
 }
 #[cfg(test)]
 #[test]
@@ -1484,6 +1519,9 @@ impl Drop for TestAskOnceRelease {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len == 0 || journal_idle_atomic() {
+        return;
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1685,6 +1723,7 @@ pub(crate) fn nothing_new_min(start: usize, end: usize, min_taken: u64) -> bool 
             && (first..last).all(|page| mirror_slot(page).get(page).is_some_and(|write| write <= min_taken))
             && published(start, end)
             && MIRROR_SEQ.load(SeqCst) == seq
+            && !MIRROR_BROKEN.load(SeqCst)
         {
             return true;
         }
