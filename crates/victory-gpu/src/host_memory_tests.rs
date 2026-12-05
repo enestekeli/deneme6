@@ -135,3 +135,16 @@ fn warp_adapter_accepts_only_software() {
         desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
     );
 }
+
+#[test]
+fn alias_generation_changes_require_a_new_copy() {
+    let mut deferred = Deferred::default();
+    assert!(deferred.first_alias_generation(1, 10));
+    assert!(!deferred.first_alias_generation(1, 10));
+    assert!(deferred.first_alias_generation(1, 11));
+    assert!(deferred.first_alias_generation(1, 10));
+    assert!(deferred.first_alias_generation(2, 10));
+    assert!(!deferred.first_alias_generation(2, 10));
+    let mut reset = Deferred::default();
+    assert!(reset.first_alias_generation(2, 10));
+}
