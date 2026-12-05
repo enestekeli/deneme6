@@ -912,7 +912,9 @@ fn schedule_sweep_async() {
                     }
                     *due = false;
                     drop(due);
-                    let _ = std::panic::catch_unwind(sweep);
+                    if std::panic::catch_unwind(sweep).is_err() {
+                        fail(format_args!("background resource sweep panicked; resource ownership may be incomplete"));
+                    }
                 }
             }) {
             Ok(_) => true,
@@ -1235,7 +1237,9 @@ fn bury(finished: u64) {
                             .unwrap_or_else(|e| e.into_inner()).0;
                     }
                 };
-                let _ = std::panic::catch_unwind(|| bury_now(target));
+                if std::panic::catch_unwind(|| bury_now(target)).is_err() {
+                    fail(format_args!("GPU retirement worker panicked at fence {target}"));
+                }
                 done_up_to = target;
             }
         }) {
@@ -11521,7 +11525,7 @@ fn hand_aside_present(worker: &Mutex<crate::submit_handoff::Handoff<AsidePresent
 
 fn finish_present(p: &mut Presenter, generated: bool, frame: u64) -> bool {
     let mut showing = crate::timeline::span("the host's Present");
-    let vsync = vsync_asked().unwrap_or(generated && !p.tearing);
+    let vsync = vsync_asked().unwrap_or((generated || p.direct_fg.is_some()) && !p.tearing);
     // SAFETY: the presenter exclusively owns the swap chain; its copy is
     // already on the drawing queue.
     let mut status = unsafe {
@@ -12312,19 +12316,20 @@ impl Host {
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // The experimental direct path uses the ordinary swap chain and
-        // generates/presents before the normal real frame. Keep diagnostics
-        // captures, two-plane UI and non-RGBA8 sources on the real-only path.
+        // generates/presents before the normal real frame. Keep diagnostic
+        // captures and unsupported source formats on the real-only path.
         if p.direct_fg.is_some() {
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
             let capture = false;
-            if overlay.is_none() && !capture && format == DXGI_FORMAT_R8G8B8A8_UNORM
+            if (overlay.is_none() || (planes.is_some() && p.composer.is_some()))
+                && !capture && format == DXGI_FORMAT_R8G8B8A8_UNORM
                 && desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                 && desc.SampleDesc.Count == 1 && desc.MipLevels == 1 && desc.DepthOrArraySize == 1
                 && desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
             {
-                self.present_direct_generated(p, texture, state, frame);
+                self.present_direct_generated(p, texture, state, planes.map(|(over, st, _, fmt)| (over, st, fmt)), frame);
             } else if let Some(fg) = &mut p.direct_fg {
                 fg.skipped();
             }
@@ -12550,7 +12555,8 @@ impl Host {
     /// Initial Windows direct FG route: one synchronously retired list,
     /// one generated Present, then the existing real-frame path. No
     /// synthetic presents are added to the native frame meter.
-    fn present_direct_generated(&self, p: &mut Presenter, scene: &ID3D12Resource, state: D3D12_RESOURCE_STATES, frame: u64) {
+    fn present_direct_generated(&self, p: &mut Presenter, scene: &ID3D12Resource, state: D3D12_RESOURCE_STATES,
+        overlay: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT)>, frame: u64) {
         let Some(fg) = p.direct_fg.as_mut() else { return; };
         // Settle before any SDK context can be renewed or resources reused.
         settle_now(WHY_SYNC);
@@ -12558,19 +12564,42 @@ impl Host {
         let Ok(back) = back else { fg.skipped(); return; };
         p.copy.reset();
         let output = fg.record(&self.device, &p.copy, scene, state, [p.width, p.height], frame);
+        let mut ready = output.is_some();
         if let Some(output) = &output {
-            // SAFETY: exact RGBA8 sizes; the standalone SDK dispatch
-            // returned the output to ALL_SHADER_RESOURCE.
+            // SDK returns its output to ALL_SHADER_RESOURCE. Composite the
+            // unchanged current UI over the generated base, never interpolate
+            // the UI plane itself. The synchronous list protects slot 0.
             unsafe {
-                p.copy.list.ResourceBarrier(&[
-                    transition(output, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                p.copy.list.CopyResource(&back, output);
-                p.copy.list.ResourceBarrier(&[
-                    transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
-                    transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
-                ]);
+                if let Some((over, over_state, over_fmt)) = overlay {
+                    let mut pre = vec![transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)];
+                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                    }
+                    p.copy.list.ResourceBarrier(&pre);
+                    let result = p.composer.as_mut().expect("overlay composer available").record(
+                        self, 0, &p.copy.list, [(output, DXGI_FORMAT_R8G8B8A8_UNORM), (over, over_fmt)],
+                        &back, (p.width, p.height));
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "direct FG overlay composition failed; skipping generated present");
+                        ready = false;
+                    }
+                    let mut post = vec![transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)];
+                    if over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        post.push(transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
+                    }
+                    p.copy.list.ResourceBarrier(&post);
+                    p.copy.keep(over);
+                } else {
+                    p.copy.list.ResourceBarrier(&[
+                        transition(output, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    p.copy.list.CopyResource(&back, output);
+                    p.copy.list.ResourceBarrier(&[
+                        transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+                        transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                    ]);
+                }
             }
             p.copy.keep(output);
             p.copy.keep(&back);
@@ -12579,7 +12608,7 @@ impl Host {
         // the list and wait before changing or releasing the context.
         p.copy.close();
         self.execute(&[&p.copy]);
-        if output.is_some() {
+        if ready {
             let vsync = vsync_asked().unwrap_or(!p.tearing);
             let mut status = unsafe { p.swap_chain.Present(u32::from(vsync),
                 if p.tearing && !vsync { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }) };
@@ -12590,6 +12619,8 @@ impl Host {
             let shown = status == windows::Win32::Foundation::S_OK;
             fg.presented(shown);
             if !shown { tracing::warn!(?status, frame, "native direct FG generated present refused"); }
+        } else if output.is_some() {
+            fg.presented(false);
         }
     }
 
