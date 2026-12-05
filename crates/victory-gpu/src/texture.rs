@@ -865,7 +865,7 @@ fn digest_aesni(bytes: &[u8]) -> Digest {
             v[3] = _mm_aesenc_si128(v[3], _mm_loadu_si128(padded.as_ptr().cast()));
         }
         let length = _mm_set_epi64x(bytes.len() as i64, SEED[1] as i64);
-        let key = _mm_set_epi64x(0x3f84_d5b5_b547_0917u64 as i64, 0xc0ac_29b7_c97c_50ddu64 as i64);
+        let key = _mm_set_epi64x(0xc0ac_29b7_c97c_50ddu64 as i64, 0x3f84_d5b5_b547_0917u64 as i64);
         let mut out = _mm_aesenc_si128(v[0], length);
         out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[1]), key);
         out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[2]), length);
@@ -876,7 +876,7 @@ fn digest_aesni(bytes: &[u8]) -> Digest {
     }
 }
 
-fn digest_scalar(bytes: &[u8]) -> Digest {
+pub(crate) fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -2588,7 +2588,8 @@ mod allocation_costs {
         hashes.sort_unstable();
         hashes.dedup();
         assert_eq!(hashes.len(), n);
-        assert_eq!(hash(&bytes), hash(&bytes));
+        let copy = bytes.to_vec();
+        assert_eq!(hash(&bytes), hash(&copy));
     }
 
     /// The digest tells every length and every changed byte apart, zeros
