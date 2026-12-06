@@ -155,7 +155,7 @@ fn speaker_share(data: &[f32]) -> Option<f64> {
     }
     let mut blocks = data.chunks_exact(SPEAKER_BLOCK);
     if blocks.clone().last().is_some_and(|b| b[0].to_bits() == SPEAKER_FOOTER) {
-        blocks.next_back();
+        let _ = blocks.next_back();
     }
     let (mut early, mut total) = (0.0f64, 0.0f64);
     for (i, b) in blocks.enumerate() {
