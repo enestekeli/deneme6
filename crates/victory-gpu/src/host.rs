@@ -1145,6 +1145,19 @@ fn flush_retire_batch(buf: &mut Vec<ID3D12Resource>) {
 pub(crate) fn flush_retired_tls() {
     if let Ok(mut buf) = RETIRE_TLS.try_with(|tls| std::mem::take(&mut tls.borrow_mut().0)) {
         flush_retire_batch(&mut buf);
+        // A completed batch owns no resources. Keep its allocation on this
+        // thread rather than reallocating on every 64-resource flush.
+        // A reentrant retirement may already have populated the TLS buffer;
+        // never replace that buffer or retain memory under emergency pressure.
+        if !buf.is_empty() || emergency_pressure() {
+            return;
+        }
+        let _ = RETIRE_TLS.try_with(|tls| {
+            let mut active = tls.borrow_mut();
+            if active.0.is_empty() && active.0.capacity() < buf.capacity() {
+                active.0 = buf;
+            }
+        });
     }
 }
 
