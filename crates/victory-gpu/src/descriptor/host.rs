@@ -726,8 +726,39 @@ fn neutral_raw(raw: usize) -> bool {
 /// reference, so a destroyed heap cannot be mistaken for a new heap at the
 /// same address and its outstanding notifications do not retain the heap.
 #[derive(Default)]
+struct FlipQueue {
+    entries: Vec<Flip>,
+    first_fence: Option<u64>,
+}
+
+impl FlipQueue {
+    fn push(&mut self, flip: Flip) {
+        self.first_fence = Some(self.first_fence.map_or(flip.after, |first| first.min(flip.after)));
+        self.entries.push(flip);
+    }
+
+    fn ready(&mut self, finished: u64) -> Vec<Flip> {
+        if self.first_fence.is_none_or(|first| first > finished) {
+            return Vec::new();
+        }
+        // Preserve publication order even if concurrent producers overtake.
+        let mut next: Option<u64> = None;
+        let ready = self.entries.extract_if(.., |flip| {
+            if flip.after <= finished {
+                true
+            } else {
+                next = Some(next.map_or(flip.after, |first| first.min(flip.after)));
+                false
+            }
+        }).collect();
+        self.first_fence = next;
+        ready
+    }
+}
+
+#[derive(Default)]
 struct DeferredTextureSlots {
-    flips: Mutex<Vec<Flip>>,
+    flips: Mutex<FlipQueue>,
     /// Failed ahead uploads: (slot, title handle, record key).
     retry: Mutex<Vec<(u32, u64, u64)>>,
     pending: Mutex<std::collections::HashSet<(u32, u64)>>,
@@ -736,7 +767,7 @@ struct DeferredTextureSlots {
 impl DeferredTextureSlots {
     fn ready(&self, finished: u64) -> Vec<Flip> {
         self.flips.lock().unwrap_or_else(|e| e.into_inner())
-            .extract_if(.., |f| f.after <= finished).collect()
+            .ready(finished)
     }
 
     fn push(weak: &std::sync::Weak<Self>, flip: Flip) {
@@ -758,7 +789,13 @@ fn deferred_texture_slots_are_heap_local_and_fence_ordered() {
     assert!(new.ready(u64::MAX).is_empty());
     assert!(old.ready(4).is_empty());
     assert_eq!(old.ready(5)[0].after, 5);
-    assert_eq!(old.ready(9)[0].after, 9);
+    assert!(old.ready(8).is_empty());
+    DeferredTextureSlots::push(&weak, flip(7));
+    DeferredTextureSlots::push(&weak, flip(12));
+    assert_eq!(old.ready(9).iter().map(|f| f.after).collect::<Vec<_>>(), [9, 7]);
+    assert!(old.ready(11).is_empty());
+    assert_eq!(old.ready(12)[0].after, 12);
+    assert!(old.ready(u64::MAX).is_empty());
     drop(old);
     DeferredTextureSlots::push(&weak, flip(10));
     assert!(weak.upgrade().is_none());
