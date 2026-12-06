@@ -536,6 +536,8 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    // Identity of the translated stage whose table snapshots these are.
+    ambient_table_stage: usize,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -2366,6 +2368,8 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _p2_bind = crate::phase2_prof::span(crate::phase2_prof::t::DRAW_BIND_TOTAL);
         take_writes();
+        self.ambient_tables.clear();
+        self.ambient_table_stage = 0;
         if !compute && self.target_binding_failed {
             TARGET_BIND_DROPS.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -2419,6 +2423,7 @@ impl State {
             if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
+                self.ambient_table_stage = std::ptr::from_ref(t) as usize;
             }
             if let Some(slot) = stage_tables_inline.get_mut(idx) {
                 *slot = Some(made);
@@ -3901,6 +3906,9 @@ impl State {
         // SAFETY: an open list with everything set.
         crate::phase2_prof::inc(crate::phase2_prof::c::COM_DISPATCH);
         unsafe { list.list.Dispatch(x, y, z) };
+        if let Some(stage) = p.stages.first() {
+            crate::pipeline::visual_dispatch(&stage.shader, [x, y, z], stage.translated().threads, flags);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4011,6 +4019,11 @@ impl State {
         title.index(address)?;
         let view = crate::descriptor::view(address)?;
         if !matches!((&view, kind), (View::Shader(..), ResourceType::Srv) | (View::Unordered(..), ResourceType::Uav)) {
+            return None;
+        }
+        // Reject a snapshot captured for another shader stage; a matching
+        // root parameter number is not proof of an identical host table.
+        if self.ambient_table_stage != std::ptr::from_ref(t) as usize {
             return None;
         }
         let fresh = self.ambient_tables.iter().find(|m| m.0 == slot).map(|m| m.1);

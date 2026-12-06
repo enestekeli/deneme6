@@ -167,3 +167,9 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 ### Descriptor generation mailbox follow-up
 
 Deferred texture flips, ahead retries and pending keys now belong to a private heap-generation mailbox, not a global list keyed by the address of HostHeap. Callbacks carry Weak references, so late completions cannot target a recreated heap or retain the old descriptor heap. Fence thresholds and record-key rechecks remain unchanged. Neutral SRVs no longer count as a resident texture in texture_slot_made_from. Added focused CPU regression for independent heap generations, out-of-order fence thresholds and late callbacks after drop. This is a prerequisite for X05 live migration, not a general migration of descriptor-pinned allocation generations; runtime GPU validation remains open.
+
+### December 7: targeted visual binding evidence
+
+- LARP #183 inspected again: the two water interfaces declare six static samplers; the facial formula replacement assumes its own table ABI and addresses a RADV/VKD3D typed-UAV stale-read issue. Neither is verified for native D3D12. No replacement or shader output change.
+- Native ambient/probe snapshots are cleared at bind start and tagged with the translated stage identity; auxiliary passes refuse another stage's snapshot instead of reading potentially unrelated heap slots.
+- VICTORY_VISUAL_SHADER_AUDIT now includes native user-data mapping, raw sampler words, root CBV/SRV/UAV indices and store flags in the existing three reports. The first recorded native dispatch of each target hash logs group dimensions, translated thread dimensions and flags. This is recording evidence, not proof of execution or visual correctness. Added exact-hash regression. No shader-cache rebuild required. L08/L09 remain pending until real native shader/dispatch evidence is available.

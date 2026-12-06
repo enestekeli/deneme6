@@ -154,8 +154,38 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
-fn reference_visual_shader(hash: &str) -> bool {
-    matches!(hash, "6871d6e4b3ac9a10" | "926c46bab3b86bd6" | "0aa7934094794dbf")
+fn reference_visual_mask(hash: &str) -> u8 {
+    match hash {
+        "6871d6e4b3ac9a10" => 1,
+        "926c46bab3b86bd6" => 2,
+        "0aa7934094794dbf" => 4,
+        _ => 0,
+    }
+}
+
+/// Record evidence of an actual native dispatch, separately from translation.
+/// One line per targeted shader per process; no guest memory reads or GPU waits.
+#[cfg(windows)]
+pub(crate) fn visual_dispatch(shader: &Shader, groups: [u32; 3], threads: Option<[u32; 3]>, flags: u32) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VISUAL_SHADER_AUDIT").is_some_and(|v| !v.is_empty() && v != "0")) {
+        return;
+    }
+    let mask = reference_visual_mask(&shader.hash);
+    static SEEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    if mask != 0 && SEEN.fetch_or(mask, std::sync::atomic::Ordering::Relaxed) & mask == 0 {
+        tracing::info!(hash = %shader.hash, ?groups, ?threads, flags, "visual shader audit: native dispatch recorded");
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn visual_audit_targets_only_exact_reference_hashes() {
+    assert_eq!(reference_visual_mask("6871d6e4b3ac9a10"), 1);
+    assert_eq!(reference_visual_mask("926c46bab3b86bd6"), 2);
+    assert_eq!(reference_visual_mask("0aa7934094794dbf"), 4);
+    assert_eq!(reference_visual_mask("61e54e90adccaf6a"), 0);
+    assert_eq!(reference_visual_mask("0aa7934094794dbf0"), 0);
 }
 
 #[cfg(windows)]
@@ -183,7 +213,7 @@ impl Shader {
                 // Reference PR #183 uses a different descriptor ABI. Collect
                 // only these three shaders when requested, without changing
                 // translation or the shader cache.
-                if reference_visual_shader(&self.hash)
+                if reference_visual_mask(&self.hash) != 0
                     && let Some(dir) = std::env::var_os("VICTORY_VISUAL_SHADER_AUDIT").filter(|v| !v.is_empty() && v != "0")
                 {
                     let dir = std::path::PathBuf::from(dir);
@@ -194,7 +224,11 @@ impl Shader {
                         let report = match &done {
                             Ok(t) => {
                                 std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil)?;
-                                format!("stage={}\nhash={}\nthreads={:?}\nused={:#?}\n", self.stage, self.hash, t.threads, t.used)
+                                format!(
+                                    "stage={}\nhash={}\nthreads={:?}\nused={:#?}\nuser_data={:#?}\nsampler_words={:08x?}\nroot_cbvs={:?}\nroot_srvs={:?}\nroot_uavs={:?}\nstores={}\nstores_by_address={}\n",
+                                    self.stage, self.hash, t.threads, t.used, t.host.user_data, t.host.samplers,
+                                    t.host.root_cbvs, t.host.root_srvs, t.host.root_uavs, t.stores, t.stores_by_address
+                                )
                             }
                             Err(e) => format!("stage={}\nhash={}\ntranslation_error={}\n", self.stage, self.hash, e),
                         };
