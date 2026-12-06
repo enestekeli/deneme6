@@ -1740,6 +1740,8 @@ static ALIAS_PENDING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::
 
 #[cfg(windows)]
 struct AliasMigration {
+    _reservation: AliasReservation,
+    created_ms: u64,
     old_serial: u64,
     copy: std::sync::Arc<HostTexture>,
     submitted: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1747,7 +1749,19 @@ struct AliasMigration {
 }
 
 #[cfg(windows)]
-impl Drop for AliasMigration {
+struct AliasReservation;
+
+#[cfg(windows)]
+impl AliasReservation {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        ALIAS_PENDING_COUNT.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1))
+            .ok().map(|_| Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AliasReservation {
     fn drop(&mut self) {
         ALIAS_PENDING_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1769,7 +1783,6 @@ pub(crate) fn prepare_alias_migration(
     this: This,
     old: &std::sync::Arc<HostTexture>,
 ) -> Option<AliasCandidate> {
-    use std::sync::atomic::Ordering::Relaxed;
     if !alias_prepare_on() || !old.filled || old.tiled.is_some() || !room_lately() {
         return None;
     }
@@ -1797,23 +1810,22 @@ pub(crate) fn prepare_alias_migration(
     }
     if pending.is_none() {
         // Reserve no more than 4 candidates, each at most 16 MiB.
-        if footprint(&r.desc).is_none_or(|f| f.size > 16 << 20 || !crate::residency::replacement_room(f.size))
-            || ALIAS_PENDING_COUNT.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_err()
-        {
+        if footprint(&r.desc).is_none_or(|f| f.size > 16 << 20 || !crate::residency::replacement_room(f.size)) {
             return None;
         }
+        // The reservation follows the candidate, including allocation
+        // failures and unwinding before publication.
+        let reservation = AliasReservation::take()?;
         let clear = r.host.clear.as_ref().map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-        let Some(texture) = host_texture_as(&r.desc, r.host.state, clear, false, false) else {
-            ALIAS_PENDING_COUNT.fetch_sub(1, Relaxed);
-            return None;
-        };
+        let texture = host_texture_as(&r.desc, r.host.state, clear, false, false)?;
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let copy = std::sync::Arc::new(HostTexture::new(texture, state));
         if copy.bytes > 16 << 20 {
-            ALIAS_PENDING_COUNT.fetch_sub(1, Relaxed);
             return None;
         }
         *pending = Some(AliasMigration {
+            _reservation: reservation,
+            created_ms: crate::host::now_ms(),
             old_serial: old.serial,
             copy,
             submitted: Default::default(),
@@ -1857,6 +1869,23 @@ fn alias_migration_ready(submitted: u64, started: u64, finished: u64, old_refs: 
 #[cfg(any(windows, test))]
 fn alias_candidate_reclaimable(submitted: u64, finished: u64, copies: usize, receipts: usize, com: u32) -> bool {
     submitted <= finished && copies == 1 && receipts == 1 && com == 1
+}
+
+/// Ordinary sweeps give a completed candidate a bounded chance to publish.
+/// Pressure sweeps and invalid or never-submitted candidates need no grace.
+#[cfg(any(windows, test))]
+fn alias_candidate_grace(invalid: bool, submitted: u64, age_ms: u64, pressure: bool) -> bool {
+    !invalid && submitted != 0 && age_ms < 10_000 && !pressure
+}
+
+#[cfg(test)]
+#[test]
+fn alias_candidate_grace_is_bounded_and_never_overrides_pressure() {
+    assert!(alias_candidate_grace(false, 5, 9999, false));
+    assert!(!alias_candidate_grace(false, 5, 10000, false));
+    assert!(!alias_candidate_grace(true, 5, 1, false));
+    assert!(!alias_candidate_grace(false, 0, 1, false));
+    assert!(!alias_candidate_grace(false, 5, 1, true));
 }
 
 #[cfg(test)]
@@ -2858,17 +2887,28 @@ pub(crate) fn let_go_idle() {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             // Idle candidates can survive even if the visible texture is
             // descriptor-pinned. Reclaim the unpublished copy separately.
+            let mut preserve_visible = false;
             if alias_prepare_on() {
                 let mut pending = r.host.alias_pending.lock().unwrap_or_else(|e| e.into_inner());
-                if pending.as_ref().is_some_and(alias_pending_reclaimable) {
-                    *pending = None;
+                if let Some(candidate) = pending.as_mut() {
+                    candidate.invalid |= !made.as_ref().is_some_and(|(old, twin)| old.serial == candidate.old_serial && twin.is_none());
+                    let pressure = most != u64::MAX || crate::residency::critical_commit() || crate::residency::pressured();
+                    preserve_visible = alias_candidate_grace(
+                        candidate.invalid,
+                        candidate.submitted.load(std::sync::atomic::Ordering::Acquire),
+                        now_sweep.saturating_sub(candidate.created_ms),
+                        pressure,
+                    );
+                    if !preserve_visible && alias_pending_reclaimable(candidate) {
+                        *pending = None;
+                    }
                 }
             }
             if made.is_none() {
                 r.host.used.store(0, Relaxed);
                 None
             } else {
-                let idle = made.as_ref().is_some_and(|(host, _)| {
+                let idle = !preserve_visible && made.as_ref().is_some_and(|(host, _)| {
                     host.filled
                         && crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
                         && (!stale || !crate::texture::committed(r.data().cast_const(), 1))
