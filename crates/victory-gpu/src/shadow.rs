@@ -3836,7 +3836,7 @@ pub(crate) fn let_go_idle() {
     } else {
         card_window_idle_ms()
     };
-    let max_vram_evict: usize = if dual && !card_over { 8 } else if vram_critical { 32 } else { 8 };
+    let max_vram_evict: usize = if vram_critical && (!dual || card_over) { 32 } else { 8 };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.

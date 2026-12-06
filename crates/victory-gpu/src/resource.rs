@@ -1893,14 +1893,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 }
                 crate::descriptor::texture_made(this as usize);
             } else if crate::residency::on()
-                && alias_candidate_reclaimable(
-                    p.submitted.load(std::sync::atomic::Ordering::Acquire),
-                    crate::host::submissions().1,
-                    std::sync::Arc::strong_count(&p.copy),
-                    std::sync::Arc::strong_count(&p.submitted),
-                    crate::host::references(&p.copy.texture),
-                )
-                && !crate::residency::replacement_room(p.copy.bytes)
+                && pending.as_ref().is_some_and(|candidate| {
+                    alias_candidate_reclaimable(
+                        candidate.submitted.load(std::sync::atomic::Ordering::Acquire),
+                        crate::host::submissions().1,
+                        std::sync::Arc::strong_count(&candidate.copy),
+                        std::sync::Arc::strong_count(&candidate.submitted),
+                        crate::host::references(&candidate.copy.texture),
+                    ) && !crate::residency::replacement_room(candidate.copy.bytes)
+                })
             {
                 // Only unpublished, unreferenced candidates. The visible
                 // generation and the normal alias copy path remain intact.
