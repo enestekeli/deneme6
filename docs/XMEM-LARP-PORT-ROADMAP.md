@@ -33,10 +33,10 @@ Primary references:
 | L09 | LARP #183 | facial animation fixes | open: replacement shader requires verified native ABI/bindings |
 | L10 | LARP #183 | wave64 FP16 lowering | existing native partial Wave64 FP16 sum in emit/lower.rs; runtime validation pending |
 | L11 | LARP #183 | bounded pipeline cache writes | native staged shared container and bounded write requests 6bc1b2b/69a2996/3f34e3a/c91c9f6 |
-| L12 | LARP #186 | generated frame pacing | queued |
-| L13 | LARP #3 | pipeline wait budget | compare existing implementation |
-| L14 | LARP | AMD compiler correctness | compare existing implementation |
-| L15 | LARP | DirectStorage tuning | compare existing implementation |
+| L12 | LARP #186 | generated frame pacing | staged direct AMD FG pacing 3122471/2245544/5915407; SDK proxy unchanged |
+| L13 | LARP #3 | pipeline wait budget | existing shared per-frame worker wait; optional per-wait slice aef8dd1 |
+| L14 | LARP | AMD compiler correctness | staged conservative forward join edge pass 6e3be34/01cbaa9/154ea7c/f6befba; loop-exit fold not ported |
+| L15 | LARP | DirectStorage tuning | native staging accounting 69d8735; upstream destination index not ported |
 | L16 | LARP #211 | audio lock leak | evaluate exact build and ABI |
 
 Order: CI recovery; CPU preparation; memory and retirement; rendering correctness (BC7 already staged as an isolated early fix); submission and barriers; shader and FG; stability; native benchmark. Existing SUBMIT_SPLIT, OFF_LINE, BVH, lock-free journal, allocator/unwind, and direct FG pacing remain open where noted in RDNA3-REFERENCE-PORT-DEC04.md.
@@ -120,3 +120,11 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 - L11: share immutable shader containers across linked shader variants (Arc<[u8]>), preserve binary book format, cap append and unmapped library fallback disk writes to 1 MiB. Existing mapped library serialization unchanged. This caps individual write requests, not the complete serialized library or pending book memory; the upstream pending-shader queue redesign was not ported. Added append cap regression.
 - VICTORY_SHADER_REFRESH_HASHES accepts exact 16-hex log hashes separated by spaces, commas or semicolons; refreshes matching entries from earlier translator builds on use only. Current-build entries remain hits. This does not alter shader code or cache format; existing global refresh option is unchanged. New focused CI covers pipeline/book/cache tests.
 - User deferred local benchmarking while PC is busy. No local file, cache, or runtime changes. New CI pending.
+
+## L12–L15 native follow-up
+
+- CI #227 passed all fast checks before the batch. L12: LARP #186's DLSS queue/pacer does not exist in this AMD direct route. VICTORY_FG_PACE_MADE=1 anchors the real-frame wait to a successful generated Present after synchronous GPU completion. Only non-vsync direct presentation, finite 1–250 ms input frame intervals, target half interval and at most 8 ms requested sleep. This is conservative pacing, not asynchronous GPU fence pacing, and does not affect SDK proxy FG. No measured pacing/FPS improvement.
+- L13: LARP #3's shared per-frame worker-only wait budget already exists, including separate compute/screen buckets and stale-frame accounting. VICTORY_PIPELINE_WAIT_SLICE_MS opt-in (1–500 ms) limits one ordinary graphics wait to leave budget for other recording threads. Never slices compute/screen waits. May drop more ordinary draws if enabled; baseline unchanged.
+- L14: LARP #247/cool_fox empty-edge optimization adapted as VICTORY_JOIN_EDGES=1, only forward empty single-predecessor blocks without phis or duplicate target edges. Rewrites successor phis; retains existing back-edge/latch handling. Separate translation key only when enabled; old cache remains. Loop-limit exit folding not ported because it changes runaway-loop behavior and native lowering differs. No register reduction or visual claim before native measurement.
+- L15: native raw virtual file reads already go directly to destination. Staging now reserves compressed file source, combined zlib/BCPack intermediate and potential scattered page destination buffer. Conservative over-reservation may reduce concurrency for contiguous physical pages; existing single oversized job exception, priority and completion order unchanged. LARP #27 destination range index and #339 file staging tests target different scheduler paths and are not fully ported.
+- Added focused pacing, graphics wait, join edge and staging tests to CI. No local benchmark or cache purge. Fast CI pending.
