@@ -100,6 +100,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-hle --lib --locked staging_
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: X13 and L16 audio regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-hle --lib --locked modules::dsp::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-loader --lib --locked audio_mix_unlock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Asset policy
         if: always()
         run: cargo test -p xtask --locked policy::tests::repository_passes_policy
