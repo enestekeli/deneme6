@@ -522,6 +522,22 @@ fn charged_frame(held: u64, frame: u64) -> u64 {
     if held != u64::MAX && frame < held { held } else { frame }
 }
 
+/// Optional cap on a single ordinary graphics wait, leaving the remaining
+/// frame budget available to other recording threads. Compute and screen
+/// passes are deliberately excluded, including when their own budget is 0.
+fn graphics_wait_slice() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("VICTORY_PIPELINE_WAIT_SLICE_MS").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n != 0)
+        .map(|n| Duration::from_millis(n.min(500))))
+}
+
+fn wait_left(budget: Duration, spent: Duration, slice: Option<Duration>) -> Duration {
+    let left = budget.saturating_sub(spent);
+    slice.map_or(left, |limit| left.min(limit))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let compute = p.compute && !compute_budget().is_zero();
@@ -566,7 +582,8 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != charged {
             *spent = (charged, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let slice = if shared && !p.compute && !p.screen { graphics_wait_slice() } else { None };
+        let left = wait_left(budget, spent.1, slice);
         if shared {
             spent.1 += left;
         }
@@ -876,6 +893,15 @@ mod tests {
 
     /// A waiter of an older frame takes from the newer frame's budget: it
     /// neither resets it nor goes without a wait.
+    #[test]
+    fn a_graphics_wait_slice_never_extends_the_frame_budget() {
+        let ms = Duration::from_millis;
+        assert_eq!(wait_left(ms(50), ms(10), Some(ms(8))), ms(8));
+        assert_eq!(wait_left(ms(50), ms(47), Some(ms(8))), ms(3));
+        assert_eq!(wait_left(ms(50), ms(51), Some(ms(8))), Duration::ZERO);
+        assert_eq!(wait_left(ms(50), ms(10), None), ms(40));
+    }
+
     #[test]
     fn a_stale_waiter_takes_from_the_newer_frames_budget() {
         assert_eq!(charged_frame(u64::MAX, 7), 7);
