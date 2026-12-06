@@ -28,11 +28,11 @@ Primary references:
 | L04 | LARP #185 | copy queue batching, overlap ordering | native adjacent upload coalescing 4a89e70; separate source-queue fusion not ported |
 | L05 | LARP #185 | command list reuse, recycle batching | native bounded recycle batching ff57c53; existing single reset path retained |
 | L06 | LARP #185 | speculative release and bounded COM reaper | native speculative helper and bounded retirement extraction 6b2bd2e/2e0a340; not upstream byte-capped reaper |
-| L07 | LARP #183 | lighting binding fixes | evaluate: unmerged Linux evidence |
-| L08 | LARP #183 | water shader fixes | evaluate |
-| L09 | LARP #183 | facial animation fixes | evaluate |
-| L10 | LARP #183 | wave64 FP16 lowering | evaluate |
-| L11 | LARP #183 | bounded pipeline cache writes | queued |
+| L07 | LARP #183 | lighting binding fixes | open: native translator path differs; no portable replacement selector |
+| L08 | LARP #183 | water shader fixes | open: reference water interface uses replacement system absent here |
+| L09 | LARP #183 | facial animation fixes | open: replacement shader requires verified native ABI/bindings |
+| L10 | LARP #183 | wave64 FP16 lowering | existing native partial Wave64 FP16 sum in emit/lower.rs; runtime validation pending |
+| L11 | LARP #183 | bounded pipeline cache writes | native staged shared container and bounded write requests 6bc1b2b/69a2996/3f34e3a/c91c9f6 |
 | L12 | LARP #186 | generated frame pacing | queued |
 | L13 | LARP #3 | pipeline wait budget | compare existing implementation |
 | L14 | LARP | AMD compiler correctness | compare existing implementation |
@@ -111,3 +111,12 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 - L05: VICTORY_LIST_REUSE_BATCH=1 resets completed eligible lists outside the idle pool lock and returns up to eight at once, checking the live count and byte caps under lock. Rejected lists drop outside the lock. Existing landed-retirement mapping is consumed even when the pool is full. No second clear is introduced; current reset path retained.
 - L06: VICTORY_RELEASE_SPECULATIVE=1 allows only the native late helper's speculative drain to hand off on contention; synchronous title fence and present paths retain their existing behavior. Native asynchronous bury already exists; completed retirements now extracted in batches of 256 outside shard locks. This bounds the extraction size, not retained VRAM/bytes, and is not the LARP 64 MiB release-only reaper. Queue lifetime architecture otherwise unchanged.
 - All new experimental switches default off. No measured FPS claims, no game assets or shader cache changes. Fast CI includes the adjacent-send and retirement-shard regressions. Previous X07–X11 run #211: Clippy, alias, list/descriptor and policy passed; IR run cancelled by later commits, so full package green has not yet been established. Native Windows runtime validation pending.
+
+## L07–L11 reference review and native cache follow-up
+
+- CI #220 completed successfully (Clippy, all fast GPU and IR tests, policy and final check). Full workspace and diagnostics were intentionally skipped under the fast tier.
+- LARP #183 visual changes require shader replacement selection, heap-specific replacement variants and interface declarations, none of which exist in this native fork. Do not import replacement shader source blindly: native layout has packed strides/kinds and title addresses, and uses translated shaders rather than that replacement path. L07–L09 remain open; no visual fix or native parity claimed. Reference water hashes 6871d6e4b3ac9a10 and 926c46bab3b86bd6; facial hash 0aa7934094794dbf are leads to compare with native translation logs, not verified matches on this runtime.
+- L10: the reference partial-wave64 FP16 balanced sum already exists in native emit/lower.rs::half_sum, including active ballot and first active partner lane. No redundant lowering port; native correctness unverified.
+- L11: share immutable shader containers across linked shader variants (Arc<[u8]>), preserve binary book format, cap append and unmapped library fallback disk writes to 1 MiB. Existing mapped library serialization unchanged. This caps individual write requests, not the complete serialized library or pending book memory; the upstream pending-shader queue redesign was not ported. Added append cap regression.
+- VICTORY_SHADER_REFRESH_HASHES accepts exact 16-hex log hashes separated by spaces, commas or semicolons; refreshes matching entries from earlier translator builds on use only. Current-build entries remain hits. This does not alter shader code or cache format; existing global refresh option is unchanged. New focused CI covers pipeline/book/cache tests.
+- User deferred local benchmarking while PC is busy. No local file, cache, or runtime changes. New CI pending.
