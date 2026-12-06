@@ -1066,7 +1066,7 @@ fn direct_pace_delay(ms: f32, elapsed: std::time::Duration) -> std::time::Durati
     if !ms.is_finite() || !(1.0..=250.0).contains(&ms) {
         return Duration::ZERO;
     }
-    let target = Duration::from_secs_f32(ms / 2000.0);
+    let target = Duration::from_secs_f64(f64::from(ms) / 2000.0);
     target.saturating_sub(elapsed).min(Duration::from_millis(8))
 }
 
