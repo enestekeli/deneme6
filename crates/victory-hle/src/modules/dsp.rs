@@ -10,7 +10,8 @@
 //! overrun. Commands complete when submitted here.
 //!
 //! Experimental mono convolution uses the coprocessor's partitioned
-//! response layout. The baseline and unsupported layouts remain silent.
+//! response layout. An optional speaker-only approximation handles short-energy
+//! impulse responses that have no supported convolver; room returns stay silent.
 // Adapted from lobomfz/VIctory-xmem 11575d5 (GPL-3.0-or-later).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -62,6 +63,7 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     convolver: Option<Box<convolve::Convolver>>,
+    speaker_pass: bool,
     status: Box<Status>,
 }
 
@@ -141,6 +143,48 @@ const MAX_IR_FLOATS: usize = 1 << 18;
 fn convolve_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_some_and(|v| v == "1"))
+}
+
+const SPEAKER_BLOCK: usize = 2048;
+const SPEAKER_FOOTER: u32 = 0xFFFF_ACE1;
+const SPEAKER_MAX_FLOATS: usize = 1 << 19;
+
+fn speaker_share(data: &[f32]) -> Option<f64> {
+    if !data.len().is_multiple_of(SPEAKER_BLOCK) || data.len() > SPEAKER_MAX_FLOATS {
+        return None;
+    }
+    let mut blocks = data.chunks_exact(SPEAKER_BLOCK);
+    if blocks.clone().last().is_some_and(|b| b[0].to_bits() == SPEAKER_FOOTER) {
+        blocks.next_back();
+    }
+    let (mut early, mut total) = (0.0f64, 0.0f64);
+    for (i, b) in blocks.enumerate() {
+        let energy: f64 = b.iter().map(|&x| f64::from(x).powi(2)).sum();
+        total += energy;
+        if i < 3 { early += energy; }
+    }
+    (total.is_finite() && total > 0.0).then(|| early / total)
+}
+
+/// Read only whole bounded responses, and only for the opt-in fallback.
+fn speaker_fallback(desc: &StreamDesc) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DSP_SPEAKER_FILTER").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let (kind, ir, n) = (desc.kind, desc.ir, desc.ir_floats as usize);
+    if kind != CONVOLUTION || ir.is_null() || !(ir as usize).is_multiple_of(align_of::<f32>())
+        || n == 0 || n > SPEAKER_MAX_FLOATS || !n.is_multiple_of(SPEAKER_BLOCK)
+    { return false; }
+    // SAFETY: activation's guest IR buffer is readable for the described length.
+    let share = speaker_share(unsafe { std::slice::from_raw_parts(ir, n) });
+    let pass = share.is_some_and(|v| v >= 0.98);
+    tracing::debug!(n, share, pass, "audio DSP speaker response");
+    pass
+}
+
+fn speaker_sample(value: f32) -> f32 {
+    if value.is_finite() { (value * 5.0).clamp(-1.0, 1.0) } else { 0.0 }
 }
 
 fn parts_bytes(parts: &convolve::Parts) -> usize {
@@ -223,11 +267,14 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let convolver = convolver(desc);
+    let speaker_pass = convolver.is_none() && speaker_fallback(desc);
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        convolver: convolver(desc),
+        convolver,
+        speaker_pass,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -255,7 +302,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes one block using the experimental convolution, or silence.
+/// Completes one block using convolution, speaker approximation, or silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -279,6 +326,14 @@ pub extern "system" fn XDspSubmitCommand(
             }
             let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
             convolver.process_buffered(output);
+        } else if stream.speaker_pass && !command.input.is_null() {
+            // SAFETY: guest buffers hold a block; copy supports overlapping buffers.
+            unsafe {
+                std::ptr::copy(command.input, command.output, samples);
+                for sample in std::slice::from_raw_parts_mut(command.output, samples) {
+                    *sample = speaker_sample(*sample);
+                }
+            }
         } else {
             // SAFETY: the title's output buffer holds one block.
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -316,6 +371,24 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_filter_distinguishes_rooms_and_rejects_bad_responses() {
+        let mut data = vec![0.0f32; 8 * SPEAKER_BLOCK];
+        data[..SPEAKER_BLOCK].fill(1.0);
+        data[7 * SPEAKER_BLOCK] = f32::from_bits(SPEAKER_FOOTER);
+        assert_eq!(speaker_share(&data), Some(1.0));
+        data[4 * SPEAKER_BLOCK..5 * SPEAKER_BLOCK].fill(1.0);
+        assert_eq!(speaker_share(&data), Some(0.5));
+        data[0] = f32::NAN;
+        assert_eq!(speaker_share(&data), None);
+        assert_eq!(speaker_share(&[1.0]), None);
+        assert_eq!(speaker_share(&vec![0.0; SPEAKER_BLOCK]), None);
+        assert_eq!(speaker_sample(0.1), 0.5);
+        assert_eq!(speaker_sample(0.5), 1.0);
+        assert_eq!(speaker_sample(-0.5), -1.0);
+        assert_eq!(speaker_sample(f32::NAN), 0.0);
+    }
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
