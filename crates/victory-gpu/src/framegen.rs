@@ -1061,6 +1061,24 @@ pub(crate) fn direct_requested() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT").is_some_and(|v| v == "1"))
 }
 
+fn direct_pace_delay(ms: f32, elapsed: std::time::Duration) -> std::time::Duration {
+    use std::time::Duration;
+    if !ms.is_finite() || !(1.0..=250.0).contains(&ms) {
+        return Duration::ZERO;
+    }
+    let target = Duration::from_secs_f32(ms / 2000.0);
+    target.saturating_sub(elapsed).min(Duration::from_millis(8))
+}
+
+#[test]
+fn direct_pacing_is_bounded_and_ignores_invalid_intervals() {
+    use std::time::Duration;
+    assert_eq!(direct_pace_delay(32.0, Duration::from_millis(12)), Duration::from_millis(4));
+    assert_eq!(direct_pace_delay(80.0, Duration::ZERO), Duration::from_millis(8));
+    assert_eq!(direct_pace_delay(32.0, Duration::from_millis(20)), Duration::ZERO);
+    assert_eq!(direct_pace_delay(f32::NAN, Duration::ZERO), Duration::ZERO);
+}
+
 pub(crate) struct Direct {
     api: &'static Api,
     context: Option<Context>,
@@ -1072,6 +1090,8 @@ pub(crate) struct Direct {
     next_id: u64,
     last_frame: Option<u64>,
     blocked: bool,
+    pace_ms: f32,
+    generated_at: Option<std::time::Instant>,
 }
 
 impl Direct {
@@ -1081,10 +1101,11 @@ impl Direct {
         let ml = loaded_version() == 4;
         let provider = if ml { api.ml_generator? } else { api.legacy_generator? };
         Some(Self { api, context: None, provider, ml, key: None,
-            scene: None, output: None, next_id: 0, last_frame: None, blocked: false })
+            scene: None, output: None, next_id: 0, last_frame: None, blocked: false, pace_ms: 0.0, generated_at: None })
     }
 
     fn reset_history(&mut self) {
+        self.generated_at = None;
         self.last_frame = None;
         ACTIVE.store(false, Ordering::Relaxed);
     }
@@ -1096,12 +1117,27 @@ impl Direct {
 
     /// Counts actual successful generated-frame Presents, not dispatches.
     pub(crate) fn presented(&mut self, shown: bool) {
+        self.generated_at = shown.then(std::time::Instant::now);
         if shown {
             TOTAL_GENERATED.fetch_add(1, Ordering::Relaxed);
             ACTIVE.store(true, Ordering::Relaxed);
         } else {
             self.last_frame = None;
             ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Pace the ordinary Present from the successful generated Present.
+    /// A small bound avoids making already slow native frames much slower.
+    pub(crate) fn pace_real(&mut self) {
+        let Some(at) = self.generated_at.take() else { return };
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_FG_PACE_MADE").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let delay = direct_pace_delay(self.pace_ms, at.elapsed());
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
         }
     }
 
@@ -1158,6 +1194,7 @@ impl Direct {
         -> Option<ID3D12Resource>
     {
         use windows::Win32::Graphics::Direct3D12::*;
+        self.generated_at = None;
         ACTIVE.store(false, Ordering::Relaxed);
         if self.blocked { self.skipped(); return None; }
         let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
@@ -1167,6 +1204,7 @@ impl Direct {
             self.reset_history();
             return None;
         }
+        self.pace_ms = input.frame.frame_time_ms;
         let key = (display, input.frame.render, input.frame.flags & MOTION_DEPTH_FLAGS);
         if self.key != Some(key) && !self.renew(device, key) {
             // A context/texture creation refusal happens before any direct
