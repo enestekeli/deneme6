@@ -312,18 +312,55 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
+    release_pass(all, false);
+}
+
+/// Only the late helper's speculative pass can avoid waiting for a
+/// concurrent drain. Title-side fence and present callers remain synchronous.
+#[cfg(windows)]
+pub(crate) fn release_held_speculative() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let speculative = *ON.get_or_init(|| std::env::var_os("VICTORY_RELEASE_SPECULATIVE").is_some_and(|v| v == "1"));
+    release_pass(false, speculative);
+}
+
+#[cfg(windows)]
+fn release_pass(all: bool, speculative: bool) {
     if behind::on() {
-        // What queues stand at is looked at by the thread that runs them.
         behind::wake();
         return;
     }
-    // One caller at a time, so a queue's submissions keep their order.
     static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if lock(&WAITING).is_empty() {
-        return;
-    }
+    static RECHECK: AtomicBool = AtomicBool::new(false);
+    if lock(&WAITING).is_empty() { return; }
     let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    let mut guard = if speculative {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    } else {
+        lock(&RELEASING)
+    };
+    let mut force = all;
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        drain_held(force);
+        force = false;
+        drop(guard);
+        if !RECHECK.load(Ordering::SeqCst) { break; }
+        guard = match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
+    }
+}
+
+#[cfg(windows)]
+fn drain_held(all: bool) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
