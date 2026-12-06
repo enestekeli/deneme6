@@ -151,6 +151,12 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// Native AMD join-edge optimization, opt-in until validated on hardware.
+pub fn join_edges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_EDGES").is_some_and(|v| v == "1"))
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
