@@ -870,7 +870,14 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
     bytes.resize(size, 0);
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
-    std::fs::write(tmp, &bytes)
+    // Serialize still requires contiguous storage when mapping is unavailable;
+    // bound each disk request without changing the library format.
+    use std::io::Write;
+    let mut file = std::fs::File::create(tmp)?;
+    for chunk in bytes.chunks(1 << 20) {
+        file.write_all(chunk)?;
+    }
+    Ok(())
 }
 
 /// Renames the written library `tmp` over the library's file in `dir`. This
