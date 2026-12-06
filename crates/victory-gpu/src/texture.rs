@@ -311,6 +311,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.defer_host(move || {
             submitted.fetch_max(crate::host::submissions().0, std::sync::atomic::Ordering::Release);
         });
+    } else {
+        // Do not publish a stale candidate after a later primary-only or
+        // failed copy. Its old receipt may already have completed.
+        crate::resource::invalidate_alias_migration(placed, to_copy.serial);
     }
     ready
 }

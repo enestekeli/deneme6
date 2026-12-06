@@ -1743,6 +1743,7 @@ struct AliasMigration {
     old_serial: u64,
     copy: std::sync::Arc<HostTexture>,
     submitted: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    invalid: bool,
 }
 
 #[cfg(windows)]
@@ -1784,8 +1785,15 @@ pub(crate) fn prepare_alias_migration(
         return None;
     }
     let mut pending = r.host.alias_pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.as_ref().is_some_and(|p| p.old_serial != old.serial) {
-        *pending = None;
+    if let Some(p) = pending.as_mut() {
+        p.invalid |= p.old_serial != old.serial;
+        if p.invalid {
+            if alias_pending_reclaimable(p) {
+                *pending = None;
+            } else {
+                return None;
+            }
+        }
     }
     if pending.is_none() {
         // Reserve no more than 4 candidates, each at most 16 MiB.
@@ -1809,9 +1817,35 @@ pub(crate) fn prepare_alias_migration(
             old_serial: old.serial,
             copy,
             submitted: Default::default(),
+            invalid: false,
         });
     }
-    pending.as_ref().map(|p| (p.copy.clone(), p.submitted.clone()))
+    pending.as_ref().filter(|p| !p.invalid).map(|p| (p.copy.clone(), p.submitted.clone()))
+}
+
+/// A primary alias copy that could not also update the staged allocation
+/// invalidates that candidate. A previous successful submission receipt is
+/// not evidence that the candidate contains the latest contents.
+#[cfg(windows)]
+pub(crate) fn invalidate_alias_migration(this: This, old_serial: u64) {
+    if !alias_prepare_on() {
+        return;
+    }
+    let mut pending = resource(this).host.alias_pending.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = pending.as_mut().filter(|p| p.old_serial == old_serial) {
+        p.invalid = true;
+    }
+}
+
+#[cfg(windows)]
+fn alias_pending_reclaimable(p: &AliasMigration) -> bool {
+    alias_candidate_reclaimable(
+        p.submitted.load(std::sync::atomic::Ordering::Acquire),
+        crate::host::submissions().1,
+        std::sync::Arc::strong_count(&p.copy),
+        std::sync::Arc::strong_count(&p.submitted),
+        crate::host::references(&p.copy.texture),
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -1865,16 +1899,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if make && alias_prepare_on() {
         let mut pending = r.host.alias_pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = pending.as_ref() {
-            let valid = made.as_ref().is_some_and(|(old, twin)| old.serial == p.old_serial && twin.is_none())
+            let valid = !p.invalid
+                && made.as_ref().is_some_and(|(old, twin)| old.serial == p.old_serial && twin.is_none())
                 && alias_of(this).is_some() && !crate::texture::host_wrote(this as usize);
             if !valid {
-                *pending = None;
+                if alias_pending_reclaimable(p) {
+                    *pending = None;
+                } else if let Some(p) = pending.as_mut() {
+                    p.invalid = true;
+                }
             } else if crate::host::long_ago(r.host.used.load(Relaxed), 1000, 4)
                 && let Some((old, _)) = made.as_ref()
                 && let Some(_idle) = crate::host::idle_submission_guard()
                 && {
                     let (started, finished) = crate::host::submissions();
-                    alias_migration_ready(
+                    alias_pending_reclaimable(p) && alias_migration_ready(
                         p.submitted.load(std::sync::atomic::Ordering::Acquire), started, finished,
                         std::sync::Arc::strong_count(old), std::sync::Arc::strong_count(&p.copy),
                         crate::host::references(&old.texture),
@@ -1894,13 +1933,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::descriptor::texture_made(this as usize);
             } else if crate::residency::on()
                 && pending.as_ref().is_some_and(|candidate| {
-                    alias_candidate_reclaimable(
-                        candidate.submitted.load(std::sync::atomic::Ordering::Acquire),
-                        crate::host::submissions().1,
-                        std::sync::Arc::strong_count(&candidate.copy),
-                        std::sync::Arc::strong_count(&candidate.submitted),
-                        crate::host::references(&candidate.copy.texture),
-                    ) && !crate::residency::replacement_room(candidate.copy.bytes)
+                    alias_pending_reclaimable(candidate)
+                        && !crate::residency::replacement_room(candidate.copy.bytes)
                 })
             {
                 // Only unpublished, unreferenced candidates. The visible
@@ -2822,6 +2856,14 @@ pub(crate) fn let_go_idle() {
         lock_checks += 1;
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            // Idle candidates can survive even if the visible texture is
+            // descriptor-pinned. Reclaim the unpublished copy separately.
+            if alias_prepare_on() {
+                let mut pending = r.host.alias_pending.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.as_ref().is_some_and(alias_pending_reclaimable) {
+                    *pending = None;
+                }
+            }
             if made.is_none() {
                 r.host.used.store(0, Relaxed);
                 None

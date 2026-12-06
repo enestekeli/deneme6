@@ -6262,11 +6262,11 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 // Pure checked arithmetic for the auxiliary lighting/probe binding path.
 // Host table offsets are bytes; native view entries are eight dwords each.
 fn lighting_slot_index(base: u32, offset: u32, fresh: Option<u32>, canonical: u32, total: u32) -> Option<u32> {
-    if base % 32 != 0 || offset % 8 != 0 {
+    if !base.is_multiple_of(32) || !offset.is_multiple_of(8) {
         return None;
     }
     let start = fresh.unwrap_or(base);
-    if start % 32 != 0 {
+    if !start.is_multiple_of(32) {
         return None;
     }
     let first = start / 32;
