@@ -3715,6 +3715,19 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
     if first >= last {
         return 0;
     }
+    // A normal single-block VEH fault needs neither a heap allocation nor
+    // an alias walk. Preserve the snapshot order of the general path and
+    // fall through whenever alias invalidation may be required.
+    if last - first == 1 {
+        let protected = g.protected.contains(first);
+        if !g.aliased.contains(first) {
+            if protected {
+                unguard(g, &[first]);
+                return 1;
+            }
+            return 0;
+        }
+    }
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
