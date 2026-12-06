@@ -115,7 +115,7 @@ pub(super) fn note(id: [u8; 16], shaders: &[Arc<Shader>], graphics: Option<&Grap
                 new.push(stage);
                 new.extend(hash);
                 new.extend((s.container.len() as u32).to_le_bytes());
-                new.extend(&s.container);
+                new.extend_from_slice(&s.container);
             }
         }
         entry.push(u8::from(graphics.is_some()));
