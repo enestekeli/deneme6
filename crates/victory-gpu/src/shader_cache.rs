@@ -155,6 +155,10 @@ fn build() -> [u8; BUILD_LEN] {
             }
             bytes.push(0);
         }
+        // Keep legacy cache keys unchanged when the join-edge pass is off.
+        if victory_shader::emit::join_edges() {
+            bytes.extend_from_slice(b"\0VICTORY_JOIN_EDGES=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
