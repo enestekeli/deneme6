@@ -536,7 +536,7 @@ fn idle_snapshot(first: u64, kept: bool, last: u64) -> bool {
 /// stable epoch with no standing asking. Concurrent changes fall back.
 fn journal_idle_atomic() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
-    if !journal_mirror_on() { return false; }
+    if !idle_epoch_on() { return false; }
     let first = MIRROR_SEQ.load(SeqCst);
     let kept = MIRROR_KEPT.load(SeqCst);
     idle_snapshot(first, kept, MIRROR_SEQ.load(SeqCst))
@@ -558,15 +558,30 @@ fn journal_mirror_on() -> bool {
         || std::env::var_os("VICTORY_LOCK_FREE_WATCH").is_some_and(|v| v == "1"))
         && !port_journal() && std::env::var_os("VICTORY_AB").is_none())
 }
+/// The standing-asking flag has only exclusive writers even with the
+/// sharded PORT_JOURNAL notes. Do not enable the page mirror for shared
+/// writers: the epoch protects only the idle flag in that mode.
+fn idle_epoch_on() -> bool {
+    if cfg!(test) || MIRROR_BROKEN.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
+    static PORT_IDLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    journal_mirror_on() || *PORT_IDLE.get_or_init(|| {
+        port_journal() && std::env::var_os("VICTORY_AB").is_none()
+            && std::env::var_os("VICTORY_JOURNAL_IDLE_ATOMIC").is_none_or(|v| v != "0")
+    })
+}
+
 fn mirror_slot(page: usize) -> &'static MirrorSlot {
     &JOURNAL_MIRROR[(page ^ (page >> 16)) & (MIRROR_SLOTS - 1)]
 }
-struct JournalMut(std::sync::RwLockWriteGuard<'static, Journal>, bool);
+struct JournalMut(std::sync::RwLockWriteGuard<'static, Journal>, bool, bool);
 impl JournalMut {
     fn new(g: std::sync::RwLockWriteGuard<'static, Journal>) -> Self {
         let mirror = journal_mirror_on();
-        if mirror { MIRROR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
-        Self(g, mirror)
+        let epoch = mirror || idle_epoch_on();
+        if epoch { MIRROR_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        Self(g, mirror, epoch)
     }
     fn note_mirrored(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.0.notes.note(page, parts, now);
@@ -583,7 +598,7 @@ impl std::ops::DerefMut for JournalMut {
 }
 impl Drop for JournalMut {
     fn drop(&mut self) {
-        if self.1 {
+        if self.2 {
             use std::sync::atomic::Ordering::SeqCst;
             // Publish only after the authoritative transaction. A panic
             // can interrupt note_mirrored between the note and its mirror.
@@ -1479,7 +1494,7 @@ pub(crate) fn ask_once_end() {
     #[cfg(test)]
     let _test_release = TestAskOnceRelease;
     // Renderer port #7: none standing is seen shared.
-    if port_journal() && !journal().kept {
+    if port_journal() && (journal_idle_atomic() || !journal().kept) {
         port7_count(P7_SKIPPED, 1);
         return;
     }
@@ -1527,7 +1542,11 @@ impl Drop for TestAskOnceRelease {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    if len == 0 || journal_idle_atomic() {
+    if len == 0 {
+        return;
+    }
+    if journal_idle_atomic() {
+        if port_journal() { port7_count(P7_SKIPPED, 1); }
         return;
     }
     // Renderer port #7: with no asking standing there is nothing to note,

@@ -31,7 +31,35 @@ pub(crate) fn on() -> bool {
 /// Barriers held. Their resources are borrowed: the list's states hold the
 /// textures (`HostList::transition`), and the title's barriers name what
 /// the title keeps alive until the list has run.
-struct Held(Vec<D3D12_RESOURCE_BARRIER>);
+#[derive(Default)]
+struct Held {
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    resources: std::collections::HashSet<usize>,
+}
+
+// Bound cross-call batches, never split a single caller's barrier array.
+const MAX_HELD: usize = 256;
+
+fn must_flush(held: usize, incoming: usize, keys: &std::collections::HashSet<usize>, mut new: impl Iterator<Item = usize>) -> bool {
+    held != 0 && (held.saturating_add(incoming) > MAX_HELD || new.any(|r| keys.contains(&r)))
+}
+
+impl Held {
+    fn clear(&mut self) {
+        self.barriers.clear();
+        self.resources.clear();
+    }
+}
+
+#[test]
+fn barrier_batch_flushes_on_conflict_or_capacity() {
+    let keys = [1usize, 2].into_iter().collect();
+    assert!(!must_flush(2, 2, &keys, [3, 4].into_iter()));
+    assert!(must_flush(2, 2, &keys, [3, 1].into_iter()));
+    assert!(!must_flush(255, 1, &keys, [3].into_iter()));
+    assert!(must_flush(256, 1, &keys, [3].into_iter()));
+    assert!(!must_flush(0, 1024, &keys, [3].into_iter()));
+}
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
@@ -48,7 +76,7 @@ pub(crate) struct Rec {
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held::default()) }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -79,15 +107,16 @@ impl Rec {
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         // A resource whose state changes again: what is held goes first.
-        if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
+        if must_flush(held.barriers.len(), barriers.len(), &held.resources, barriers.iter().filter_map(named)) {
             // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.0) };
-            held.0.clear();
+            unsafe { self.list.ResourceBarrier(&held.barriers) };
+            held.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
         // SAFETY: a plain copy of the descriptions; nothing is released
         // through them (their pointers are borrowed, `ManuallyDrop`).
-        held.0.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        held.barriers.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        held.resources.extend(barriers.iter().filter_map(named));
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
     }
@@ -96,13 +125,13 @@ impl Rec {
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
-        if held.0.is_empty() {
+        if held.barriers.is_empty() {
             return;
         }
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.0) };
-        held.0.clear();
+        unsafe { self.list.ResourceBarrier(&held.barriers) };
+        held.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
 }
