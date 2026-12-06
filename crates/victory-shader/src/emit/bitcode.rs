@@ -549,6 +549,59 @@ impl Module {
         live
     }
 
+    /// Remove empty single-predecessor join edges without changing the
+    /// incoming value on any phi. Keep entry, self-loops, duplicate target
+    /// edges and back edges for the existing latch layout pass.
+    pub fn skip_empty_join_edges(&mut self) {
+        let n = self.blocks.len();
+        if n == 0 { return; }
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0usize, 0usize)];
+        let mut post = Vec::new();
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match successors(self.blocks[b].term).get(k) {
+                Some(&t) if !seen[t] => { seen[t] = true; stack.push((t, 0)); }
+                Some(_) => {}
+                None => { post.push(b); stack.pop(); }
+            }
+        }
+        let mut pos = vec![usize::MAX; n];
+        for (i, &b) in post.iter().rev().enumerate() { pos[b] = i; }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &post {
+            for &t in successors(self.blocks[b].term).iter() { preds[t].push(b); }
+        }
+        for &t in post.iter().rev() {
+            if t == 0 || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() { continue; }
+            let Some(Term::Br(target)) = self.blocks[t].term else { continue };
+            let [p] = preds[t][..] else { continue };
+            if pos[p] >= pos[t] || pos[t] >= pos[target] || target == p
+                || successors(self.blocks[p].term).contains(&target)
+            { continue; }
+            let to = |x| if x == t { target } else { x };
+            self.blocks[p].term = match self.blocks[p].term {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == t { *from = p; }
+                    }
+                }
+            }
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            self.blocks[t].term = Some(Term::Ret);
+        }
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -1233,6 +1286,26 @@ mod tests {
             m.write()
         };
         assert_eq!(build(false), build(true));
+    }
+
+    #[test]
+    fn empty_join_edges_preserve_distinct_predecessors() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let edge = m.new_block();
+        let other = m.new_block();
+        let join = m.new_block();
+        let yes = m.bool(true);
+        m.terminate(entry, Term::CondBr(yes, edge, other));
+        m.terminate(edge, Term::Br(join));
+        m.terminate(other, Term::Br(join));
+        m.terminate(join, Term::Ret);
+        m.skip_empty_join_edges();
+        // At most one of the two edges may be eliminated, since two
+        // edges from one predecessor cannot carry different phi values.
+        let succ = successors(m.blocks[entry].term);
+        assert!(succ.contains(&join));
+        assert_ne!(succ[0], succ[1]);
     }
 
     #[test]
