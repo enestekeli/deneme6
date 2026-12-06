@@ -463,6 +463,25 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     Some(Own { memory, copies, used: at })
 }
 
+fn coalesce_sends() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_BATCH").is_some_and(|v| v == "1"))
+}
+
+fn adjacent_send(a: (usize, u64, usize), b: (usize, u64, usize)) -> bool {
+    a.0.checked_add(a.2) == Some(b.0)
+        && a.1.checked_add(a.2 as u64) == Some(b.1)
+        && a.2.checked_add(b.2).is_some()
+}
+
+#[test]
+fn adjacent_send_requires_both_ranges_and_preserves_overlaps() {
+    assert!(adjacent_send((0, 32, 16), (16, 48, 16)));
+    assert!(!adjacent_send((0, 32, 16), (8, 48, 16)));
+    assert!(!adjacent_send((0, 32, 16), (16, 64, 16)));
+    assert!(!adjacent_send((usize::MAX, 32, 16), (15, 48, 16)));
+}
+
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
@@ -485,8 +504,18 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
+            let mut runs = copy.runs.iter().copied().peekable();
+            while let Some((a, from, mut n)) = runs.next() {
+                if coalesce_sends() {
+                    while let Some(&(next_a, next_from, next_n)) = runs.peek() {
+                        if !adjacent_send((a, from, n), (next_a, next_from, next_n)) {
+                            break;
+                        }
+                        n += next_n;
+                        runs.next();
+                    }
+                }
+                // SAFETY: the caller's; contiguous live buffer ranges, in original order.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
