@@ -11573,6 +11573,7 @@ fn hand_aside_present(worker: &Mutex<crate::submit_handoff::Handoff<AsidePresent
 fn finish_present(p: &mut Presenter, generated: bool, frame: u64) -> bool {
     let mut showing = crate::timeline::span("the host's Present");
     let vsync = vsync_asked().unwrap_or((generated || p.direct_fg.is_some()) && !p.tearing);
+    if !vsync && let Some(fg) = &mut p.direct_fg { fg.pace_real(); }
     // SAFETY: the presenter exclusively owns the swap chain; its copy is
     // already on the drawing queue.
     let mut status = unsafe {
