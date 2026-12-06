@@ -60,6 +60,26 @@ fn refresh_in_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FRESH").is_some_and(|v| v == "1"))
 }
 
+/// Optional list of exact 16-hex shader hashes from translation logs.
+/// Only selected shaders are refreshed from older translator builds.
+/// Unlike a new cache key this leaves unrelated cache entries untouched.
+fn refresh_hashes(value: &str) -> Vec<String> {
+    value.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn refresh_selected(container: &[u8]) -> bool {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        refresh_hashes(&std::env::var("VICTORY_SHADER_REFRESH_HASHES").unwrap_or_default())
+    });
+    if hashes.is_empty() { return false; }
+    let hash = blake3::hash(container).to_hex();
+    hashes.iter().any(|h| h == &hash[..16])
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
@@ -190,7 +210,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs() || refresh_selected(container)),
         None => translate(container),
     }
 }
@@ -576,6 +596,15 @@ mod tests {
         }, false);
         assert_eq!(result, Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn selected_refresh_accepts_only_exact_shader_hashes() {
+        assert_eq!(
+            refresh_hashes("6871D6E4B3AC9A10, 926c46bab3b86bd6;xyz 0aa7934094794dbf"),
+            ["6871d6e4b3ac9a10", "926c46bab3b86bd6", "0aa7934094794dbf"]
+        );
+        assert!(refresh_hashes("6871d6e4 * garbage").is_empty());
     }
 
     #[test]
