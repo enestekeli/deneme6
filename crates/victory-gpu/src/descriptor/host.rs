@@ -260,6 +260,7 @@ impl DynamicBits {
 }
 
 pub(crate) struct HostHeap {
+    deferred_textures: std::sync::Arc<DeferredTextureSlots>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -474,9 +475,8 @@ fn distribute_reshown() {
 struct Flip {
     /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
-    /// record it was.
-    heap: usize,
+    /// The slot, where its record is and which record it was.
+    /// Heap identity is implicit in its private mailbox.
     index: u32,
     handle: u64,
     key: u64,
@@ -518,10 +518,7 @@ pub(crate) fn show_new_later() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_none_or(|v| v != "0"))
 }
 
-/// Slots [`show_new_later`] holds back now: heap, slot, record.
-static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
-    std::sync::LazyLock::new(Default::default);
-
+ 
 /// Slots held back by [`show_new_later`] since the start.
 pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -725,13 +722,48 @@ fn neutral_raw(raw: usize) -> bool {
     })
 }
 
-static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
+/// Private heap-generation mailbox. A deferred callback only owns a Weak
+/// reference, so a destroyed heap cannot be mistaken for a new heap at the
+/// same address and its outstanding notifications do not retain the heap.
+#[derive(Default)]
+struct DeferredTextureSlots {
+    flips: Mutex<Vec<Flip>>,
+    /// Failed ahead uploads: (slot, title handle, record key).
+    retry: Mutex<Vec<(u32, u64, u64)>>,
+    pending: Mutex<std::collections::HashSet<(u32, u64)>>,
+}
 
-/// Texture slots whose `ahead` copy-queue upload failed or returned empty/incomplete:
-/// `(heap_ptr, slot_index, handle, record_key)`. Drained by `texture_slots_remapped`
-/// so the slot is immediately re-queued for normal list upload instead of remaining
-/// permanently stuck on the flat grey `neutral` placeholder.
-static AHEAD_REQUEUE: Mutex<Vec<(usize, u32, u64, u64)>> = Mutex::new(Vec::new());
+impl DeferredTextureSlots {
+    fn ready(&self, finished: u64) -> Vec<Flip> {
+        self.flips.lock().unwrap_or_else(|e| e.into_inner())
+            .extract_if(.., |f| f.after <= finished).collect()
+    }
+
+    fn push(weak: &std::sync::Weak<Self>, flip: Flip) {
+        if let Some(mailbox) = weak.upgrade() {
+            mailbox.flips.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_texture_slots_are_heap_local_and_fence_ordered() {
+    let old = std::sync::Arc::new(DeferredTextureSlots::default());
+    let new = std::sync::Arc::new(DeferredTextureSlots::default());
+    let weak = std::sync::Arc::downgrade(&old);
+    let flip = |after| Flip { after, index: 1, handle: 16, key: 7, late: None, asked: 0 };
+    DeferredTextureSlots::push(&weak, flip(9));
+    DeferredTextureSlots::push(&weak, flip(5));
+    assert!(new.ready(u64::MAX).is_empty());
+    assert!(old.ready(4).is_empty());
+    assert_eq!(old.ready(5)[0].after, 5);
+    assert_eq!(old.ready(9)[0].after, 9);
+    drop(old);
+    DeferredTextureSlots::push(&weak, flip(10));
+    assert!(weak.upgrade().is_none());
+    assert!(new.ready(u64::MAX).is_empty());
+}
 
 /// Zero-overhead atomic texture-lifecycle health telemetry (logged every 5s as `TEX_HEALTH`):
 /// `[0]` flip `make()` returned `None` (re-queued), `[1]` flip found unmapped (re-queued),
@@ -741,9 +773,11 @@ static AHEAD_REQUEUE: Mutex<Vec<(usize, u32, u64, u64)>> = Mutex::new(Vec::new()
 pub(crate) static TEX_HEALTH: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
-fn requeue_ahead(heap: usize, index: u32, handle: u64, key: u64) {
-    TEX_HEALTH[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((heap, index, handle, key));
+fn requeue_ahead(weak: &std::sync::Weak<DeferredTextureSlots>, index: u32, handle: u64, key: u64) {
+    if let Some(mailbox) = weak.upgrade() {
+        TEX_HEALTH[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        mailbox.retry.lock().unwrap_or_else(|e| e.into_inner()).push((index, handle, key));
+    }
 }
 
 /// Makes the slots whose new texture's upload has run
@@ -2244,6 +2278,7 @@ impl HostHeap {
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
+            deferred_textures: Default::default(),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2457,7 +2492,7 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let ahead_retry = !AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let ahead_retry = !self.deferred_textures.retry.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || ahead_retry)
     }
 
@@ -2547,19 +2582,13 @@ impl HostHeap {
         self.texture_slots_page_written(frame);
         let mut requeued = 0usize;
         {
-            let mut pending = AHEAD_REQUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            if !pending.is_empty() {
-                let own = std::ptr::from_ref(self) as usize;
-                let (mine, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|&(h, _, _, _)| h == own);
-                *pending = rest;
-                drop(pending);
-                if !mine.is_empty() {
-                    let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                    for (_, index, handle, key) in mine {
-                        if key != 0 && record_key(handle) == key && !self.tabled_lately(index, frame) {
-                            textures.changed(index, frame, frame);
-                            requeued += 1;
-                        }
+            let mine = std::mem::take(&mut *self.deferred_textures.retry.lock().unwrap_or_else(|e| e.into_inner()));
+            if !mine.is_empty() {
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                for (index, handle, key) in mine {
+                    if index < self.count && key != 0 && record_key(handle) == key && !self.tabled_lately(index, frame) {
+                        textures.changed(index, frame, frame);
+                        requeued += 1;
                     }
                 }
             }
@@ -2679,7 +2708,10 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && self.kept_raw.get(index as usize).is_some_and(|raw| {
+            let raw = raw.load(std::sync::atomic::Ordering::Acquire);
+            raw != 0 && !neutral_raw(raw)
+        })
     }
 
     /// Whether a texture of about `bytes` made for slot `index` would take
@@ -2942,7 +2974,8 @@ impl HostHeap {
         if !self.show_later(index, handle, key) {
             return;
         }
-        let heap = std::ptr::from_ref(self) as usize;
+        let mailbox = std::sync::Arc::downgrade(&self.deferred_textures);
+        let retry = mailbox.clone();
         let wait_flights = show_new_later();
         let min_after = if wait_flights { job.begun_before().unwrap_or(0) } else { 0 };
         let late = Some(crate::frame::current());
@@ -2955,10 +2988,9 @@ impl HostHeap {
             } else {
                 0
             };
-            let flip = Flip { after, heap, index, handle, key, late, asked };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            DeferredTextureSlots::push(&mailbox, Flip { after, index, handle, key, late, asked });
         });
-        job.on_fail(move || requeue_ahead(heap, index, handle, key));
+        job.on_fail(move || requeue_ahead(&retry, index, handle, key));
     }
 
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
@@ -2983,12 +3015,11 @@ impl HostHeap {
         if key == 0 || record_key(handle) != key {
             return;
         }
-        let heap = std::ptr::from_ref(self) as usize;
+        let mailbox = std::sync::Arc::downgrade(&self.deferred_textures);
         let asked = crate::host::now_ms();
         list.defer_host(move || {
             let after = crate::host::submissions().0;
-            let flip = Flip { after, heap, index, handle, key, late, asked };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            DeferredTextureSlots::push(&mailbox, Flip { after, index, handle, key, late, asked });
         });
     }
 
@@ -2997,21 +3028,15 @@ impl HostHeap {
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
-        let ready: Vec<Flip> = {
-            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.is_empty() {
-                return 0;
-            }
-            let own = std::ptr::from_ref(self) as usize;
-            // Keep the pending allocation and avoid moving every unfinished
-            // entry to a fresh vector on each heap pass.
-            flips.extract_if(.., |f| f.after <= finished && f.heap == own).collect()
-        };
+        let ready = self.deferred_textures.ready(finished);
+        if ready.is_empty() {
+            return 0;
+        }
         {
-            let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.deferred_textures.pending.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.is_empty() {
                 for f in &ready {
-                    pending.remove(&(f.heap, f.index, f.key));
+                    pending.remove(&(f.index, f.key));
                 }
             }
         }
@@ -4339,8 +4364,8 @@ impl HostHeap {
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
-                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                let own = (index, key);
+                if !self.deferred_textures.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
@@ -4364,8 +4389,8 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                let flip = Flip { after, index, handle, key, late, asked: crate::host::now_ms() };
+                self.deferred_textures.flips.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);

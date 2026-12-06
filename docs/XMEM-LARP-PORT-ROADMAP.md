@@ -163,3 +163,7 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 
 - Fixed the three lighting alignment Clippy warnings from CI #252 without changing the checks.
 - Invalidate a staged migration if a primary alias update is not mirrored to its candidate, including a failed copy. A historical successful receipt is not sufficient to publish that candidate. Invalid candidates remain accounted until recorded/in-flight ownership and receipt references have cleared; publication now also checks candidate COM and receipt ownership. Idle sweeps reclaim unpublished candidates independently of descriptor-pinned old copies. Active migration stays opt-in; this is not a general live bindless descriptor migration or proof of GPU correctness. Repeated successful mirrored updates remain intentional for changing source contents.
+
+### Descriptor generation mailbox follow-up
+
+Deferred texture flips, ahead retries and pending keys now belong to a private heap-generation mailbox, not a global list keyed by the address of HostHeap. Callbacks carry Weak references, so late completions cannot target a recreated heap or retain the old descriptor heap. Fence thresholds and record-key rechecks remain unchanged. Neutral SRVs no longer count as a resident texture in texture_slot_made_from. Added focused CPU regression for independent heap generations, out-of-order fence thresholds and late callbacks after drop. This is a prerequisite for X05 live migration, not a general migration of descriptor-pinned allocation generations; runtime GPU validation remains open.
