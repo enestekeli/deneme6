@@ -2912,7 +2912,7 @@ impl<'a> Lower<'a> {
             let word = l.s.m.select(c, lower, lo, hi);
             let shift = l.s.m.bin(c, Bin::And, base, k31);
             let word = l.s.m.bin(c, Bin::LShr, word, shift);
-            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let run = l.s.m.i32(half_sum_partner_mask(n));
             let word = l.s.m.bin(c, Bin::And, word, run);
             let any = l.s.m.cmp(c, pred::NE, word, zero);
             let nth = l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
@@ -14601,5 +14601,24 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+}
+
+// The partner subtree is aligned and never crosses a 32-bit ballot word.
+fn half_sum_partner_mask(n: u32) -> u32 {
+    u32::MAX >> (32 - n)
+}
+
+#[test]
+fn half_sum_partner_mask_covers_all_six_wave64_steps() {
+    for step in 0..6 {
+        let n = 1u32 << step;
+        let mask = half_sum_partner_mask(n);
+        assert_eq!(mask.count_ones(), n);
+        assert_eq!(u64::from(mask), (1u64 << n) - 1);
+        for lane in 0u32..64 {
+            let base = (lane ^ n) & !(n - 1);
+            assert!(base / 32 == (base + n - 1) / 32);
+        }
     }
 }

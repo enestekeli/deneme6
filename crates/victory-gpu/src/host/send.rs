@@ -471,7 +471,7 @@ fn coalesce_sends() -> bool {
 fn adjacent_send(a: (usize, u64, usize), b: (usize, u64, usize)) -> bool {
     a.0.checked_add(a.2) == Some(b.0)
         && a.1.checked_add(a.2 as u64) == Some(b.1)
-        && a.2.checked_add(b.2).is_some()
+        && a.2.checked_add(b.2).is_some_and(|n| a.0.checked_add(n).is_some() && a.1.checked_add(n as u64).is_some())
 }
 
 #[test]
@@ -480,6 +480,8 @@ fn adjacent_send_requires_both_ranges_and_preserves_overlaps() {
     assert!(!adjacent_send((0, 32, 16), (8, 48, 16)));
     assert!(!adjacent_send((0, 32, 16), (16, 64, 16)));
     assert!(!adjacent_send((usize::MAX, 32, 16), (15, 48, 16)));
+    assert!(!adjacent_send((usize::MAX - 16, 32, 8), (usize::MAX - 8, 40, 16)));
+    assert!(!adjacent_send((0, u64::MAX - 16, 8), (8, u64::MAX - 8, 16)));
 }
 
 impl Own {
@@ -503,10 +505,11 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
+        let coalesce = coalesce_sends();
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             let mut runs = copy.runs.iter().copied().peekable();
             while let Some((a, from, mut n)) = runs.next() {
-                if coalesce_sends() {
+                if coalesce {
                     while let Some(&(next_a, next_from, next_n)) = runs.peek() {
                         if !adjacent_send((a, from, n), (next_a, next_from, next_n)) {
                             break;

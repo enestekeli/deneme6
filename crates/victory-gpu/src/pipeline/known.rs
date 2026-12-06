@@ -18,7 +18,7 @@
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -51,9 +51,38 @@ struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
-    /// Not yet written: shaders, then pipelines.
-    new: [Vec<u8>; 2],
+    /// Not yet written: shared shader payloads, then serialized pipeline recipes.
+    pending_shaders: VecDeque<PendingShader>,
+    new: Vec<u8>,
     added: usize,
+}
+
+/// Keep only the immutable container and its small record header. The cursors
+/// preserve an exact byte suffix across a short write or an I/O failure.
+struct PendingShader {
+    header: [u8; 37],
+    container: Arc<[u8]>,
+    header_at: usize,
+    body_at: usize,
+}
+
+impl PendingShader {
+    fn new(stage: u8, hash: [u8; 32], container: Arc<[u8]>) -> Self {
+        let mut header = [0; 37];
+        header[0] = stage;
+        header[1..33].copy_from_slice(&hash);
+        header[33..].copy_from_slice(&(container.len() as u32).to_le_bytes());
+        Self { header, container, header_at: 0, body_at: 0 }
+    }
+}
+
+fn append_shaders(mut out: impl Write, pending: &mut VecDeque<PendingShader>) -> std::io::Result<()> {
+    while let Some(shader) = pending.front_mut() {
+        write_progress(&mut out, &shader.header, &mut shader.header_at)?;
+        write_progress(&mut out, &shader.container, &mut shader.body_at)?;
+        pending.pop_front();
+    }
+    Ok(())
 }
 
 struct Recorder {
@@ -86,7 +115,7 @@ fn book() -> Option<&'static Recorder> {
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         Some(Recorder {
             writer: writer::Writer::start(flush).ok()?,
-            book: Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }),
+            book: Mutex::new(Book { dir, keys, shaders, pending_shaders: Default::default(), new: Default::default(), added: 0 }),
         })
     })
     .as_ref()
@@ -111,19 +140,15 @@ pub(super) fn note(id: [u8; 16], shaders: &[Arc<Shader>], graphics: Option<&Grap
             entry.push(stage);
             entry.extend(hash);
             if book.shaders.insert(hash) {
-                let new = &mut book.new[0];
-                new.push(stage);
-                new.extend(hash);
-                new.extend((s.container.len() as u32).to_le_bytes());
-                new.extend_from_slice(&s.container);
+                book.pending_shaders.push_back(PendingShader::new(stage, hash, Arc::clone(&s.container)));
             }
         }
         entry.push(u8::from(graphics.is_some()));
         if let Some(g) = graphics {
             g.put(&mut entry);
         }
-        book.new[1].extend((entry.len() as u32).to_le_bytes());
-        book.new[1].extend(entry);
+        book.new.extend((entry.len() as u32).to_le_bytes());
+        book.new.extend(entry);
         book.added += 1;
     }
     recorder.writer.notify_added();
@@ -147,56 +172,50 @@ fn flush_book(book: &Mutex<Book>) {
     // allowing the title to note more pipelines during disk I/O.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, mut new, added) = {
+    let (dir, mut pending, mut new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 {
             return;
         }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
+        (book.dir.clone(), std::mem::take(&mut book.pending_shaders), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
-    for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
-        if bytes.is_empty() {
-            continue;
-        }
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(file))
-            .and_then(|f| append_bytes(f, bytes));
-        if let Err(e) = written {
-            let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-            for (mut older, newer) in new.into_iter().zip(&mut book.new) {
-                if !older.is_empty() {
-                    older.append(newer);
-                    *newer = older;
-                }
-            }
-            book.added += added;
-            drop(book);
-            tracing::warn!(error = %e, file, "keeping unwritten title pipelines for retry");
-            return;
-        }
+    let open = |file: &str| std::fs::OpenOptions::new().create(true).append(true).open(dir.join(file));
+    let result = if pending.is_empty() { Ok(()) } else { open(SHADERS).and_then(|f| append_shaders(f, &mut pending)) };
+    let result = result.and_then(|()| if new.is_empty() { Ok(()) } else { open(PIPELINES).and_then(|f| append_bytes(f, &mut new)) });
+    if let Err(e) = result {
+        let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
+        pending.append(&mut book.pending_shaders);
+        book.pending_shaders = pending;
+        new.append(&mut book.new);
+        book.new = new;
+        book.added += added;
+        drop(book);
+        tracing::warn!(error = %e, "keeping unwritten title pipelines for retry");
+        return;
     }
     tracing::info!(pipelines = added, "title pipelines written down");
 }
 
-/// A failed append may already have written a prefix of a record.
-fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+/// Advance only over bytes accepted by the writer; requests stay bounded.
+fn write_progress(mut out: impl Write, bytes: &[u8], at: &mut usize) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
-    let mut written = 0;
-    let result = loop {
-        if written == bytes.len() {
-            break Ok(());
-        }
+    while *at < bytes.len() {
         const CHUNK: usize = 1 << 20;
-        let end = written.saturating_add(CHUNK).min(bytes.len());
-        match out.write(&bytes[written..end]) {
-            Ok(0) => break Err(Error::from(ErrorKind::WriteZero)),
-            Ok(n) => written += n,
+        let end = at.saturating_add(CHUNK).min(bytes.len());
+        match out.write(&bytes[*at..end]) {
+            Ok(0) => return Err(Error::from(ErrorKind::WriteZero)),
+            Ok(n) => *at += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => break Err(e),
+            Err(e) => return Err(e),
         }
-    };
+    }
+    Ok(())
+}
+
+/// A failed append may already have written a prefix of a record.
+fn append_bytes(out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut written = 0;
+    let result = write_progress(out, bytes, &mut written);
     bytes.drain(..written);
     result
 }
@@ -571,7 +590,8 @@ mod tests {
                 dir: dir.into(),
                 keys: HashSet::new(),
                 shaders: HashSet::new(),
-                new: [vec![1], vec![11]],
+                pending_shaders: VecDeque::from([PendingShader::new(0, [1; 32], Arc::from([1u8]))]),
+                new: vec![11],
                 added: 1,
             });
             std::fs::create_dir(dir.join(blocked)).unwrap();
@@ -580,16 +600,39 @@ mod tests {
             {
                 let mut b = book.lock().unwrap();
                 assert_eq!(b.added, 1);
-                b.new[0].push(2);
-                b.new[1].push(12);
+                b.pending_shaders.push_back(PendingShader::new(0, [2; 32], Arc::from([2u8])));
+                b.new.push(12);
                 b.added += 1;
             }
             flush_book(&book);
             flush_book(&book);
-            assert_eq!(std::fs::read(dir.join(SHADERS)).unwrap(), [1, 2]);
+            let mut seen = Vec::new();
+            assert_eq!(walk_shaders(dir, |_, hash, _, len| seen.push((hash[0], len))), 76);
+            assert_eq!(seen, [(1, 1), (2, 1)]);
+            let bytes = std::fs::read(dir.join(SHADERS)).unwrap();
+            assert_eq!([bytes[37], bytes[75]], [1, 2]);
             assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [11, 12]);
             assert_eq!(book.lock().unwrap().added, 0);
         }
+    }
+
+    #[test]
+    fn shared_shader_payload_retries_exact_suffix() {
+        let payload: Arc<[u8]> = Arc::from([1u8, 2, 3, 4]);
+        let mut pending = VecDeque::from([PendingShader::new(5, [9; 32], Arc::clone(&payload))]);
+        assert!(Arc::ptr_eq(&payload, &pending[0].container));
+        let mut first = [0u8; 39];
+        assert_eq!(append_shaders(&mut first[..], &mut pending).unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(pending[0].header_at, 37);
+        assert_eq!(pending[0].body_at, 2);
+        let mut rest = Vec::new();
+        append_shaders(&mut rest, &mut pending).unwrap();
+        assert_eq!(rest, [3, 4]);
+        assert_eq!(first[0], 5);
+        assert_eq!(&first[1..33], &[9; 32]);
+        assert_eq!(&first[33..37], &4u32.to_le_bytes());
+        assert_eq!(&first[37..], &[1, 2]);
+        assert!(pending.is_empty());
     }
 
     #[test]

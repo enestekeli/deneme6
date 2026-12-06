@@ -1210,15 +1210,17 @@ fn bury_raw(finished: u64) {
     // Keep extraction and temporary allocation bounded. Drops stay outside
     // the shard lock and retain the existing fence/lag eligibility rules.
     const BATCH: usize = 256;
+    let mut done: Vec<(u64, Retired)> = Vec::new();
     for part in &RETIRED {
         loop {
-            let done: Vec<(u64, Retired)> = {
+            {
                 let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
                 let n = retired.iter().take(BATCH).take_while(|(at, _)| *at <= finished).count();
-                retired.drain(..n).collect()
-            };
+                done.extend(retired.drain(..n));
+            }
             let count = done.len();
-            drop(done);
+            // Drop COM references outside the lock and reuse the batch storage.
+            done.clear();
             if count < BATCH { break; }
         }
     }
