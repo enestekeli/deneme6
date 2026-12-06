@@ -991,16 +991,31 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Conservative staging reservation for the actual temporary buffers.
+/// Direct raw reads to virtual memory need no intermediate storage.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let source = if request.options & MEMORY_SOURCE == 0
+        && request.options & (ZLIB | BCPACK) != 0
+    {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    // Combined decode holds the intermediate BCPack stream while inflating.
+    // Physical-page fallback may also allocate the full decoded destination.
+    // Charge the conservative peak, even when a contiguous page window
+    // avoids the latter allocation. Raw virtual/memory copies allocate none.
+    let intermediate = if request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else {
+        0
+    };
+    let pages = if request.options & PAGE_DESTINATION != 0 {
+        u64::from(request.destination_size)
+    } else {
+        0
+    };
+    source + intermediate + pages
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -2303,6 +2318,22 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn staging_accounts_for_combined_decode_and_scattered_pages() {
+        let mut r = request(ZLIB | (1 << 1) | PAGE_DESTINATION,
+            std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0);
+        r.source_size = 60;
+        r.intermediate_size = 100;
+        r.destination_size = 200;
+        assert_eq!(staging_bytes(&r), 360);
+        r.options |= MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&r), 300);
+        r.options = PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&r), 200);
+        r.options = MEMORY_SOURCE;
+        assert_eq!(staging_bytes(&r), 0);
     }
 
     #[test]
