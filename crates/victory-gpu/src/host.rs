@@ -7463,7 +7463,13 @@ impl Host {
             }
             None => runs,
         };
-        let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        let shifted_parts: Vec<usize>;
+        let parts = if own.is_some() {
+            shifted_parts = parts.iter().map(|&n| n + 1).collect();
+            shifted_parts.as_slice()
+        } else {
+            parts
+        };
         stage.next("submit: the sweep");
         let behind = late && flying();
         // Periodic sweep: by default runs asynchronously on `victory-sweep`

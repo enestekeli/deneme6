@@ -49,6 +49,10 @@ pub(crate) struct Pending {
     /// the character head blend-shape map (`61e54e90adccaf6a`) permanently lose
     /// their output for the session if dropped on first bind.
     compute: bool,
+    /// A known one-shot graphics or compute bake; do not use the shared frame budget.
+    lasting: bool,
+    /// A previous budgeted request returned while compilation was pending.
+    dropped_once: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -63,6 +67,20 @@ impl std::fmt::Write for HashFmt<'_> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         self.0.update(s.as_bytes());
         Ok(())
+    }
+}
+
+// LARP #335: decoration blend and environment BRDF / area-light / hair LUTs.
+// Keep this separate from draw::BAKE_PIXEL_SHADERS: those four shaders also
+// require special texture-pass semantics, which are not implied here.
+fn lasting_shader(stage: &str, hash: &str) -> bool {
+    match stage {
+        "pixel" => matches!(hash,
+            "c0a7fe77b1862e10" | "0d1575a396dfe513" | "b7cfd8dda91ebb6b" | "280967ad158cee0b"
+            | "fcee612943c008e0" | "d126bcae5d5d8d26" | "a467d848ace5810d" | "8992ac65c3b6b5eb"
+            | "f9b6e2728e0628b0" | "1b86ffadd1d70850" | "8919e24c5ce2816a" | "2a0d503ba0532798"),
+        "compute" => hash == "61e54e90adccaf6a",
+        _ => false,
     }
 }
 
@@ -82,6 +100,8 @@ impl Pending {
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             compute: graphics.is_none() && !shaders.is_empty(),
+            lasting: shaders.iter().any(|s| lasting_shader(&s.stage, &s.hash)),
+            dropped_once: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -449,6 +469,9 @@ pub(crate) fn ready_state(p: &Arc<Pending>) -> ReadyState<'_> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+        if p.made.get().is_none() && !p.dropped_once.swap(true, Ordering::Relaxed) && p.lasting {
+            tracing::warn!(key = p.key, shaders = ?p.shaders, "one-shot pipeline still pending after bounded wait");
+        }
     }
     match p.made.get() {
         Some(Some(hp)) => ReadyState::Ready(hp),
@@ -538,20 +561,38 @@ fn wait_left(budget: Duration, spent: Duration, slice: Option<Duration>) -> Dura
     slice.map_or(left, |limit| left.min(limit))
 }
 
+/// Independent, bounded retry budget for unknown passes already missed once.
+/// Zero restores the old shared graphics wait policy.
+fn retry_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| Duration::from_millis(
+        std::env::var("VICTORY_PIPELINE_RETRY_WAIT_MS").ok()
+            .and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(500).min(2_000)
+    ))
+}
+
+fn critical_wait_left(budget: Duration, spent: Duration, slice: Option<Duration>, exclusive: bool) -> Duration {
+    if exclusive { budget } else { wait_left(budget, spent, slice) }
+}
+
+fn priority_screen(p: &Pending) -> bool {
+    (p.screen || (p.lasting && !p.compute)) && !screen_budget().is_zero()
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let compute = p.compute && !compute_budget().is_zero();
-    let screen = !compute && p.screen && !screen_budget().is_zero();
+    let screen = !compute && priority_screen(p);
     // Critical once-only compute passes (startup world frames and the character
     // head blend-shape map `61e54e90adccaf6a`) always keep the full exclusive
     // compute wait budget (`VICTORY_COMPUTE_WAIT_MS`). Later gameplay effect
     // shaders use a capped shared budget so a single slow shader compiles in the
     // background without freezing gameplay for 5 seconds.
     let critical_compute = compute
-        && (frame < 180
-            || p.shaders
-                .iter()
-                .any(|s| s.hash == "61e54e90adccaf6a"));
+        && (frame < 180 || p.lasting);
+    let exclusive = critical_compute || (screen && p.lasting);
+    let retry = !compute && !screen && p.dropped_once.load(Ordering::Relaxed)
+        && !wait_budget().is_zero() && !retry_budget().is_zero();
     let (bucket, budget, shared) = if compute {
         let b = if critical_compute {
             compute_budget()
@@ -565,7 +606,9 @@ fn wait(p: &Pending, frame: u64) {
         };
         (2usize, b, !critical_compute && shared_budget())
     } else if screen {
-        (1usize, screen_budget(), shared_budget())
+        (1usize, screen_budget(), !exclusive && shared_budget())
+    } else if retry {
+        (3usize, retry_budget(), true)
     } else {
         (0usize, wait_budget(), shared_budget())
     };
@@ -574,7 +617,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
-    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    static SPENT: [Mutex<(u64, Duration)>; 4] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 4];
     let spent_of = &SPENT[bucket];
     let (left, charged) = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -582,8 +625,8 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != charged {
             *spent = (charged, Duration::ZERO);
         }
-        let slice = if shared && !p.compute && !p.screen { graphics_wait_slice() } else { None };
-        let left = wait_left(budget, spent.1, slice);
+        let slice = if shared && !p.compute && !screen && !retry { graphics_wait_slice() } else { None };
+        let left = critical_wait_left(budget, spent.1, slice, exclusive);
         if shared {
             spent.1 += left;
         }
@@ -624,7 +667,7 @@ fn wait(p: &Pending, frame: u64) {
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == charged {
+        if spent.0 == charged && !exclusive {
             if shared {
                 spent.1 = spent.1.saturating_sub(left - waited);
             } else {
@@ -704,7 +747,7 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.compute && !compute_budget().is_zero() {
             self.compute.push_back(p.clone());
-        } else if priority == REQUESTED && p.screen && !screen_budget().is_zero() {
+        } else if priority == REQUESTED && priority_screen(p) {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
@@ -758,7 +801,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let is_screen = priority == REQUESTED
-        && ((p.screen && !screen_budget().is_zero()) || (p.compute && !compute_budget().is_zero()));
+        && (priority_screen(p) || (p.compute && !compute_budget().is_zero()));
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
@@ -893,6 +936,22 @@ mod tests {
 
     /// A waiter of an older frame takes from the newer frame's budget: it
     /// neither resets it nor goes without a wait.
+    #[test]
+    fn lasting_pipeline_budget_protects_known_luts_without_changing_ordinary_waits() {
+        for hash in ["c0a7fe77b1862e10", "fcee612943c008e0", "a467d848ace5810d", "2a0d503ba0532798"] {
+            assert!(lasting_shader("pixel", hash));
+            assert!(!lasting_shader("vertex", hash));
+        }
+        assert!(lasting_shader("compute", "61e54e90adccaf6a"));
+        assert!(!lasting_shader("pixel", "61e54e90adccaf6a"));
+        assert!(!lasting_shader("pixel", "unknown"));
+        let full = Duration::from_secs(5);
+        let spent = Duration::from_secs(6);
+        assert_eq!(critical_wait_left(full, spent, Some(Duration::from_millis(10)), true), full);
+        assert_eq!(critical_wait_left(full, spent, None, false), Duration::ZERO);
+        assert_eq!(critical_wait_left(full, Duration::ZERO, Some(Duration::from_millis(10)), false), Duration::from_millis(10));
+    }
+
     #[test]
     fn a_graphics_wait_slice_never_extends_the_frame_budget() {
         let ms = Duration::from_millis;

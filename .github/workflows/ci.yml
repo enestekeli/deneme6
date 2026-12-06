@@ -100,6 +100,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked pipeline::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked lasting_pipeline_budget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked shader_cache::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: L12-L15 focused pacing, wait, join and storage tests
