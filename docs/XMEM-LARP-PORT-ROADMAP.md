@@ -177,3 +177,7 @@ Deferred texture flips, ahead retries and pending keys now belong to a private h
 ### X05 candidate retention and unwind accounting follow-up
 
 Ordinary sweep previously discarded every reclaimable candidate, including a completed valid copy waiting for the old generation to become quiescent. Preserve that candidate and its visible generation for at most 10 seconds from creation, only outside bounded pressure sweeps and critical commit/residency pressure. Invalid, never-submitted and expired candidates receive no grace; the existing fence/Arc/COM reclamation checks remain mandatory. Reservation ownership now uses RAII so a failed or unwinding creation releases its four-candidate admission count. This is still quiescent publication, not live bindless descriptor migration. Focused grace and publication predicate tests added to fast CI. No shader cache or runtime benchmark change.
+
+### X05 dynamic slot lifetime follow-up
+
+Dynamic slot allocation receipts include the title heap generation and address; release validates both under SHADER_HEAPS read lock. A batch crossing two generations at a reused address remains separate. Per-list slab, root SRV/UAV and fresh-table cache keys include the heap generation. Dynamic range release uses saturating end arithmetic. This prevents stale dynamic slot reuse/release across heap lifetimes, preserving existing fence and command-list release timing. It does not version every bindless slot or implement general live descriptor migration. Added grouping regression to fast CI; native runtime validation remains open.

@@ -556,26 +556,26 @@ pub(crate) struct State {
     host_ib_valid: bool,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
-    /// Tables made afresh in this list: (table, slot count, contents) → first
+    /// Tables made afresh in this list: (heap generation, table, slot count, contents) → first
     /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    fresh_tables: std::collections::HashMap<(u64, u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Per-list 4 KiB page dedup for direct shadow CBV refreshes (`port_cbv`).
     cbv_refresh_epoch: (u64, u64),
     cbv_pages: std::collections::HashSet<(usize, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The dynamic slots the list holds: title heap, first, count; given
+    /// The dynamic slots the list holds: title heap identity, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
-    /// Per-list bump slab of dynamic descriptor slots `(heap_ptr, next_slot, remaining)`
+    dynamic: Vec<crate::descriptor::DynamicAllocation>,
+    /// Per-list bump slab of dynamic descriptor slots `(heap_generation, next_slot, remaining)`
     /// carved from `HostHeap::dynamic` in 128-slot chunks to avoid taking the
     /// global `HostHeap::next` mutex on every table (~9.5k/frame -> ~500/frame).
-    dynamic_slab: Option<(usize, u32, u32)>,
-    /// Root SRVs bound as one-view tables in this list: (title heap, title
+    dynamic_slab: Option<(u64, u32, u32)>,
+    /// Root SRVs bound as one-view tables in this list: (heap generation, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    root_srv_slots: std::collections::HashMap<(u64, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    root_uav_slots: std::collections::HashMap<(u64, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// Cached `(raw ID3D12Resource ptr, GPU VA base)` for scratch buffers so
@@ -600,12 +600,14 @@ impl State {
 
     fn alloc_dynamic(
         &mut self,
-        heap_ptr: usize,
+        heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         n: u32,
     ) -> Option<u32> {
+        let generation = heap.generation();
+        let key = (std::ptr::from_ref(heap) as usize, generation);
         if let Some((slab_heap, next, rem)) = &mut self.dynamic_slab
-            && *slab_heap == heap_ptr
+            && *slab_heap == generation
             && *rem >= n
         {
             let first = *next;
@@ -616,12 +618,12 @@ impl State {
         if n <= Self::DYNAMIC_SLAB
             && let Some(base) = host.dynamic(Self::DYNAMIC_SLAB)
         {
-            self.dynamic.push((heap_ptr, base, Self::DYNAMIC_SLAB));
-            self.dynamic_slab = Some((heap_ptr, base + n, Self::DYNAMIC_SLAB - n));
+            self.dynamic.push((key, base, Self::DYNAMIC_SLAB));
+            self.dynamic_slab = Some((generation, base + n, Self::DYNAMIC_SLAB - n));
             return Some(base);
         }
         let first = host.dynamic(n)?;
-        self.dynamic.push((heap_ptr, first, n));
+        self.dynamic.push((key, first, n));
         Some(first)
     }
 
@@ -2778,12 +2780,12 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let key = (heap.generation(), address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
+                let Some(index) = self.alloc_dynamic(heap, host, 1) else {
                     return false;
                 };
                 if let Some((a, s)) = &shadow {
@@ -2846,14 +2848,14 @@ impl State {
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
         let key = (
-            std::ptr::from_ref(heap) as usize,
+            heap.generation(),
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = self.alloc_dynamic(key.0, host, 1) else {
+                let Some(index) = self.alloc_dynamic(heap, host, 1) else {
                     return false;
                 };
                 self.root_srv_slots
@@ -4680,7 +4682,7 @@ impl State {
                     }
                     h.add(w);
                 }
-                (table, n, h.0)
+                (heap.generation(), table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -4785,7 +4787,7 @@ impl State {
             crate::phase2_prof::inc(crate::phase2_prof::c::CBV_FRESH_MISS);
             let first = {
                 let _p2_dyn = crate::phase2_prof::span(crate::phase2_prof::t::TBL_DYN);
-                let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n) else {
+                let Some(first) = self.alloc_dynamic(heap, host, n) else {
                     // No room: the draw must not run with the title's own
                     // offsets (slots never made for it); `bind` drops it.
                     made.push((slot, u32::MAX));

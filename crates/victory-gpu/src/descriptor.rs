@@ -73,6 +73,12 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    /// Identity for recordings that may outlive a title heap's address.
+    #[cfg(windows)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -909,47 +915,70 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
-/// Gives back a whole list's dynamic slot allocations under a single
-/// `SHADER_HEAPS` read lock and one `HostHeap::next` lock per heap.
+/// A recording's ownership of dynamic slots: ((title address, generation),
+/// first slot, count). A reused title address is not the same allocation.
 #[cfg(windows)]
-pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
+pub(crate) type DynamicAllocation = ((usize, u64), u32, u32);
+
+#[cfg(windows)]
+fn dynamic_groups(items: &[DynamicAllocation]) -> Vec<((usize, u64), Vec<(u32, u32)>)> {
+    let mut grouped: Vec<((usize, u64), Vec<(u32, u32)>)> = Vec::new();
+    for &(key, first, n) in items {
+        if let Some((_, list)) = grouped.iter_mut().find(|(h, _)| *h == key) {
+            list.push((first, n));
+        } else {
+            grouped.push((key, vec![(first, n)]));
+        }
+    }
+    grouped
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn dynamic_release_groups_keep_heap_generations_separate() {
+    let items = [((1, 7), 128, 8), ((1, 8), 128, 8), ((1, 7), 256, 4), ((2, 9), 512, 1)];
+    assert_eq!(dynamic_groups(&items), vec![
+        ((1, 7), vec![(128, 8), (256, 4)]),
+        ((1, 8), vec![(128, 8)]),
+        ((2, 9), vec![(512, 1)]),
+    ]);
+}
+
+/// Gives back a whole list's dynamic allocations, only to the exact live
+/// heap generation. Keep the registry read lock through the release.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[DynamicAllocation]) {
     if items.is_empty() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    // Fast path: nearly every list touches a single view heap.
+    let find = |(heap, generation): (usize, u64)| {
+        if !heaps.iter().any(|&(_, _, h)| h == heap) {
+            return None;
+        }
+        // SAFETY: registered heaps are live while the registry is locked.
+        let title = unsafe { &*(heap as *const Heap) };
+        if title.generation != generation {
+            return None;
+        }
+        title.host.get().and_then(|h| h.as_ref())
+    };
+    // Fast path: one heap generation, no temporary heap allocation.
     let first_heap = items[0].0;
     if items.iter().all(|&(h, _, _)| h == first_heap) {
-        if heaps.iter().any(|&(_, _, h)| h == first_heap)
-            // SAFETY: registered heaps are live (removed when dropped).
-            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
-        {
+        if let Some(host) = find(first_heap) {
             let mut ranges = [(0u32, 0u32); 64];
-            let mut idx = 0;
-            while idx < items.len() {
-                let take = (items.len() - idx).min(ranges.len());
-                for (dst, &(_, first, n)) in ranges[..take].iter_mut().zip(&items[idx..idx + take]) {
+            for batch in items.chunks(ranges.len()) {
+                for (dst, &(_, first, n)) in ranges.iter_mut().zip(batch) {
                     *dst = (first, n);
                 }
-                host.release_batch(&ranges[..take]);
-                idx += take;
+                host.release_batch(&ranges[..batch.len()]);
             }
         }
         return;
     }
-    let mut grouped: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
-    for &(heap, first, n) in items {
-        if let Some((_, list)) = grouped.iter_mut().find(|(h, _)| *h == heap) {
-            list.push((first, n));
-        } else {
-            grouped.push((heap, vec![(first, n)]));
-        }
-    }
-    for (heap, ranges) in grouped {
-        if heaps.iter().any(|&(_, _, h)| h == heap)
-            // SAFETY: registered heaps are live (removed when dropped).
-            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-        {
+    for (key, ranges) in dynamic_groups(items) {
+        if let Some(host) = find(key) {
             host.release_batch(&ranges);
         }
     }
