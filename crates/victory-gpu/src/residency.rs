@@ -232,6 +232,32 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < floor
 }
 
+/// Simultaneous local and shared segment pressure. Avoid treating spare
+/// system commit as spare physical GPU memory on small-RAM machines.
+pub(crate) fn dual_segment_pressure(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[local, used, shared, shared_used]| {
+        local > 0 && shared > 0
+            && u128::from(used) * 100 >= u128::from(local) * 95
+            && u128::from(shared_used) * 100 >= u128::from(shared) * 80
+    })
+}
+
+/// A replacement temporarily holds BOTH generations. Budget the whole new
+/// allocation, not only the difference in mip sizes. Never gate a required
+/// render target or a first upload with this optional-upgrade rule.
+fn replacement_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
+    memory.is_some_and(|[local, used, shared, shared_used]| {
+        local > 0 && bytes > 0
+            && u128::from(used.saturating_add(bytes)) * 100 <= u128::from(local) * 90
+            && (shared == 0 || u128::from(shared_used) * 100 < u128::from(shared) * 75)
+    })
+}
+
+pub(crate) fn replacement_room(bytes: u64) -> bool {
+    !on() || (!pressured() && !critical_commit()
+        && replacement_fits(crate::host::host().and_then(|h| h.video_memory()), bytes))
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -606,6 +632,20 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p0_dual_pressure_and_replacement_reserve() {
+        let m = MIB;
+        let pressure = Some([10562 * m, 10422 * m, 7485 * m, 6572 * m]);
+        assert!(dual_segment_pressure(pressure));
+        assert!(!replacement_fits(pressure, 16 * m));
+        assert!(!dual_segment_pressure(Some([100, 94, 100, 90])));
+        assert!(!dual_segment_pressure(Some([100, 99, 100, 79])));
+        assert!(replacement_fits(Some([1000, 800, 1000, 740]), 100));
+        assert!(!replacement_fits(Some([1000, 800, 1000, 740]), 101));
+        assert!(!replacement_fits(Some([1000, 800, 1000, 750]), 1));
+        assert!(!replacement_fits(None, 1));
+    }
 
     #[test]
     fn physical_pressure_turns_on_at_one_and_a_half_and_off_at_two_and_a_half_gib() {

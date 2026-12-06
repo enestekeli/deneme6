@@ -597,9 +597,12 @@ pub(crate) fn shared_census() -> [u64; 3] {
         n[0] += if shared(s) { s.len } else { 0 };
         n[2] += if side(s) { s.len } else { 0 };
     }
+    let mut seen = std::collections::HashSet::new();
     for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
-        n[1] += if shared(s) { s.len } else { 0 };
-        n[2] += if side(s) { s.len } else { 0 };
+        if seen.insert(Arc::as_ptr(s)) {
+            n[1] += if shared(s) { s.len } else { 0 };
+            n[2] += if side(s) { s.len } else { 0 };
+        }
     }
     n.map(|b| b >> 20)
 }
@@ -3795,12 +3798,20 @@ pub(crate) fn let_go_idle() {
         keep = keep.min(budget.unwrap_or(256 << 20) / 2);
         tight = true;
     }
+    let dual = crate::residency::on() && crate::residency::dual_segment_pressure(vmem);
+    if dual {
+        // Reclaim only old windows with no list or descriptor ownership.
+        // A lower age is useful when both segments are full even with ample commit.
+        idle_ms = idle_ms.min(500);
+        keep = keep.min(budget.unwrap_or(128 << 20) / 2);
+        tight = true;
+    }
     RAM_TIGHT.store(tight, Ordering::Relaxed);
     // While the PC's memory is short a window let go from the card comes
     // back in the PC's memory ([`ram_tight`]): only a card past its budget
     // lets them go then.
     let card_over = vmem.is_some_and(|[v_budget, v_used, ..]| v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * 99);
-    let keep_card_windows = ram_tight() && !card_over;
+    let keep_card_windows = ram_tight() && !card_over && !dual;
     // Separate VRAM-resident windows (direct card windows / BAR windows) from
     // NON_LOCAL Shared-RAM windows: the RAM window budget only governs
     // Shared-RAM windows, while VRAM windows stay resident until local VRAM
@@ -3815,14 +3826,17 @@ pub(crate) fn let_go_idle() {
             let line = (crate::residency::vram_policy().texture_keep_percent + 4).min(96);
             v_budget > 0 && u128::from(v_used) * 100 >= u128::from(v_budget) * u128::from(line)
         });
-    let vram_idle_ms = if vram_critical {
+    let vram_idle_ms = if dual && !card_over {
+        // Avoid immediately cycling a just-streamed window into shared RAM.
+        10_000
+    } else if vram_critical {
         2_000
     } else if vram_emergency {
         5_000
     } else {
         card_window_idle_ms()
     };
-    let max_vram_evict: usize = if vram_critical { 32 } else { 8 };
+    let max_vram_evict: usize = if dual && !card_over { 8 } else if vram_critical { 32 } else { 8 };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -6747,6 +6761,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // queued behind them, 15.6% of the list threads in CPU profiling)
     // and put in after, unless another thread put the same one in meanwhile.
     drop(map);
+    // Exact-key single-flight on allocation misses: do not allocate duplicate
+    // D3D12 windows concurrently and throw the losers into retirement.
+    // Never hold LOOSE while waiting on a stripe or calling the driver.
+    static CREATING: [Mutex<()>; 128] = [const { Mutex::new(()) }; 128];
+    let stripe = ((start >> 16) ^ (len >> 12)) as usize & (CREATING.len() - 1);
+    let _creating = CREATING[stripe].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(shadow) = LOOSE.read().unwrap_or_else(|e| e.into_inner()).get(&(start, len)) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
     let finish = |shadow: Arc<Shadow>| -> Option<Arc<Shadow>> {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if let Some(theirs) = map.get(&(start, len)) {

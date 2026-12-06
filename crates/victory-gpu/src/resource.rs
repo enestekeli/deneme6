@@ -1508,7 +1508,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     // ([`reduce_levels`]) gets them back only once the card has room: until
     // then it stays blurry rather than going back to waiting (black).
     if r.host.reduced.load(Relaxed) > 0 {
-        if !LAST_ROOM.load(Relaxed) {
+        if !LAST_ROOM.load(Relaxed)
+            || !crate::residency::replacement_room(footprint(&r.desc).map_or(u64::MAX, |f| f.size))
+        {
             REDUCED_COUNTS[2].fetch_add(1, Relaxed);
             return;
         }
@@ -1787,7 +1789,7 @@ pub(crate) fn prepare_alias_migration(
     }
     if pending.is_none() {
         // Reserve no more than 4 candidates, each at most 16 MiB.
-        if footprint(&r.desc).is_none_or(|f| f.size > 16 << 20)
+        if footprint(&r.desc).is_none_or(|f| f.size > 16 << 20 || !crate::residency::replacement_room(f.size))
             || ALIAS_PENDING_COUNT.fetch_update(Relaxed, Relaxed, |n| (n < 4).then_some(n + 1)).is_err()
         {
             return None;
@@ -1816,6 +1818,22 @@ pub(crate) fn prepare_alias_migration(
 fn alias_migration_ready(submitted: u64, started: u64, finished: u64, old_refs: usize, new_refs: usize, old_com: u32) -> bool {
     submitted != 0 && submitted <= finished && started == finished
         && old_refs == 1 && new_refs == 1 && old_com == 1
+}
+
+#[cfg(any(windows, test))]
+fn alias_candidate_reclaimable(submitted: u64, finished: u64, copies: usize, receipts: usize, com: u32) -> bool {
+    submitted <= finished && copies == 1 && receipts == 1 && com == 1
+}
+
+#[cfg(test)]
+#[test]
+fn alias_candidate_pressure_reclaim_preserves_recorded_or_inflight_copy() {
+    assert!(alias_candidate_reclaimable(0, 0, 1, 1, 1));
+    assert!(alias_candidate_reclaimable(5, 5, 1, 1, 1));
+    assert!(!alias_candidate_reclaimable(6, 5, 1, 1, 1));
+    assert!(!alias_candidate_reclaimable(0, 5, 2, 1, 1));
+    assert!(!alias_candidate_reclaimable(0, 5, 1, 2, 1));
+    assert!(!alias_candidate_reclaimable(0, 5, 1, 1, 2));
 }
 
 #[cfg(test)]
@@ -1874,6 +1892,19 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
                 }
                 crate::descriptor::texture_made(this as usize);
+            } else if crate::residency::on()
+                && alias_candidate_reclaimable(
+                    p.submitted.load(std::sync::atomic::Ordering::Acquire),
+                    crate::host::submissions().1,
+                    std::sync::Arc::strong_count(&p.copy),
+                    std::sync::Arc::strong_count(&p.submitted),
+                    crate::host::references(&p.copy.texture),
+                )
+                && !crate::residency::replacement_room(p.copy.bytes)
+            {
+                // Only unpublished, unreferenced candidates. The visible
+                // generation and the normal alias copy path remain intact.
+                *pending = None;
             }
         }
     }
@@ -1891,7 +1922,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && crate::host::references(&old.texture) == 1
         })
         && !crate::texture::host_wrote(this as usize)
-        && alias_of(this).is_some();
+        && alias_of(this).is_some()
+        && crate::residency::replacement_room(footprint(&r.desc).map_or(u64::MAX, |f| f.size));
     if migrate {
         let clear = r.host.clear.as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
@@ -1973,6 +2005,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             base = base_level(&r.desc, first.saturating_add(r.host.reduced.load(Relaxed)));
             // The store has its larger levels: made whole at once.
             if over_cap(&r.desc) == 0
+                && r.host.reduced.load(Relaxed) == 0
                 && base > 0
                 && tiled.is_none()
                 && let Some(found) = stored_levels(r, first)
@@ -2120,8 +2153,11 @@ pub(crate) static REDUCED_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { s
 #[cfg(windows)]
 pub(crate) fn reduce_levels(address: u64, desc: &[u32; 14], levels: u32) {
     let Some(this) = texture_at(address, desc) else { return };
-    resource(this).host.reduced.store(levels, std::sync::atomic::Ordering::Relaxed);
-    REDUCED_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Count transitions, not the same request made repeatedly by bindless slots.
+    let reduced = &resource(this).host.reduced;
+    if reduced.fetch_max(levels, std::sync::atomic::Ordering::Relaxed) < levels {
+        REDUCED_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
@@ -2657,7 +2693,11 @@ pub(crate) fn let_go_idle() {
                 let target = if queue_eviction_on() {
                     queue_eviction_target(budget, used, queue_room_line(budget))
                 } else { 0 };
-                if target != 0 && limit == u64::MAX {
+                if crate::residency::on() && crate::residency::dual_segment_pressure(memory) {
+                    // Shorten only idle, unreferenced texture retention; the
+                    // existing fence, Arc and COM ownership checks still apply.
+                    (idle.min(1_000), if limit == u64::MAX { 512 << 20 } else { limit.max(target).min(512 << 20) })
+                } else if target != 0 && limit == u64::MAX {
                     (idle.min(3_000), target)
                 } else if target != 0 {
                     (idle.min(3_000), limit.max(target))

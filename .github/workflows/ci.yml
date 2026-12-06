@@ -79,6 +79,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: L10 Wave64 FP16 partner mask regression
         run: cargo test -p victory-shader --lib --locked half_sum_partner_mask_covers_all_six_wave64_steps
+      - name: P0 memory policy and alias regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked residency::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked pressure_spares
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked window_budget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked alias_candidate_pressure_reclaim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::
