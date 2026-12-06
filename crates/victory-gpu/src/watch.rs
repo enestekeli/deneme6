@@ -2664,6 +2664,12 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
+    /// A clean range can be checked one bitmap word at a time without
+    /// enumerating each set bit. Preserve the empty-range result of count().
+    fn covers(&self, first: usize, last: usize) -> bool {
+        first >= last || self.0.all(first, last)
+    }
+
     /// Whether it was not there.
     fn insert(&self, block: usize) -> bool {
         self.0.set_was(block) == Some(false)
@@ -2719,6 +2725,21 @@ impl Iterator for BitsOf {
         self.0 &= self.0 - 1;
         Some(bit)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clean_bitmap_covers_partial_words_and_gaps() {
+    let blocks = Blocks::new();
+    blocks.insert_all(61..132);
+    assert!(blocks.covers(61, 132));
+    assert!(blocks.covers(64, 128));
+    assert!(blocks.covers(132, 132));
+    assert!(!blocks.covers(60, 132));
+    assert!(!blocks.covers(61, 133));
+    blocks.remove(98);
+    assert!(!blocks.covers(61, 132));
+    assert!(blocks.covers(99, 132));
 }
 
 /// Whether a write fault opens the view that was written and leaves the
@@ -3168,7 +3189,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if g.clean.covers(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())

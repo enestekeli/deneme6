@@ -1746,7 +1746,8 @@ fn create() -> windows::core::Result<Host> {
         // Native Windows scheduling experiment. Do not change OS-wide
         // HAGS, TDR or process settings. Query/create failure keeps NORMAL.
         let high = crate::indirect::amd(&device)
-            && std::env::var_os("VICTORY_AMD_DRAW_HIGH").is_some_and(|v| v == "1");
+            && std::env::var_os("VICTORY_AMD_DRAW_HIGH").is_some_and(|v| v == "1")
+            && queue_high_supported(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
         let priority = if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 };
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -3531,6 +3532,26 @@ fn relay_exact() -> bool {
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+}
+
+/// A driver explicitly rejecting HIGH should not pay for a failed queue
+/// creation. On older drivers without this query, keep the existing
+/// create-and-retry policy.
+fn queue_high_supported(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> bool {
+    let mut support = D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY {
+        CommandListType: kind,
+        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 as u32,
+        ..Default::default()
+    };
+    // SAFETY: feature data matches the queried D3D12 feature and size.
+    let queried = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_COMMAND_QUEUE_PRIORITY, (&raw mut support).cast(), size_of_val(&support) as u32)
+    };
+    let allowed = queried.is_err() || support.PriorityForTypeIsSupported.as_bool();
+    if !allowed {
+        tracing::info!(?kind, "driver reports HIGH queue priority unsupported; using NORMAL");
+    }
+    allowed
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -6200,7 +6221,9 @@ impl Host {
                 // A normal-priority dedicated copy queue is preferable to
                 // drawing-queue fallback when the driver rejects HIGH.
                 let amd = crate::indirect::amd(&self.device);
-                let priority = if amd && std::env::var_os("VICTORY_AMD_COPY_NORMAL").is_some_and(|v| v == "1") {
+                let priority = if (amd && std::env::var_os("VICTORY_AMD_COPY_NORMAL").is_some_and(|v| v == "1"))
+                    || !queue_high_supported(&self.device, D3D12_COMMAND_LIST_TYPE_COPY)
+                {
                     D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
                 } else {
                     D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0

@@ -849,7 +849,7 @@ impl Presentation {
         if self.ml {
             camera::clear();
         }
-        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
+        let Some(input) = take_inputs().filter(|i| direct_dimensions(i.frame.render, display)) else {
             self.disable(chain);
             return false;
         };
@@ -1061,6 +1061,19 @@ pub(crate) fn direct_requested() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN_DIRECT").is_some_and(|v| v == "1"))
 }
 
+/// The direct SDK path uses signed display rectangles and 2D textures.
+fn direct_dimensions(render: [u32; 2], display: [u32; 2]) -> bool {
+    render.into_iter().zip(display).all(|(r, d)| r != 0 && r <= d && i32::try_from(d).is_ok())
+}
+
+#[test]
+fn direct_dimensions_reject_invalid_sdk_rectangles() {
+    assert!(direct_dimensions([1280, 720], [1920, 1080]));
+    assert!(!direct_dimensions([0, 720], [1920, 1080]));
+    assert!(!direct_dimensions([1921, 720], [1920, 1080]));
+    assert!(!direct_dimensions([1, 1], [u32::MAX, 1]));
+}
+
 fn direct_pace_delay(ms: f32, elapsed: std::time::Duration) -> std::time::Duration {
     use std::time::Duration;
     if !ms.is_finite() || !(1.0..=250.0).contains(&ms) {
@@ -1244,6 +1257,7 @@ impl Direct {
         if code != OK {
             tracing::warn!(code, "native direct FG configuration refused; ordinary frames only");
             self.blocked = true;
+            self.reset_history();
             return None;
         }
         let mut barriers = Vec::new();
@@ -1259,7 +1273,9 @@ impl Direct {
         let code = g.dispatch(&mut prep.header);
         if code != OK {
             tracing::warn!(code, "native direct FG Prepare failed");
-            self.blocked = true; return None;
+            self.blocked = true;
+            self.reset_history();
+            return None;
         }
         self.next_id += 1;
         self.last_frame = Some(frame);
@@ -1294,7 +1310,9 @@ impl Direct {
         let code = g.dispatch(&mut dispatch.header);
         if code != OK {
             tracing::warn!(code, "native direct FG dispatch failed");
-            self.blocked = true; return None;
+            self.blocked = true;
+            self.reset_history();
+            return None;
         }
         // Never present the reset/first frame as an interpolated frame.
         (!reset && dispatch.count == 1).then_some(output)
