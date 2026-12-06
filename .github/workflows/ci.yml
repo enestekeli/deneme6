@@ -70,6 +70,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked descriptor::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: LARP native copy and retirement regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked adjacent_send
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked retire_shard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::
