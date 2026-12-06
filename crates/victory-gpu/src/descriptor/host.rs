@@ -13,6 +13,11 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+fn mirror_shadow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_SHADOW").is_some_and(|v| v == "1"))
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -327,6 +332,9 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// CPU shadow of stride/kind and title address, only for the first
+    /// 65536 canonical slots to bound additional RAM on smaller systems.
+    stride_shadow: Box<[(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU64)]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2261,6 +2269,11 @@ impl HostHeap {
             next: Mutex::new((0, DynamicBits::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            stride_shadow: if strides.is_some() && mirror_shadow_on() {
+                (0..count.min(65536)).map(|_| Default::default()).collect()
+            } else {
+                Box::new([])
+            },
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -3344,10 +3357,19 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
-            write_view_address(*data, index, view);
+            let packed = stride.unwrap_or(0) | kind;
+            let address = view.and_then(view_address).unwrap_or(0);
+            let (write_stride, write_address) = self.stride_shadow.get(index as usize).map_or((true, true), |(s, a)| {
+                use std::sync::atomic::Ordering::Relaxed;
+                (s.swap(packed, Relaxed) != packed, a.swap(address, Relaxed) != address)
+            });
+            if write_stride {
+                // SAFETY: inside the mapping; a dword, either value is one the slot had.
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(packed) };
+            }
+            if write_address {
+                write_view_address(*data, index, address);
+            }
         }
         let was = if stride.is_some() {
             self.buffers.put(index);
@@ -4640,12 +4662,11 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
 /// after the strides in the mapping at `data`
 /// (`victory_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
 /// computed index and read its address as a pointer read it there.
-fn write_view_address(data: usize, index: u32, view: Option<&View>) {
+fn write_view_address(data: usize, index: u32, address: u64) {
     use victory_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
     if index >= SLOT_STRIDES_COUNT {
         return;
     }
-    let address = view.and_then(view_address).unwrap_or(0);
     let at = (data + VIEW_ADDRESSES as usize) as *mut u32;
     // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read it
     // while we write (each dword is one the slot had or has).
