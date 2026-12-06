@@ -2696,6 +2696,9 @@ fn spare_most() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
     });
+    if crate::residency::critical_commit() {
+        return 0;
+    }
     spare_limit(asked, keep_freed(), crate::residency::limited_host_ram())
 }
 
@@ -2744,10 +2747,10 @@ impl<T> Spare<T> {
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+        let Some(bytes) = self.bytes.checked_add(size).filter(|&n| n <= most) else {
             return Some(thing);
-        }
-        self.bytes += size;
+        };
+        self.bytes = bytes;
         self.kept.push((thing, size));
         None
     }
@@ -13459,6 +13462,16 @@ mod spare {
             assert_eq!(spare_limit(Some(0), keep, limited), 0);
         }
         assert_eq!(spare_limit(Some(u64::MAX), true, false), u64::MAX);
+    }
+
+    #[test]
+    fn spare_admission_rejects_overflow_without_mutation() {
+        let mut spare = Spare::new();
+        assert_eq!(spare.give(1, u64::MAX, u64::MAX), None);
+        assert_eq!(spare.give(2, 1, u64::MAX), Some(2));
+        assert_eq!(spare.bytes, u64::MAX);
+        assert_eq!(spare.take(u64::MAX), Some(1));
+        assert_eq!(spare.bytes, 0);
     }
 
     /// Kept things come back by size, the last given first, and nothing is

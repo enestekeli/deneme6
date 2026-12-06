@@ -98,6 +98,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked journal_idle_snapshot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked ambient_dispatch_size
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked spare_admission_rejects_overflow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::

@@ -410,6 +410,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 #[cfg(windows)]
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
+    /// Successfully verified prefix. Pending::made is a OnceLock; a
+    /// completed host pipeline cannot become unmade. The registry only appends.
+    verified: usize,
     /// Every one of `pipelines` has a host pipeline.
     whole: bool,
     /// One could not be made, of so many (0: none).
@@ -421,6 +424,7 @@ struct Builder {
 #[cfg(windows)]
 static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     pipelines: Vec::new(),
+    verified: 0,
     whole: false,
     off: 0,
     rests: 0,
@@ -492,7 +496,7 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    let missing: Vec<String> = b.pipelines[b.verified..].iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
     if !missing.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
@@ -508,6 +512,7 @@ pub(crate) fn builder_runs() -> bool {
         pipelines = b.pipelines.len(),
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
+    b.verified = b.pipelines.len();
     b.whole = true;
     true
 }

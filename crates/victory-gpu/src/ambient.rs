@@ -34,7 +34,7 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -612,14 +612,30 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
 }
 
+/// The shader uses 8x8x2 groups for variable-sized images and volumes.
+fn valid_dispatch_size(size: [u32; 2], slices: u32) -> bool {
+    let max = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    size.into_iter().all(|n| n != 0 && n.div_ceil(8) <= max)
+        && slices != 0 && slices.div_ceil(2) <= max
+}
+
+#[cfg(test)]
+#[test]
+fn ambient_dispatch_size_rejects_zero_and_oversized_groups() {
+    let max = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    assert!(valid_dispatch_size([1920, 1080], 1));
+    assert!(valid_dispatch_size([max * 8, 8], max * 2));
+    assert!(!valid_dispatch_size([max * 8 + 1, 8], 1));
+    assert!(!valid_dispatch_size([8, 0], 1));
+    assert!(!valid_dispatch_size([8, 8], 0));
+    assert!(!valid_dispatch_size([8, 8], max * 2 + 1));
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
-    let Some(pass) = pass() else {
-        return false;
-    };
     let (level, constant) = match set() {
         Set::Off => return false,
         Set::Estimate(level) => (level, 0.0f32),
@@ -637,13 +653,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Reflect && (constant > 0.0 || reflect() == 0.0) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 4 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
-        }
+    if !valid_dispatch_size(views.size, views.slices) || (role == Role::Resolve && views.depth.is_none()) {
+        return false;
+    }
+    // Do not initialize seven PSOs and their buffers for a disabled role
+    // or a view that cannot legally be dispatched.
+    let Some(pass) = pass() else {
+        return false;
+    };
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1)).is_ok() {
+        tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
