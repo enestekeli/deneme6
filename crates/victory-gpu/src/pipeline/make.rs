@@ -100,7 +100,7 @@ impl Pending {
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             compute: graphics.is_none() && !shaders.is_empty(),
-            lasting: shaders.iter().any(|s| lasting_shader(&s.stage, &s.hash)),
+            lasting: shaders.iter().any(|s| lasting_shader(s.stage, &s.hash)),
             dropped_once: AtomicBool::new(false),
             shaders,
             graphics,
@@ -616,7 +616,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now): 0 graphics, 1 screen passes, 2 compute.
+    // taken by a thread waiting now): 0 graphics, 1 screen, 2 compute, 3 retry.
     static SPENT: [Mutex<(u64, Duration)>; 4] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 4];
     let spent_of = &SPENT[bucket];
     let (left, charged) = {

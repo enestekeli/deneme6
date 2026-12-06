@@ -7632,7 +7632,7 @@ impl Host {
         {
             let _p2_rf = crate::phase2_prof::span(crate::phase2_prof::t::SUB_REFRESH_FRONT);
             if refresh_front() {
-                batch.refresh_front(runs, &parts);
+                batch.refresh_front(runs, parts);
             } else if ahead_of_writes() {
                 batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             }
