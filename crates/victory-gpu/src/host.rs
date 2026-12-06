@@ -3580,9 +3580,16 @@ impl CompareRecording {
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetComputeRootUnorderedAccessView(3, self.differs.GetGPUVirtualAddress());
+            let mut bound = None;
             for (buffer, before, span, size, at, mode) in &self.jobs {
-                list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                // Consecutive spans of the same copy share both root
+                // bindings. card_pass changes constants only.
+                let key = (buffer.as_raw(), before.as_raw());
+                if bound != Some(key) {
+                    list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                    bound = Some(key);
+                }
                 crate::phase2_prof::inc(crate::phase2_prof::c::COM_DISPATCH);
                 crate::phase2_prof::inc(crate::phase2_prof::c::CB_COMPARE_PASSES);
                 crate::phase2_prof::inc_by(crate::phase2_prof::c::CB_COMPARE_BYTES, u64::from(span.pieces) * 65536);
@@ -3808,6 +3815,33 @@ fn late_writes() -> bool {
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+
+/// Normalize an owned declared range list in place; identical to the
+/// previous sorted/merged scratch vectors, without a second allocation.
+fn merge_card_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut n = 0usize;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if n != 0 && from <= ranges[n - 1].1 {
+            ranges[n - 1].1 = ranges[n - 1].1.max(to);
+        } else {
+            ranges[n] = (from, to);
+            n += 1;
+        }
+    }
+    ranges.truncate(n);
+}
+
+#[test]
+fn merge_card_ranges_preserves_union_and_order() {
+    let mut ranges = vec![(20, 30), (0, 3), (3, 8), (5, 6), (25, 40), (50, 51)];
+    merge_card_ranges(&mut ranges);
+    assert_eq!(ranges, vec![(0, 8), (20, 40), (50, 51)]);
+    let mut empty = Vec::new();
+    merge_card_ranges(&mut empty);
+    assert!(empty.is_empty());
+}
 
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
@@ -6045,18 +6079,10 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+        for (shadow, mut ranges) in declared {
+            merge_card_ranges(&mut ranges);
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            for (from, to) in spans {
+            for (from, to) in ranges {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };

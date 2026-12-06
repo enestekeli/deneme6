@@ -58,6 +58,8 @@ pub(crate) struct Heap {
     #[cfg(windows)]
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     #[cfg(windows)]
+    generation: u64,
+    #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
@@ -989,27 +991,35 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// Capture a title heap generation before accepting deferred card steps.
+#[cfg(windows)]
+pub(crate) fn heap_generation(heap: usize) -> Option<u64> {
+    with_heap(heap, |h| h.generation)
+}
+
 /// Runs `f` with a lookup closure under a single `SHADER_HEAPS` read lock,
 /// avoiding thousands of per-slot `RwLock` acquisitions during `card_steps`.
 #[cfg(windows)]
 pub(crate) fn constant_slots_batch(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     base_gpu: u64,
-    mut visit: impl FnMut(&mut dyn FnMut(usize, u32, u64, u32)),
+    mut visit: impl FnMut(&mut dyn FnMut(usize, u64, u32, u64, u32)),
 ) {
     let heaps = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_HEAPS_R, &SHADER_HEAPS);
-    let mut last_heap: (usize, Option<&host::HostHeap>) = (0, None);
-    let mut set_slot = |heap: usize, index: u32, offset: u64, size: u32| {
-        let host = if heap == last_heap.0 {
+    let mut last_heap: ((usize, u64), Option<&host::HostHeap>) = ((0, 0), None);
+    let mut set_slot = |heap: usize, generation: u64, index: u32, offset: u64, size: u32| {
+        let key = (heap, generation);
+        let host = if key == last_heap.0 {
             last_heap.1
         } else {
             let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
                 // SAFETY: registered heaps are live while `SHADER_HEAPS` is locked.
-                unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref())
+                let title = unsafe { &*(heap as *const Heap) };
+                (title.generation == generation).then(|| title.host.get()).flatten().and_then(|h| h.as_ref())
             } else {
                 None
             };
-            last_heap = (heap, found);
+            last_heap = (key, found);
             found
         };
         if let Some(host) = host {
@@ -2324,6 +2334,11 @@ pub(crate) extern "system" fn create_heap(
         memory,
         #[cfg(windows)]
         host: std::sync::OnceLock::new(),
+        #[cfg(windows)]
+        generation: {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        },
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]

@@ -136,3 +136,9 @@ No shader archives, compiler cache formats or pipeline caches changed. Native bu
 - Added focused classification and wait-budget regression; Windows CI and native visual benchmark pending.
 
 - Deferred descriptor texture flip/retry ownership is now heap-local (Weak callback mailbox), removing global pointer-based dispatch and preventing stale heap generation reuse across asynchronous upload and OFF_LINE submission. This is a descriptor lifetime prerequisite, not a complete producer/sender split. No GPU test or shader cache changes.
+
+### December 7: ordered sender / OFF_LINE follow-up
+
+- OFF_LINE card-step batches capture a title heap generation once per unique heap during producer planning (before accepting the plan), and validate address plus generation on sender lookup under SHADER_HEAPS. Missing heap during planning falls back to the normal path; a destroyed/recreated heap does not receive the old batch. This guards the planning-to-sender interval, not a general guest descriptor lifetime redesign.
+- Compare recording reuses identical consecutive root SRV/UAV bindings. Card range preparation merges owned ranges in place without cloning/scratch allocation. Focused range-union test added; slot partition test updated for generation metadata. No change to dispatch ordering, fence ownership, or dirty range semantics.
+- Full upload/hash handoff remains blocked by the QUEUE_ORDER and fetch fallback dependency; this patch does not move queue execution, remove barriers or claim full SUBMIT_SPLIT/OFF_LINE parity. No runtime benchmark or shader cache change.

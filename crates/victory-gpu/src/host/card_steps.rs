@@ -814,7 +814,7 @@ enum To {
     /// A host copy, and the title address.
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
-    Slot(usize, u32),
+    Slot(usize, u64, u32),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -933,14 +933,14 @@ pub(super) struct Slots {
     ops: [Vec<SlotOp>; 4],
 }
 
-type SlotOp = (usize, u32, u64, u32);
+type SlotOp = (usize, u64, u32, u64, u32);
 
 /// Keep every write to a descriptor on the same worker and in original
 /// order, without having each worker scan every operation.
 fn partition_slots(ops: impl Iterator<Item = SlotOp>, parts: usize) -> [Vec<SlotOp>; 4] {
     let mut batches = std::array::from_fn(|_| Vec::new());
     for op in ops {
-        batches[op.1 as usize / 4 % parts].push(op);
+        batches[op.2 as usize / 4 % parts].push(op);
     }
     batches
 }
@@ -960,8 +960,8 @@ impl Slots {
         crate::land::each_under(parts, &|part| {
             if self.ops[part].is_empty() { return; }
             crate::descriptor::constant_slots_batch(&self.between, self.gpu, |set_slot| {
-                for &(heap, index, at, len) in &self.ops[part] {
-                    set_slot(heap, index, at, len);
+                for &(heap, generation, index, at, len) in &self.ops[part] {
+                    set_slot(heap, generation, index, at, len);
                 }
             });
         });
@@ -970,7 +970,7 @@ impl Slots {
 
 #[test]
 fn slot_partition_preserves_repeated_descriptor_order() {
-    let ops = [(1, 4, 10, 16), (2, 0, 20, 16), (1, 4, 30, 16), (1, 5, 40, 16)];
+    let ops = [(1, 11, 4, 10, 16), (2, 22, 0, 20, 16), (1, 11, 4, 30, 16), (1, 11, 5, 40, 16)];
     let batches = partition_slots(ops.into_iter(), 4);
     assert_eq!(batches[0], vec![ops[1]]);
     assert_eq!(batches[1], vec![ops[0], ops[2], ops[3]]);
@@ -1103,6 +1103,7 @@ impl Host {
             all
         };
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
+        let mut heap_generations: HashMap<usize, u64> = HashMap::default();
         let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = PERSISTENT_MAPPED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1188,7 +1189,16 @@ impl Host {
                 _ => {
                     crate::phase2_prof::inc(crate::phase2_prof::c::CS_FILLS);
                     match targets[i].take() {
-                        Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                        Some(FillTo::Slot(heap, index)) => {
+                            let generation = match heap_generations.entry(heap) {
+                                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let generation = crate::descriptor::heap_generation(heap).ok_or("descriptor heap no longer exists")?;
+                                    *entry.insert(generation)
+                                }
+                            };
+                            To::Slot(heap, generation, index)
+                        },
                         Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                         None => continue,
                     }
@@ -1293,7 +1303,7 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 4 };
         let batches = partition_slots(ops.iter().filter_map(|op| match &op.to {
-            To::Slot(heap, index) => Some((*heap, *index, op.at, op.len as u32)),
+            To::Slot(heap, generation, index) => Some((*heap, *generation, *index, op.at, op.len as u32)),
             _ => None,
         }), parts);
         let slots = if batches.iter().all(Vec::is_empty) {
