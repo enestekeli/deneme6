@@ -188,7 +188,9 @@ fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()>
         if written == bytes.len() {
             break Ok(());
         }
-        match out.write(&bytes[written..]) {
+        const CHUNK: usize = 1 << 20;
+        let end = written.saturating_add(CHUNK).min(bytes.len());
+        match out.write(&bytes[written..end]) {
             Ok(0) => break Err(Error::from(ErrorKind::WriteZero)),
             Ok(n) => written += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -588,6 +590,24 @@ mod tests {
             assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [11, 12]);
             assert_eq!(book.lock().unwrap().added, 0);
         }
+    }
+
+    #[test]
+    fn cache_append_never_requests_more_than_one_mib() {
+        struct Sink(usize);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= 1 << 20);
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut pending = vec![7; (2 << 20) + 13];
+        let mut sink = Sink(0);
+        append_bytes(&mut sink, &mut pending).unwrap();
+        assert_eq!(sink.0, (2 << 20) + 13);
+        assert!(pending.is_empty());
     }
 
     #[test]
