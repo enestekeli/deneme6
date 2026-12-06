@@ -80,7 +80,7 @@ fn append_shaders(mut out: impl Write, pending: &mut VecDeque<PendingShader>) ->
     while let Some(shader) = pending.front_mut() {
         write_progress(&mut out, &shader.header, &mut shader.header_at)?;
         write_progress(&mut out, &shader.container, &mut shader.body_at)?;
-        pending.pop_front();
+        let _ = pending.pop_front();
     }
     Ok(())
 }
