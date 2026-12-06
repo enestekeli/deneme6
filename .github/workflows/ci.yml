@@ -89,6 +89,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked shader_cache::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: L12-L15 focused pacing, wait, join and storage tests
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked direct_pacing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked a_graphics_wait_slice
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked empty_join_edges
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked staging_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Asset policy
         if: always()
         run: cargo test -p xtask --locked policy::tests::repository_passes_policy
