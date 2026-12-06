@@ -411,21 +411,62 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
     } else {
         idle_most()
     };
-    for (i, host) in lists.enumerate() {
-        if !ran.contains(&i)
-            || host.should_retire()
-            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= limit
-        {
-            continue;
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *BATCH.get_or_init(|| std::env::var_os("VICTORY_LIST_REUSE_BATCH").is_some_and(|v| v == "1")) {
+        let mut lists = lists.enumerate();
+        loop {
+            let available = {
+                let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                limit.saturating_sub(idle.lists.len()).min(8)
+            };
+            if available == 0 {
+                // Exhaust the iterator: recycle_landed's mapping retires
+                // the resources even for lists that will not be pooled.
+                for _ in lists {}
+                break;
+            }
+            let mut ready = Vec::with_capacity(available);
+            for (i, host) in lists.by_ref() {
+                if !ran.contains(&i) || host.should_retire() { continue; }
+                host.reset();
+                let bytes = host.scratch_kept();
+                ready.push(Idle(host, bytes));
+                if ready.len() == available { break; }
+            }
+            if ready.is_empty() { break; }
+            let mut rejected = Vec::new();
+            {
+                let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                for item in ready {
+                    let bytes = item.1;
+                    if idle.lists.len() < limit && idle.bytes.saturating_add(bytes) <= IDLE_BYTES {
+                        idle.lists.push(item);
+                        idle.bytes += bytes;
+                    } else {
+                        rejected.push(item);
+                    }
+                }
+            }
+            // COM releases must not occur inside the pool mutex.
+            drop(rejected);
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
-            idle.lists.push(Idle(host, bytes));
-            idle.bytes += bytes;
+    } else {
+        for (i, host) in lists.enumerate() {
+            if !ran.contains(&i)
+                || host.should_retire()
+                || IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= limit
+            {
+                continue;
+            }
+            // As the title's reset does: what the list kept for its commands
+            // goes, its allocators stay.
+            host.reset();
+            let bytes = host.scratch_kept();
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
+                idle.lists.push(Idle(host, bytes));
+                idle.bytes += bytes;
+            }
         }
     }
     let window = trim_ms();
