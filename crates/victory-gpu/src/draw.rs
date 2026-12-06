@@ -3939,7 +3939,10 @@ impl State {
                 once!("no stand-in for the indirect light: no depth SRV");
                 return false;
             };
-            if (seen.Width, seen.Height) != (of.Width, of.Height) {
+            if seen.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || seen.DepthOrArraySize != 1 || seen.SampleDesc.Count != 1
+                || (seen.Width, seen.Height) != (of.Width, of.Height)
+            {
                 once!("no stand-in for the indirect light: depth and output sizes differ");
                 return false;
             }
@@ -3949,10 +3952,13 @@ impl State {
             // the unused depth parameter violates the root signature's SRV type.
             None
         };
+        if of.SampleDesc.Count != 1 || of.Width == 0 || of.Width > u64::from(u32::MAX) || of.Height == 0 {
+            return false;
+        }
         if role == Role::Reflect {
             // (Float RGB: R32G32B32A32, R16G16B16A16, R11G11B10.)
             let float = matches!(of.Format.0, 2 | 10 | 26);
-            if !float || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            if !float || of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || of.DepthOrArraySize != 1 {
                 once!(format = of.Format.0, width = of.Width, height = of.Height, float, "unsupported reflection output view; indirect-light stand-in omitted");
                 return false;
             }
@@ -3966,7 +3972,9 @@ impl State {
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha) {
+        if of.Format.0 != format || volume != matches!(role, Role::Air | Role::Alpha)
+            || (!volume && (of.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || of.DepthOrArraySize != 1))
+        {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -3976,6 +3984,38 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
         })
+    }
+
+    /// Resolve the title record and the actual bound host slot together.
+    /// Do not map an unset root or a sampler table to view slot zero.
+    fn lighting_table_binding(
+        &self,
+        t: &crate::pipeline::Translated,
+        compute: bool,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(View, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let title = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))?;
+        let heap = title.host()?;
+        t.used.iter().find(|u| {
+            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })?;
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let base = table.checked_sub(title.start)?;
+        if title.samplers() || base % 32 != 0 || title.index(table).is_none() {
+            return None;
+        }
+        let address = table.checked_add(u64::from(offset) * 4)?;
+        title.index(address)?;
+        let view = crate::descriptor::view(address)?;
+        if !matches!((&view, kind), (View::Shader(..), ResourceType::Srv) | (View::Unordered(..), ResourceType::Uav)) {
+            return None;
+        }
+        let fresh = self.ambient_tables.iter().find(|m| m.0 == slot).map(|m| m.1);
+        let index = lighting_slot_index(u32::try_from(base).ok()?, offset, fresh, heap.count(), heap.table_slot_count())?;
+        Some((view, heap.gpu_handle(index)))
     }
 
     /// The view a shader of the bound pipeline reads through a table, at
@@ -3989,26 +4029,15 @@ impl State {
         kind: ResourceType,
         (slot, offset): (u8, u32),
     ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
-        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
-        t.used.iter().find(|u| {
-            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
-        })?;
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return None;
-        };
-        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-            View::Shader(r, _) if kind == ResourceType::Srv => r,
-            View::Unordered(r, ..) if kind == ResourceType::Uav => r,
+        let (view, handle) = self.lighting_table_binding(t, compute, kind, (slot, offset))?;
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
             _ => return None,
-        };
-        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
-            Some(m) => m.1,
-            None => self.user_value(compute, slot, RootType::Table, 0),
         };
         let host = crate::resource::host_resource(resource as This)?;
         // SAFETY: a live resource.
         let desc = unsafe { host.GetDesc() };
-        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        Some((desc, handle))
     }
 
     /// The place in the bound view heap of the view a shader of the bound
@@ -4021,15 +4050,7 @@ impl State {
         kind: ResourceType,
         (slot, offset): (u8, u32),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
-        t.used.iter().find(|u| {
-            u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
-        })?;
-        let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
-            Some(m) => m.1,
-            None => self.user_value(compute, slot, RootType::Table, 0),
-        };
-        Some(heap.gpu_handle((start + offset * 4) / 32))
+        self.lighting_table_binding(t, compute, kind, (slot, offset)).map(|(_, handle)| handle)
     }
 
     /// The light probe after a draw or dispatch (`crate::lightprobe`).
@@ -6238,9 +6259,41 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+// Pure checked arithmetic for the auxiliary lighting/probe binding path.
+// Host table offsets are bytes; native view entries are eight dwords each.
+fn lighting_slot_index(base: u32, offset: u32, fresh: Option<u32>, canonical: u32, total: u32) -> Option<u32> {
+    if base % 32 != 0 || offset % 8 != 0 {
+        return None;
+    }
+    let start = fresh.unwrap_or(base);
+    if start % 32 != 0 {
+        return None;
+    }
+    let first = start / 32;
+    let index = start.checked_add(offset.checked_mul(4)?)? / 32;
+    if fresh.is_some() {
+        (first >= canonical && index < total).then_some(index)
+    } else {
+        (index < canonical).then_some(index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{next_texture_recheck, recheck_wait_frames, staging_budget_per_frame};
+
+    #[test]
+    fn lighting_binding_checks_canonical_and_snapshot_slots() {
+        use super::lighting_slot_index as slot;
+        assert_eq!(slot(32, 8, None, 8, 16), Some(2));
+        assert_eq!(slot(7 * 32, 8, None, 8, 16), None);
+        assert_eq!(slot(7 * 32, 8, Some(8 * 32), 8, 16), Some(9));
+        assert_eq!(slot(0, 0, Some(7 * 32), 8, 16), None);
+        assert_eq!(slot(0, 8, Some(15 * 32), 8, 16), None);
+        assert_eq!(slot(1, 0, None, 8, 16), None);
+        assert_eq!(slot(0, 1, None, 8, 16), None);
+        assert_eq!(slot(0, u32::MAX - 7, None, 8, 16), None);
+    }
 
     #[test]
     fn texture_rechecks_do_not_stretch_with_slow_frames() {

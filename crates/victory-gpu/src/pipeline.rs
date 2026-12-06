@@ -154,6 +154,11 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+fn reference_visual_shader(hash: &str) -> bool {
+    matches!(hash, "6871d6e4b3ac9a10" | "926c46bab3b86bd6" | "0aa7934094794dbf")
+}
+
+#[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -173,6 +178,32 @@ impl Shader {
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    }
+                }
+                // Reference PR #183 uses a different descriptor ABI. Collect
+                // only these three shaders when requested, without changing
+                // translation or the shader cache.
+                if reference_visual_shader(&self.hash)
+                    && let Some(dir) = std::env::var_os("VICTORY_VISUAL_SHADER_AUDIT").filter(|v| !v.is_empty() && v != "0")
+                {
+                    let dir = std::path::PathBuf::from(dir);
+                    let saved = (|| -> std::io::Result<()> {
+                        std::fs::create_dir_all(&dir)?;
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container)?;
+                        let report = match &done {
+                            Ok(t) => {
+                                std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil)?;
+                                format!("stage={}\nhash={}\nthreads={:?}\nused={:#?}\n", self.stage, self.hash, t.threads, t.used)
+                            }
+                            Err(e) => format!("stage={}\nhash={}\ntranslation_error={}\n", self.stage, self.hash, e),
+                        };
+                        std::fs::write(dir.join(format!("{stem}.txt")), report)
+                    })();
+                    if let Err(e) = saved {
+                        tracing::warn!(hash = %self.hash, error = %e, "visual shader audit could not save");
+                    } else {
+                        tracing::info!(hash = %self.hash, "visual shader audit saved");
                     }
                 }
                 if let Ok(t) = &done {

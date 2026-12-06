@@ -2424,6 +2424,11 @@ impl HostHeap {
         self.count
     }
 
+    /// Canonical and dynamic table slots; raw twins are not part of either.
+    pub(crate) fn table_slot_count(&self) -> u32 {
+        self.count.saturating_add(self.dynamic)
+    }
+
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
