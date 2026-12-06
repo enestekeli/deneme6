@@ -1207,16 +1207,20 @@ fn bury_now(finished: u64) {
 }
 
 fn bury_raw(finished: u64) {
+    // Keep extraction and temporary allocation bounded. Drops stay outside
+    // the shard lock and retain the existing fence/lag eligibility rules.
+    const BATCH: usize = 256;
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
-            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            if n == 0 {
-                continue;
-            }
-            retired.drain(..n).collect()
-        };
-        drop(done);
+        loop {
+            let done: Vec<(u64, Retired)> = {
+                let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+                let n = retired.iter().take(BATCH).take_while(|(at, _)| *at <= finished).count();
+                retired.drain(..n).collect()
+            };
+            let count = done.len();
+            drop(done);
+            if count < BATCH { break; }
+        }
     }
 }
 
@@ -4541,7 +4545,7 @@ fn late_helper() {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
             helping.next("helper: looking at what queues hold");
-            crate::queue::release_held(false);
+            crate::queue::release_held_speculative();
             continue;
         };
         // The card first, without the submission lock: the submitting
@@ -4564,7 +4568,7 @@ fn late_helper() {
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
         land();
-        crate::queue::release_held(false);
+        crate::queue::release_held_speculative();
     }
 }
 
