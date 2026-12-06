@@ -27,6 +27,8 @@ mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
+#[cfg(any(windows, test))]
+pub mod audio_mix;
 pub mod prepare;
 pub(crate) mod publish;
 #[cfg(any(windows, test))]
