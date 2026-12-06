@@ -1867,14 +1867,10 @@ fn give_back(v: Vec<u8>) {
 // Entries are already sorted largest first. Never retain more than the
 // byte budget, including the first entry when pressure changed.
 fn snapshot_keep_count(capacities: impl Iterator<Item = usize>, count: usize, budget: usize) -> usize {
-    let mut remaining = budget;
-    let mut kept = 0;
-    for capacity in capacities.take(count) {
-        let Some(next) = remaining.checked_sub(capacity) else { break };
-        remaining = next;
-        kept += 1;
-    }
-    kept
+    capacities.take(count).scan(budget, |remaining, capacity| {
+        *remaining = remaining.checked_sub(capacity)?;
+        Some(())
+    }).count()
 }
 
 #[cfg(test)]
@@ -6210,7 +6206,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    // A diagnostic lookup is read-only. Taking the writer lock here
+    // invalidated every thread's Weak lookup cache despite no map change.
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
