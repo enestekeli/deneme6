@@ -485,6 +485,8 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    /// A successful stride table lookup for this recording and heap binding.
+    heap_table: std::cell::Cell<Option<(usize, [usize; 2], u64)>>,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -1767,6 +1769,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.heap_table.set(None);
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -2023,6 +2026,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.heap_table.set(None);
         self.host_pipeline = 0;
         self.clear_host_roots(None);
         self.vb_dirty = true;
@@ -2907,6 +2911,14 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
         let _p2_hb = crate::phase2_prof::span(crate::phase2_prof::t::HB_STATE_TOTAL);
+        static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fast = *FAST.get_or_init(|| std::env::var_os("VICTORY_FAST_HEAP_TABLES").is_some_and(|v| v == "1"));
+        let recording = std::ptr::from_ref(list) as usize;
+        if fast && let Some((id, heaps, gpu)) = self.heap_table.get()
+            && id == recording && heaps == self.heaps
+        {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -2915,6 +2927,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
+        if fast { self.heap_table.set(Some((recording, self.heaps, gpu))); }
         // One key per list, as textures have: no title resource is there.
         // (`VICTORY_SWEEP_PER_HEAP=1`, codec-d/cool_fox c64fc9b4: one per
         // heap's table of strides, whose GPU address is aligned; tagged so it
