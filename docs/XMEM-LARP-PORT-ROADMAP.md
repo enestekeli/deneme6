@@ -23,11 +23,11 @@ Primary references:
 | X13 | XMEM #457 | DSP speaker filter shape | queued |
 | X14 | XMEM #554 | repeatable benchmark routes | evaluate for final testing only |
 | L01 | LARP #218 | BC7 32-word dictionary reading | staged: f488ceb |
-| L02 | LARP #185 | fast heap table cache, invalidation | queued |
-| L03 | LARP #185 | striped descriptor mirror locks | queued |
-| L04 | LARP #185 | copy queue batching, overlap ordering | queued |
-| L05 | LARP #185 | command list reuse, recycle batching | queued |
-| L06 | LARP #185 | speculative release and bounded COM reaper | queued |
+| L02 | LARP #185 | fast heap table cache, invalidation | staged native cache dce1d7c |
+| L03 | LARP #185 | striped descriptor mirror locks | existing striped locks and bitsets; staged bounded metadata shadow 7c4fcdf/1f52dc6 |
+| L04 | LARP #185 | copy queue batching, overlap ordering | native adjacent upload coalescing 4a89e70; separate source-queue fusion not ported |
+| L05 | LARP #185 | command list reuse, recycle batching | native bounded recycle batching ff57c53; existing single reset path retained |
+| L06 | LARP #185 | speculative release and bounded COM reaper | native speculative helper and bounded retirement extraction 6b2bd2e/2e0a340; not upstream byte-capped reaper |
 | L07 | LARP #183 | lighting binding fixes | evaluate: unmerged Linux evidence |
 | L08 | LARP #183 | water shader fixes | evaluate |
 | L09 | LARP #183 | facial animation fixes | evaluate |
@@ -102,3 +102,12 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 - X10: batch native heap sync tabled counts and fallback check duration by job; no canonical records.rs backend in this fork, so reference touch/reclaim logic is not imported.
 - X11: preserve original per-instruction build allocation lifetime; reuse effects scratch during spill scan only, skip empty phi work, use dense SSA copy/liveness with sparse fallback including NONE. Added dense/sparse regression test. No change to intended shader output; native parity and benchmark unverified.
 - Fast CI now includes list, descriptor, shader IR, alias and policy tests (152325b). Full CI remains manual. No shader cache or assets touched. No FPS gain claimed.
+
+## LARP P0 native batch (#185)
+
+- L02: VICTORY_FAST_HEAP_TABLES=1 caches successful native stride table lookup per State/list/bound heaps, invalidated on set_heaps, replay and State reset. The reference's separate view-shifts table is not present in this native layout.
+- L03: the native Made already has 16384 hashed lock stripes, atomic slot keys and bitmap buffer membership. VICTORY_MIRROR_SHADOW=1 skips redundant WC writes of the full packed stride/kind and resolved address, for at most 65536 canonical slots per heap (about 1 MiB). The initial GPU mapping and shadow are both zeroed. Texture/null/twin ownership semantics unchanged; the reference null-kind shortcut is not imported.
+- L04: VICTORY_COPY_BATCH=1 coalesces immediately adjacent source and destination ranges in the existing native send recording; overlaps and gaps retain their original order. Native upq already batches a submission into its own bounce buffer and coalesces eligible aligned ranges. No direct port of LARP pieces/small/heapfeed queue fusion or enhanced overlap barriers into this different queue topology.
+- L05: VICTORY_LIST_REUSE_BATCH=1 resets completed eligible lists outside the idle pool lock and returns up to eight at once, checking the live count and byte caps under lock. Rejected lists drop outside the lock. Existing landed-retirement mapping is consumed even when the pool is full. No second clear is introduced; current reset path retained.
+- L06: VICTORY_RELEASE_SPECULATIVE=1 allows only the native late helper's speculative drain to hand off on contention; synchronous title fence and present paths retain their existing behavior. Native asynchronous bury already exists; completed retirements now extracted in batches of 256 outside shard locks. This bounds the extraction size, not retained VRAM/bytes, and is not the LARP 64 MiB release-only reaper. Queue lifetime architecture otherwise unchanged.
+- All new experimental switches default off. No measured FPS claims, no game assets or shader cache changes. Fast CI includes the adjacent-send and retirement-shard regressions. Previous X07–X11 run #211: Clippy, alias, list/descriptor and policy passed; IR run cancelled by later commits, so full package green has not yet been established. Native Windows runtime validation pending.
