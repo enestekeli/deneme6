@@ -1817,10 +1817,11 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let reuse = fit.map(|i| pool.swap_remove(i));
+    drop(pool);
+    // A fresh allocation may enter the kernel; never serialize that work
+    // with another recording or submission thread's pool lookup.
+    let mut v = reuse.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -1846,7 +1847,7 @@ fn give_back(v: Vec<u8>) {
     let kept = if crate::host::emergency_pressure() {
         0
     } else if crate::residency::limited_host_ram() {
-        128 << 20
+        64 << 20
     } else {
         512 << 20
     };
@@ -1856,18 +1857,33 @@ fn give_back(v: Vec<u8>) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept_count, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept_count > 0 && total > kept {
-            break;
-        }
-        kept_count += 1;
-    }
+    let kept_count = snapshot_keep_count(pool.iter().map(Vec::capacity), snapshots_kept(), kept);
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept_count);
     drop(pool);
     drop(gone);
+}
+
+// Entries are already sorted largest first. Never retain more than the
+// byte budget, including the first entry when pressure changed.
+fn snapshot_keep_count(capacities: impl Iterator<Item = usize>, count: usize, budget: usize) -> usize {
+    let mut remaining = budget;
+    let mut kept = 0;
+    for capacity in capacities.take(count) {
+        let Some(next) = remaining.checked_sub(capacity) else { break };
+        remaining = next;
+        kept += 1;
+    }
+    kept
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_pool_respects_budget_after_pressure_change() {
+    assert_eq!(snapshot_keep_count([128, 32, 16].into_iter(), 8, 64), 0);
+    assert_eq!(snapshot_keep_count([32, 16, 16, 8].into_iter(), 8, 64), 3);
+    assert_eq!(snapshot_keep_count([32, 16, 16].into_iter(), 2, 64), 2);
+    assert_eq!(snapshot_keep_count([usize::MAX, 1].into_iter(), 8, usize::MAX), 1);
 }
 
 pub(crate) fn trim_snapshots() {
