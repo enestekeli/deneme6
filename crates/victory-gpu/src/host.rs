@@ -3002,6 +3002,57 @@ fn rehash_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
 }
 
+/// Reuse a single scratch vector across dirty copies. No change in the
+/// set of hashed pieces or their order when joining is disabled.
+fn fill_hash_runs(
+    runs: &mut Vec<crate::shadow::CardSpan>,
+    ranges: &[(usize, usize)],
+    whole: bool,
+    joins: bool,
+    mut span: impl FnMut(usize, usize) -> crate::shadow::CardSpan,
+) {
+    runs.clear();
+    if whole {
+        runs.push(span(0, usize::MAX));
+    } else {
+        for run in ranges.iter().map(|&(a, b)| span(a, b)) {
+            match runs.last_mut() {
+                Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                _ => runs.push(run),
+            }
+        }
+    }
+    if joins {
+        *runs = crate::shadow::joined_piece_runs(std::mem::take(runs));
+    }
+}
+
+#[test]
+fn hash_runs_reuse_scratch_and_preserve_join_policy() {
+    use crate::shadow::CardSpan;
+    let span = |a: usize, b: usize| CardSpan {
+        from: a as u32, to: b as u32, first: a as u32 / 65536,
+        pieces: (b as u32).div_ceil(65536) - a as u32 / 65536, skew: 0,
+    };
+    let mut runs = Vec::with_capacity(8);
+    let ptr = runs.as_ptr();
+    let ranges = [(65536, 65540), (0, 4), (8, 16)];
+    fill_hash_runs(&mut runs, &ranges, false, false, span);
+    assert_eq!(runs.iter().map(|r| r.first).collect::<Vec<_>>(), [1, 0, 0]);
+    fill_hash_runs(&mut runs, &ranges, false, true, span);
+    assert_eq!(runs.len(), 1);
+    assert_eq!((runs[0].first, runs[0].pieces), (0, 2));
+    assert_eq!(runs.as_ptr(), ptr);
+    fill_hash_runs(&mut runs, &[], true, true, |a, b| {
+        assert_eq!((a, b), (0, usize::MAX));
+        span(0, 131072)
+    });
+    assert_eq!(runs[0].pieces, 2);
+    fill_hash_runs(&mut runs, &[], false, true, span);
+    assert!(runs.is_empty());
+    assert_eq!(runs.as_ptr(), ptr);
+}
+
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
@@ -5894,8 +5945,8 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
-        let mut work = crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_CARD_WORK, &CARD_WORK);
-        let work = work.as_mut()?;
+        let mut work_guard = crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_CARD_WORK, &CARD_WORK);
+        let work = work_guard.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -5929,7 +5980,19 @@ impl Host {
         };
         taking.end();
         let take = CardTake { declared, looked, sent_as, dirty, whole, own };
-        self.card_record(take, work, order, writes, flown, defer_compare)
+        let mut plan = self.card_record(take, work, order, writes, flown)?;
+        // The compare owns its list, allocator, resources and reserved
+        // result offsets. card_done cannot reuse them before this flight
+        // completes. No need to block another flight's retirement while
+        // recording this one, even on the synchronous path.
+        drop(work_guard);
+        if !defer_compare
+            && let Some(recording) = plan.compare_record.take()
+            && let Err(e) = recording.record()
+        {
+            fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})"));
+        }
+        Some(plan)
     }
 
     /// Record the already captured card upload and compare plan. This is
@@ -5943,7 +6006,6 @@ impl Host {
         order: Option<std::sync::MutexGuard<'_, u64>>,
         writes: Option<fetchguard::Writes>,
         flown: bool,
-        defer_compare: bool,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
         let CardTake { declared, looked, sent_as, dirty, whole, own } = take;
@@ -6042,34 +6104,26 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        let joins = rehash_runs() || own.is_some();
+                        let mut runs = Vec::new();
                         for (shadow, ranges) in &dirty {
                             let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                                 continue;
                             };
+                            fill_hash_runs(&mut runs, ranges, whole_ids.contains(&Arc::as_ptr(shadow)), joins, |a, b| shadow.card_run(a, b));
+                            if runs.is_empty() {
+                                continue;
+                            }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                             list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                            let joins = rehash_runs() || own.is_some();
-                            let runs: Vec<crate::shadow::CardSpan> = if whole_ids.contains(&Arc::as_ptr(shadow)) {
-                                vec![shadow.card_run(0, usize::MAX)]
-                            } else {
-                                let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                                for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                    match runs.last_mut() {
-                                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                        _ => runs.push(run),
-                                    }
-                                }
-                                runs
-                            };
-                            let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                             let pieces: u64 = runs.iter().map(|r| u64::from(r.pieces)).sum();
                             crate::phase2_prof::inc_by(crate::phase2_prof::c::CB_HASH_PASSES, runs.len() as u64);
                             crate::phase2_prof::inc_by(crate::phase2_prof::c::CB_HASH_BYTES, pieces * 65536);
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                             CARD_PASSES[1].fetch_add(pieces, Ordering::Relaxed);
-                            for run in runs {
+                            for run in &runs {
                                 crate::phase2_prof::inc(crate::phase2_prof::c::COM_DISPATCH);
-                                card_pass(list, &run, size as u32, 0, 0);
+                                card_pass(list, run, size as u32, 0, 0);
                             }
                         }
                     }
@@ -6158,11 +6212,7 @@ impl Host {
                 differs: work.differs.0.clone(), jobs,
             };
             plan.check = Some(check.1.cast().unwrap_or_else(|e| fail(format_args!("compare list interface unavailable ({e})"))));
-            if defer_compare {
-                plan.compare_record = Some(recording);
-            } else if let Err(e) = recording.record() {
-                fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})"));
-            }
+            plan.compare_record = Some(recording);
             plan.lists.push((true, check));
         }
         work.out += 1;
