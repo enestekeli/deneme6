@@ -20,7 +20,7 @@ Primary references:
 | X10 | XMEM #509 | record touch and batched stats | native heap sync batching e7d85cb; upstream canonical records backend absent |
 | X11 | XMEM #547 | IR allocation optimization | staged: 9096c4d, d58b7a5, 406b672; IR tests pending |
 | X12 | XMEM #508 | Opus PCM reuse | staged: 3ea960c |
-| X13 | XMEM #457 | DSP speaker filter shape | queued |
+| X13 | XMEM #457 | DSP speaker filter shape | native opt-in speaker response fallback f91b4b2/0bb7c22; existing convolver retained |
 | X14 | XMEM #554 | repeatable benchmark routes | evaluate for final testing only |
 | L01 | LARP #218 | BC7 32-word dictionary reading | staged: f488ceb |
 | L02 | LARP #185 | fast heap table cache, invalidation | staged native cache dce1d7c |
@@ -37,7 +37,7 @@ Primary references:
 | L13 | LARP #3 | pipeline wait budget | existing shared per-frame worker wait; optional per-wait slice aef8dd1 |
 | L14 | LARP | AMD compiler correctness | staged conservative forward join edge pass 6e3be34/01cbaa9/154ea7c/f6befba; loop-exit fold not ported |
 | L15 | LARP | DirectStorage tuning | native staging accounting 69d8735; upstream destination index not ported |
-| L16 | LARP #211 | audio lock leak | evaluate exact build and ABI |
+| L16 | LARP #211 | audio lock leak | exact-build mixer unlock d6105a8/965d693/2441190; output-mode hook not ported |
 
 Order: CI recovery; CPU preparation; memory and retirement; rendering correctness (BC7 already staged as an isolated early fix); submission and barriers; shader and FG; stability; native benchmark. Existing SUBMIT_SPLIT, OFF_LINE, BVH, lock-free journal, allocator/unwind, and direct FG pacing remain open where noted in RDNA3-REFERENCE-PORT-DEC04.md.
 
@@ -128,3 +128,9 @@ All five switches opt-in. CI on 5e672f4 was cancelled by subsequent commits afte
 - L14: LARP #247/cool_fox empty-edge optimization adapted as VICTORY_JOIN_EDGES=1, only forward empty single-predecessor blocks without phis or duplicate target edges. Rewrites successor phis; retains existing back-edge/latch handling. Separate translation key only when enabled; old cache remains. Loop-limit exit folding not ported because it changes runaway-loop behavior and native lowering differs. No register reduction or visual claim before native measurement.
 - L15: native raw virtual file reads already go directly to destination. Staging now reserves compressed file source, combined zlib/BCPack intermediate and potential scattered page destination buffer. Conservative over-reservation may reduce concurrency for contiguous physical pages; existing single oversized job exception, priority and completion order unchanged. LARP #27 destination range index and #339 file staging tests target different scheduler paths and are not fully ported.
 - Added focused pacing, graphics wait, join edge and staging tests to CI. No local benchmark or cache purge. Fast CI pending.
+
+## X13 / L16 audio follow-up
+
+- X13: retain the native experimental mono convolution and its spectrum cache. VICTORY_DSP_SPEAKER_FILTER=1 enables a fallback only when no convolver was created: 98% early energy over the first three 2048-float partitions, exclude trailing footer, reject nonfinite, empty, unaligned or oversized responses, amplify by 5 and clamp. Unsupported room responses remain silent. The opt-in is off by default; no real guest audio was validated. Synthetic response and gain tests added.
+- L16: LARP #211 exact original executable hash, branch RVA and two short validation signatures. Patch the mapped image before guest startup, only after both signatures and bounds match, restoring page protection and flushing instruction cache. VICTORY_AUDIO_MIX_UNLOCK=0 disables. Unknown builds are untouched; the no-output mode entry hook is not ported. This addresses a known mixer lock leak, not playback endpoint recovery, and may leave the game silent if its output fails. No guest executable or audio assets stored in repo. Test verifies identity, bounds, signatures and relative branch generation; runtime behavior unverified.
+- Fast CI covers DSP and audio mixer regressions. Local PC remains untouched.
