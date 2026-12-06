@@ -62,7 +62,7 @@ pub(crate) struct Shader {
     pub(crate) full_hash: [u8; 32],
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -121,7 +121,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 full_hash: *full.as_bytes(),
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -272,7 +272,7 @@ pub(crate) fn translate_linked(
     };
     let result = match victory_shader::emit::translate_linked(
         &ms.container,
-        ps.map(|p| p.container.as_slice()),
+        ps.map(|p| p.container.as_ref()),
     ) {
         Ok((ms_host, ps_host)) => {
             let ms_bytes = victory_shader::emit::mesh_output_bytes(&ms_host.dxil);
@@ -1062,7 +1062,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.to_vec()))
             .collect()
     }
 
