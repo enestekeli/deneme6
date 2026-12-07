@@ -163,9 +163,15 @@ impl Tables {
                 return Err(Error("a model does not tile 65536"));
             }
             start[m][used..].fill(1 << 16);
+            // Window starts and bucket boundaries are both increasing.
+            // Walk the boundaries once per model instead of rescanning each window.
+            let mut current = 0usize;
             for (window, b) in bucket[m].iter_mut().enumerate() {
                 let first = (window as u32) << 8;
-                *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+                while current + 1 < used && start[m][current + 1] <= first {
+                    current += 1;
+                }
+                *b = current as u8;
             }
         }
         let rank1 = r.bytes();
