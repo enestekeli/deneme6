@@ -189,6 +189,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked draw::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Runtime memory and adaptive submission regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked adaptive_submission_limits_never_raise_configured_depth
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked incremental_sweep_wraps_after_empty_tail
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked pressure_spares_drop_only_empty_blocks
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked snapshot_budget_shrinks_before_emergency
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked snapshot_pool_respects_budget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::
