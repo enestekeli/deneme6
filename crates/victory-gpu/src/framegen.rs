@@ -849,7 +849,8 @@ impl Presentation {
         if self.ml {
             camera::clear();
         }
-        let Some(input) = take_inputs().filter(|i| direct_dimensions(i.frame.render, display)) else {
+        let Some(input) = take_inputs().filter(|i| direct_dimensions(i.frame.render, display)
+            && valid_frame_time(i.frame.frame_time_ms)) else {
             self.disable(chain);
             return false;
         };
@@ -1074,6 +1075,40 @@ fn direct_dimensions_reject_invalid_sdk_rectangles() {
     assert!(!direct_dimensions([1, 1], [u32::MAX, 1]));
 }
 
+fn valid_frame_time(ms: f32) -> bool {
+    ms.is_finite() && ms > 0.0
+}
+
+// Check CopyResource compatibility before giving a title plane to the
+// typed SDK-owned RGBA8 texture. Do not issue incompatible GPU copies.
+fn direct_scene_compatible(desc: D3D12_RESOURCE_DESC, display: [u32; 2]) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width == u64::from(display[0]) && desc.Height == display[1]
+        && desc.DepthOrArraySize == 1 && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0
+        && matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+}
+
+#[test]
+fn direct_scene_and_timing_reject_incompatible_sdk_inputs() {
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 1920, Height: 1080, DepthOrArraySize: 1, MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    assert!(direct_scene_compatible(desc, [1920, 1080]));
+    assert!(!direct_scene_compatible(desc, [1280, 720]));
+    desc.SampleDesc.Count = 4;
+    assert!(!direct_scene_compatible(desc, [1920, 1080]));
+    assert!(valid_frame_time(200.0));
+    assert!(!valid_frame_time(f32::NAN));
+    assert!(!valid_frame_time(f32::INFINITY));
+    assert!(!valid_frame_time(0.0));
+}
+
 fn direct_pace_delay(ms: f32, elapsed: std::time::Duration) -> std::time::Duration {
     use std::time::Duration;
     if !ms.is_finite() || !(1.0..=250.0).contains(&ms) {
@@ -1122,6 +1157,8 @@ impl Direct {
         self.last_frame = None;
         ACTIVE.store(false, Ordering::Relaxed);
     }
+
+    pub(crate) fn blocked(&self) -> bool { self.blocked }
 
     pub(crate) fn skipped(&mut self) {
         self.reset_history();
@@ -1210,9 +1247,15 @@ impl Direct {
         self.generated_at = None;
         ACTIVE.store(false, Ordering::Relaxed);
         if self.blocked { self.skipped(); return None; }
-        let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
+        let Some(input) = take_inputs().filter(|i| direct_dimensions(i.frame.render, display)
+            && valid_frame_time(i.frame.frame_time_ms)) else {
             self.reset_history(); return None;
         };
+        // SAFETY: the scene is a live resource supplied by the presenter.
+        if !direct_scene_compatible(unsafe { scene.GetDesc() }, display) {
+            self.reset_history();
+            return None;
+        }
         if self.ml && input.pose.is_none() {
             self.reset_history();
             return None;

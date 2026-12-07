@@ -1647,7 +1647,7 @@ fn create() -> windows::core::Result<Host> {
         // Native Windows scheduling experiment. Do not change OS-wide
         // HAGS, TDR or process settings. Query/create failure keeps NORMAL.
         let high = crate::indirect::amd(&device)
-            && std::env::var_os("VICTORY_AMD_DRAW_HIGH").is_some_and(|v| v == "1")
+            && amd_queue_preferences().0
             && queue_high_supported(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
         let priority = if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 };
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -3489,6 +3489,32 @@ fn relay_copy() -> bool {
 /// A driver explicitly rejecting HIGH should not pay for a failed queue
 /// creation. On older drivers without this query, keep the existing
 /// create-and-retry policy.
+// Optional native D3D12 profile. Individual switches take precedence.
+fn queue_preferences(profile: Option<&str>, draw: Option<&str>, copy: Option<&str>) -> (bool, bool) {
+    let balanced = profile == Some("balanced");
+    let normal = profile == Some("normal");
+    (draw.map_or(balanced, |v| v == "1"), copy.map_or(balanced || normal, |v| v == "1"))
+}
+
+fn amd_queue_preferences() -> (bool, bool) {
+    static PREFERENCES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *PREFERENCES.get_or_init(|| queue_preferences(
+        std::env::var("VICTORY_AMD_QUEUE_PROFILE").ok().as_deref(),
+        std::env::var("VICTORY_AMD_DRAW_HIGH").ok().as_deref(),
+        std::env::var("VICTORY_AMD_COPY_NORMAL").ok().as_deref(),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn amd_queue_profile_preserves_defaults_and_explicit_overrides() {
+    assert_eq!(queue_preferences(None, None, None), (false, false));
+    assert_eq!(queue_preferences(Some("balanced"), None, None), (true, true));
+    assert_eq!(queue_preferences(Some("normal"), None, None), (false, true));
+    assert_eq!(queue_preferences(Some("balanced"), Some("0"), Some("0")), (false, false));
+    assert_eq!(queue_preferences(None, Some("1"), Some("1")), (true, true));
+}
+
 fn queue_high_supported(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> bool {
     let mut support = D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY {
         CommandListType: kind,
@@ -6172,7 +6198,7 @@ impl Host {
                 // A normal-priority dedicated copy queue is preferable to
                 // drawing-queue fallback when the driver rejects HIGH.
                 let amd = crate::indirect::amd(&self.device);
-                let priority = if (amd && std::env::var_os("VICTORY_AMD_COPY_NORMAL").is_some_and(|v| v == "1"))
+                let priority = if (amd && amd_queue_preferences().1)
                     || !queue_high_supported(&self.device, D3D12_COMMAND_LIST_TYPE_COPY)
                 {
                     D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
@@ -12617,6 +12643,9 @@ impl Host {
     fn present_direct_generated(&self, p: &mut Presenter, scene: &ID3D12Resource, state: D3D12_RESOURCE_STATES,
         overlay: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT)>, frame: u64) {
         let Some(fg) = p.direct_fg.as_mut() else { return; };
+        // A permanently refused generator must not force a full queue
+        // settlement and an empty synchronous list on every native frame.
+        if fg.blocked() { fg.skipped(); return; }
         // Settle before any SDK context can be renewed or resources reused.
         settle_now(WHY_SYNC);
         let back = unsafe { p.swap_chain.GetBuffer::<ID3D12Resource>(p.swap_chain.GetCurrentBackBufferIndex()) };
