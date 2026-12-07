@@ -530,6 +530,19 @@ fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
+fn descriptor_predecessors_split(preds: &[usize], whole: &[bool]) -> bool {
+    preds.iter().any(|&q| !whole.get(q).copied().unwrap_or(false))
+}
+
+#[cfg(test)]
+#[test]
+fn descriptor_join_requires_whole_predecessors_for_uniform_handle() {
+    assert!(!descriptor_predecessors_split(&[0, 2], &[true, false, true]));
+    assert!(descriptor_predecessors_split(&[0, 1], &[true, false, true]));
+    assert!(descriptor_predecessors_split(&[0, 3], &[true, false, true]));
+    assert!(descriptor_predecessors_split(&[0], &[]));
+}
+
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
@@ -8313,7 +8326,7 @@ impl<'a> Lower<'a> {
         fn joined(p: &crate::ir::Program, all: &[bool], src: &Source, depth: u32) -> bool {
             match src {
                 Source::Phi { block, args } if depth > 0 => {
-                    p.blocks[*block].preds.iter().any(|&q| !all.get(q).copied().unwrap_or(false))
+                    descriptor_predecessors_split(&p.blocks[*block].preds, all)
                         || args.iter().any(|arg| joined(p, all, arg, depth - 1))
                 }
                 Source::Loaded { .. } => false,
