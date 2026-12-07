@@ -4111,8 +4111,12 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
     let g = guards();
-    let blocks: Vec<usize> =
-        ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
+    // Keep the guard across all aliases, but append directly to one buffer
+    // rather than allocating a temporary vector for each virtual view.
+    let mut blocks = Vec::new();
+    for &(at, n) in &ranges {
+        blocks.extend(g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)));
+    }
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);
