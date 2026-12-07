@@ -655,10 +655,11 @@ pub(super) fn scalar_splits(p: &Program, st: &Structured) -> Option<Vec<usize>> 
         for inst in &block.insts {
             read.extend(inst.reads.iter().map(|r| r.1));
             if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") {
-                let from: Vec<Value> = inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).map(|r| r.1).collect();
-                let to: Vec<Value> = inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| w.1).collect();
-                if from.len() == to.len() {
-                    for (t, f) in to.into_iter().zip(from) {
+                let from = inst.reads.iter().filter(|r| matches!(r.0, Reg::S(_))).map(|r| r.1);
+                let to = inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| w.1);
+                // Count before pairing: unequal operand counts must still be ignored.
+                if from.clone().count() == to.clone().count() {
+                    for (t, f) in to.zip(from) {
                         copy.insert(t, f);
                     }
                 }
