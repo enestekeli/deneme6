@@ -1811,13 +1811,11 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 fn pooled(n: usize) -> Vec<u8> {
     let mut pool = crate::phase2_prof::lock_mutex(crate::phase2_prof::lock::L_SHADOW_POOL, &POOL);
     let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let reuse = fit.map(|i| pool.swap_remove(i));
+    // Largest first; find the smallest eligible buffer by binary search.
+    // Preserve order on removal so returns need no full sort.
+    let fit = pool.partition_point(|v| v.capacity() >= n).checked_sub(1)
+        .filter(|&i| pool[i].capacity() <= most);
+    let reuse = fit.map(|i| pool.remove(i));
     drop(pool);
     // A fresh allocation may enter the kernel; never serialize that work
     // with another recording or submission thread's pool lookup.
@@ -1844,24 +1842,43 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    let kept = if crate::host::emergency_pressure() {
-        0
-    } else if crate::residency::limited_host_ram() {
-        64 << 20
-    } else {
-        512 << 20
-    };
-    if v.capacity() > kept || kept == 0 {
-        return;
-    }
+    let kept = snapshot_budget(crate::host::current_pressure_level(), crate::residency::limited_host_ram());
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    // Trim existing oversized entries even when the returning buffer is
+    // itself too large. Otherwise a pressure transition can keep old RAM
+    // committed indefinitely while every new return is rejected.
+    let mut gone: Vec<_> = pool.extract_if(.., |entry| entry.capacity() > kept || kept == 0).collect();
+    let rejected = if v.capacity() <= kept && kept != 0 {
+        let at = pool.partition_point(|entry| entry.capacity() >= v.capacity());
+        pool.insert(at, v);
+        None
+    } else {
+        Some(v)
+    };
     let kept_count = snapshot_keep_count(pool.iter().map(Vec::capacity), snapshots_kept(), kept);
+    gone.extend(pool.drain(kept_count..));
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept_count);
     drop(pool);
     drop(gone);
+    drop(rejected);
+}
+
+fn snapshot_budget(level: u8, limited: bool) -> usize {
+    match (level, limited) {
+        (0, true) => 64 << 20,
+        (0, false) => 512 << 20,
+        (1, true) => 16 << 20,
+        (1, false) => 128 << 20,
+        _ => 0,
+    }
+}
+
+#[test]
+fn snapshot_budget_shrinks_before_emergency() {
+    assert_eq!(snapshot_budget(0, true), 64 << 20);
+    assert_eq!(snapshot_budget(1, true), 16 << 20);
+    assert_eq!(snapshot_budget(1, false), 128 << 20);
+    assert_eq!(snapshot_budget(2, false), 0);
 }
 
 // Entries are already sorted largest first. Never retain more than the
