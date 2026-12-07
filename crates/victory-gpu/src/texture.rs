@@ -932,6 +932,17 @@ fn digest_with_zero<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
             tracing::info!(on, "texture AES-NI digest");
             on
         }) {
+            static VAES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *VAES.get_or_init(|| {
+                let on = std::env::var_os("VICTORY_TEXTURE_VAES").is_some_and(|v| v == "1")
+                    && std::arch::is_x86_feature_detected!("vaes")
+                    && std::arch::is_x86_feature_detected!("avx2");
+                tracing::info!(on, "texture VAES digest");
+                on
+            }) {
+                // SAFETY: AES, VAES and AVX2 checked; same digest as AES-NI.
+                return unsafe { digest_vaes::<ZERO>(bytes) };
+            }
             // SAFETY: runtime feature check above; routine uses only slice bytes.
             return unsafe { digest_aesni::<ZERO>(bytes) };
         }
@@ -962,6 +973,63 @@ fn digest_aesni<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
                 *lane = _mm_aesenc_si128(*lane, d);
             }
         }
+        let mut tail = chunks.remainder().chunks_exact(16);
+        for block in &mut tail {
+            let d = _mm_loadu_si128(block.as_ptr().cast());
+            if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+            v[0] = _mm_aesenc_si128(v[0], d);
+        }
+        if !tail.remainder().is_empty() {
+            let mut padded = [0u8; 16];
+            padded[..tail.remainder().len()].copy_from_slice(tail.remainder());
+            let d = _mm_loadu_si128(padded.as_ptr().cast());
+            if ZERO { nonzero = _mm_or_si128(nonzero, d); }
+            v[3] = _mm_aesenc_si128(v[3], d);
+        }
+        let length = _mm_set_epi64x(bytes.len() as i64, SEED[1] as i64);
+        let key = _mm_set_epi64x(0xc0ac_29b7_c97c_50ddu64 as i64, 0x3f84_d5b5_b547_0917u64 as i64);
+        let mut out = _mm_aesenc_si128(v[0], length);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[1]), key);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[2]), length);
+        out = _mm_aesenc_si128(_mm_aesenc_si128(out, v[3]), key);
+        let mut result = [0u8; 16];
+        _mm_storeu_si128(result.as_mut_ptr().cast(), out);
+        let blank = ZERO && _mm_movemask_epi8(_mm_cmpeq_epi8(nonzero, _mm_setzero_si128())) == 0xffff;
+        (Digest(u128::from_le_bytes(result)), blank)
+    }
+}
+
+/// Vector AES processes two independent 128-bit lanes per instruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,avx2,vaes")]
+fn digest_vaes<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
+    use std::arch::x86_64::*;
+    const SEED: [u64; 8] = [
+        0xc2b2_ae3d_27d4_eb4f, 0x9e37_79b9_7f4a_7c15,
+        0xeb44_acca_b455_d165, 0x1d8e_4e27_c47d_124f,
+        0x5899_65cc_7537_4cc3, 0x8ebc_6af0_9c88_c6e3,
+        0xe703_7ed1_a0b4_28db, 0xa076_1d64_78bd_642f,
+    ];
+    // SAFETY: every load is a complete 16-byte block or a local padded
+    // tail. The caller checks AES, AVX2 and VAES support.
+    unsafe {
+        let mut a = _mm256_loadu_si256(SEED.as_ptr().cast());
+        let mut b = _mm256_loadu_si256(SEED.as_ptr().add(4).cast());
+        let mut nz = _mm256_setzero_si256();
+        let mut chunks = bytes.chunks_exact(64);
+        for block in &mut chunks {
+            let lo = _mm256_loadu_si256(block.as_ptr().cast());
+            let hi = _mm256_loadu_si256(block.as_ptr().add(32).cast());
+            if ZERO { nz = _mm256_or_si256(nz, _mm256_or_si256(lo, hi)); }
+            a = _mm256_aesenc_epi128(a, lo);
+            b = _mm256_aesenc_epi128(b, hi);
+        }
+        // Lane order and all tail/finalization operations match AES-NI.
+        let mut v = [
+            _mm256_castsi256_si128(a), _mm256_extracti128_si256::<1>(a),
+            _mm256_castsi256_si128(b), _mm256_extracti128_si256::<1>(b),
+        ];
+        let mut nonzero = _mm_or_si128(_mm256_castsi256_si128(nz), _mm256_extracti128_si256::<1>(nz));
         let mut tail = chunks.remainder().chunks_exact(16);
         for block in &mut tail {
             let d = _mm_loadu_si128(block.as_ptr().cast());
@@ -2709,6 +2777,34 @@ mod allocation_costs {
         assert_eq!(hashes.len(), n);
         let copy = bytes.to_vec();
         assert_eq!(hash(&bytes), hash(&copy));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vaes_digest_matches_aesni_at_every_tail_and_alignment() {
+        if !(std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("vaes")) { return; }
+        let mut bytes = [0u8; 520];
+        for offset in 0..8 {
+            for n in 0..=512 {
+                let data = &bytes[offset..offset + n];
+                // SAFETY: all three required CPU features checked above.
+                unsafe {
+                    assert_eq!(super::digest_vaes::<true>(data), super::digest_aesni::<true>(data));
+                }
+                if n > 0 {
+                    bytes[offset + n - 1] = 0x81;
+                    let data = &bytes[offset..offset + n];
+                    // SAFETY: features checked above.
+                    unsafe {
+                        assert_eq!(super::digest_vaes::<true>(data), super::digest_aesni::<true>(data));
+                        assert_eq!(super::digest_vaes::<false>(data), super::digest_aesni::<false>(data));
+                    }
+                    bytes[offset + n - 1] = 0;
+                }
+            }
+        }
     }
 
     #[test]
