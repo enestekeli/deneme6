@@ -3494,17 +3494,20 @@ mod piece_tests {
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
-fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+fn stale_page_iter<'a>(base: usize, copied: &'a [u64], a: usize, e: usize, written: &'a [(usize, u64)]) -> impl Iterator<Item = usize> + 'a {
     (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
+        .filter(move |&page| page >= base)
+        .filter(move |&page| match copied.get(page - base) {
             None => false,
             Some(0) => true,
             Some(&at) => written
                 .binary_search_by_key(&page, |&(p, _)| p)
                 .is_ok_and(|i| written[i].1 > at),
         })
-        .collect()
+}
+
+fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    stale_page_iter(base, copied, a, e, written).collect()
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -4623,7 +4626,8 @@ impl Shadow {
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+            // The admission check only needs the first stale page, not a list.
+            Some((_, written)) => stale_page_iter(base, &copied, a, e, &written).next().is_some(),
             None => true,
         })
     }
