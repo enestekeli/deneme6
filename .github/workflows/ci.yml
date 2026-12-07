@@ -179,6 +179,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-shader --lib --locked ir::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked op_declaration_cache_reuses_exact_signature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-formats --lib --locked records_scratch_is_zeroed_and_bounded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-formats --lib --locked payload_fields_match_bit_reads
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked audio::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked draw::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests

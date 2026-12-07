@@ -100,6 +100,21 @@ impl Cursor<'_> {
     }
 
     fn bits(&mut self, n: u32) -> Option<u32> {
+        // Read a contiguous payload field in one operation. Crossing a
+        // packet boundary still uses bit(), including its stream skip.
+        let within = self.pos % PACKET_BITS;
+        if n == 0 { return Some(0); }
+        if n <= 32 && within != 0 && within + n as usize <= PACKET_BITS {
+            let at = self.pos / 8;
+            let offset = self.pos % 8;
+            let bytes = (offset + n as usize).div_ceil(8);
+            if let Some(src) = self.data.get(at..at + bytes) {
+                let value = src.iter().fold(0u64, |v, &b| (v << 8) | u64::from(b));
+                let shift = bytes * 8 - offset - n as usize;
+                self.pos += n as usize;
+                return Some(((value >> shift) & ((1u64 << n) - 1)) as u32);
+            }
+        }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
 
@@ -1444,6 +1459,20 @@ mod tests {
     fn packet_rejects_out_of_range_indices_and_partial_headers() {
         assert!(packet(&[0; 4], usize::MAX / PACKET_BYTES + 1).is_none());
         assert!(packet(&[0; 3], 0).is_none());
+    }
+
+    #[test]
+    fn payload_fields_match_bit_reads_for_all_widths_and_alignments() {
+        let data: Vec<u8> = (0..PACKET_BYTES * 2).map(|i| (i.wrapping_mul(73) ^ (i >> 3)) as u8).collect();
+        for start in (HEADER_BITS..HEADER_BITS + 64).chain(PACKET_BITS - 33..PACKET_BITS) {
+            for n in 0..=32 {
+                let mut fast = Cursor { data: &data, pos: start };
+                let mut slow = Cursor { data: &data, pos: start };
+                let expected = (0..n).try_fold(0, |v, _| Some(v << 1 | slow.bit()?));
+                assert_eq!(fast.bits(n), expected, "{start} {n}");
+                assert_eq!(fast.pos, slow.pos);
+            }
+        }
     }
 
     #[test]
