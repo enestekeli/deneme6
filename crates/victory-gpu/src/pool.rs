@@ -79,9 +79,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
 
 // Empty, fully rested blocks only: never release a live or resting piece.
 // A sudden DXGI budget contraction must not preserve idle texture heaps.
-fn pressure_spares(limit: usize, memory: Option<[u64; 4]>, host_pressure: bool, critical_commit: bool) -> usize {
+fn pressure_spares(limit: usize, memory: Option<[u64; 4]>, _host_pressure: bool, critical_commit: bool) -> usize {
     let over = memory.is_some_and(|[budget, used, ..]| budget > 0 && used >= budget);
-    if critical_commit || (host_pressure && over) || crate::residency::dual_segment_pressure(memory) {
+    // Local budget can contract independently of system commit. Empty
+    // fully rested heaps cannot help admission while the card is over it.
+    if critical_commit || over || crate::residency::dual_segment_pressure(memory) {
         0
     } else {
         limit
@@ -1003,7 +1005,7 @@ mod tests {
     #[test]
     fn pressure_spares_drop_only_empty_blocks_at_critical_pressure() {
         assert_eq!(super::pressure_spares(2, Some([4894, 8207, 7485, 4631]), true, false), 0);
-        assert_eq!(super::pressure_spares(2, Some([4894, 8207, 7485, 4631]), false, false), 2);
+        assert_eq!(super::pressure_spares(2, Some([4894, 8207, 7485, 4631]), false, false), 0);
         assert_eq!(super::pressure_spares(2, None, false, true), 0);
         assert_eq!(super::pressure_spares(2, Some([100, 80, 100, 50]), true, false), 2);
         assert_eq!(super::pressure_spares(2, Some([100, 98, 100, 85]), true, false), 0);

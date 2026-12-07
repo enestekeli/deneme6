@@ -2835,13 +2835,17 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if whole {
         usize::MAX
     } else {
+        // Ordinary idle scans remain incremental even after a budget
+        // contraction shortens the idle timeout. Emergency and finite
+        // target sweeps already use the separate bounded pressure scan.
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut last_looked = None;
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
     let mut stale_bytes = 0u64;
@@ -2851,9 +2855,7 @@ pub(crate) fn let_go_idle() {
             break;
         }
         looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
+        last_looked = Some(at);
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -2951,6 +2953,9 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    if part == PART {
+        FROM.store(sweep_cursor(looked, PART, last_looked), Relaxed);
+    }
     if most != u64::MAX {
         if bytes >= most || bytes >= MIN_PRESSURE_SWEEP_PROGRESS_BYTES {
             PRESSURE_STREAK.store(0, Relaxed);
@@ -2981,6 +2986,19 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+#[cfg(any(windows, test))]
+fn sweep_cursor(scanned: usize, limit: usize, last: Option<usize>) -> usize {
+    if scanned == limit { last.and_then(|at| at.checked_add(1)).unwrap_or(0) } else { 0 }
+}
+
+#[test]
+fn incremental_sweep_wraps_after_empty_tail_or_end_of_registry() {
+    assert_eq!(sweep_cursor(8192, 8192, Some(100_000)), 100_001);
+    assert_eq!(sweep_cursor(1, 8192, Some(100_000)), 0);
+    assert_eq!(sweep_cursor(0, 8192, None), 0);
+    assert_eq!(sweep_cursor(8192, 8192, Some(usize::MAX)), 0);
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
