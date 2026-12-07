@@ -5224,32 +5224,69 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// Per-format capability cache for the process-wide, immutable host device.
+/// 0 = unknown, 1 = unsupported, 2 = supported. The common DXGI format
+/// range needs no lock or linear search; uncommon values remain uncached.
+struct TypedUavSupport([std::sync::atomic::AtomicU8; 256]);
+
+impl TypedUavSupport {
+    const fn new() -> Self {
+        Self([const { std::sync::atomic::AtomicU8::new(0) }; 256])
+    }
+
+    fn get(&self, format: u32, query: impl FnOnce() -> Option<bool>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(slot) = self.0.get(format as usize) else {
+            return query().unwrap_or(false);
+        };
+        match slot.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                // No host yet is not a permanent negative capability.
+                let Some(ok) = query() else { return false };
+                // Concurrent first queries are harmless: capability is fixed
+                // for the singleton host. Do not publish other resource data.
+                slot.store(1 + u8::from(ok), Relaxed);
+                ok
+            }
+        }
+    }
+}
+
 /// Whether the host can store to a typed unordered access view in `format`.
 fn typed_store(format: u32) -> bool {
-    static SEEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = seen.iter().find(|&&(f, _)| f == format) {
-        return ok;
-    }
-    let Some(host) = host() else {
-        return false;
-    };
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
-    };
-    // SAFETY: plain feature query on a live device.
-    let ok = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_SUPPORT,
-            (&raw mut support).cast(),
-            size_of_val(&support) as u32,
-        )
-    }
-    .is_ok()
-        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
-    seen.push((format, ok));
-    ok
+    static SEEN: TypedUavSupport = TypedUavSupport::new();
+    SEEN.get(format, || {
+        let host = host()?;
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        // SAFETY: plain feature query on a live device.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+        Some(ok)
+    })
+}
+
+#[test]
+fn typed_uav_support_caches_both_results_but_not_missing_host() {
+    let cache = TypedUavSupport::new();
+    assert!(!cache.get(28, || None));
+    assert!(cache.get(28, || Some(true)));
+    assert!(cache.get(28, || panic!("positive cache miss")));
+    assert!(!cache.get(87, || Some(false)));
+    assert!(!cache.get(87, || panic!("negative cache miss")));
+    assert!(cache.get(1000, || Some(true)));
+    assert!(!cache.get(1000, || Some(false)));
 }
 
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
