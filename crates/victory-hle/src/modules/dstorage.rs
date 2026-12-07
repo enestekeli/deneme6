@@ -553,6 +553,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    // Bounded bypasses while the weighted winner cannot fit staging.
+    bypasses: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -625,6 +627,36 @@ fn storage_workers_respect_the_host_and_override() {
     assert_eq!(storage_worker_count(128, None), 64);
 }
 
+fn ram_worker_cap(gib: Option<u64>) -> usize {
+    match gib {
+        Some(0..=16) => 4,
+        Some(17..=24) => 6,
+        Some(25..=32) => 12,
+        Some(33..=64) => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+#[cfg(windows)]
+fn installed_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: initialized size and writable status structure.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn installed_ram_gib() -> Option<u64> { None }
+
+#[test]
+fn storage_ram_tiers_leave_room_for_pipeline_compilers() {
+    assert_eq!(ram_worker_cap(Some(16)), 4);
+    assert_eq!(ram_worker_cap(Some(24)), 6);
+    assert_eq!(ram_worker_cap(Some(32)), 12);
+    assert_eq!(ram_worker_cap(None), 8);
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -640,6 +672,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+            bypasses: 0,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -655,7 +688,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let workers = storage_worker_count(logical, std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref());
+        let configured = std::env::var("VICTORY_DSTORAGE_WORKERS").ok();
+        let explicit = configured.as_deref().and_then(|v| v.trim().parse::<usize>().ok()).is_some_and(|n| n > 0);
+        let default = if explicit { logical } else { logical.min(ram_worker_cap(installed_ram_gib())) };
+        let workers = storage_worker_count(default, configured.as_deref());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -801,6 +837,12 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    // SAFETY: only adjust the current worker's priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -866,20 +908,39 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        const MAX_BYPASSES: usize = 4;
+        let clock = self.clock;
+        let fits = |bytes: u64| self.staged == 0 || self.staged.saturating_add(bytes) <= self.staging;
+        let candidates = || self.lanes.iter().filter_map(|(&id, l)| {
+            let (seq, read) = l.reads.front()?;
+            Some(((clock[l.class], l.class, l.clock, *seq, id), staging_bytes(&read.request)))
+        });
+        let (winner, bytes) = candidates().min_by_key(|&(key, _)| key)?;
+        let id = if fits(bytes) {
+            self.bypasses = 0;
+            winner.4
+        } else if self.bypasses < MAX_BYPASSES {
+            let fitting = candidates().filter(|&(_, bytes)| fits(bytes)).min_by_key(|&(key, _)| key);
+            match fitting {
+                Some((key, _)) => {
+                    self.bypasses += 1;
+                    key.4
+                }
+                None => {
+                    self.starved = true;
+                    self.refused += 1;
+                    return None;
+                }
+            }
+        } else {
             self.starved = true;
             self.refused += 1;
             return None;
-        }
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let staging = staging_bytes(&request);
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
@@ -2258,6 +2319,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+                    bypasses: 0,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2274,6 +2336,30 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    #[test]
+    fn staging_bypass_is_bounded_and_large_request_eventually_runs() {
+        let mut l = lanes(16 << 20);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        read(&mut l, 0, 0, 10 << 20);
+        l.submit(0, false);
+        let hold = l.start().unwrap();
+        read(&mut l, 1, 0, 12 << 20);
+        l.submit(1, false);
+        for _ in 0..8 { read(&mut l, 0, 0, 2 << 20); }
+        l.submit(0, false);
+        for _ in 0..4 {
+            let job = l.start().expect("fitting bypass");
+            assert_eq!(job.lane, 0);
+            l.finish(&job, Ok(()));
+        }
+        assert!(l.start().is_none());
+        l.finish(&hold, Ok(()));
+        let big = l.start().expect("large request after drain");
+        assert_eq!(big.lane, 1);
+        l.finish(&big, Ok(()));
     }
 
     #[test]
