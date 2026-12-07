@@ -3646,20 +3646,24 @@ static PENDING_SEND: Mutex<Option<(crate::submit_handoff::Receipt, bool)>> = Mut
 static RELAY_COPY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn wait_late_sent() {
+    wait_late_if(false);
+}
+
+fn wait_late_slots() {
+    wait_late_if(true);
+}
+
+fn wait_late_if(slots_only: bool) {
     let mut pending = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    if slots_only && !pending.as_ref().is_some_and(|(_, slots)| *slots) {
+        return;
+    }
+    // Keep the receipt and its descriptor flag in one critical section.
+    // No second producer may pass this gate while the sender is active.
     if let Some((receipt, _)) = pending.take()
         && let Err(e) = receipt.wait()
     {
         fail(format_args!("ordered D3D12 sender failed: {e:?}"));
-    }
-}
-
-fn wait_late_slots() {
-    let pending_slots = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, slots)| *slots);
-    if pending_slots {
-        // Previous group has descriptor writes outstanding. Do not let the
-        // next producer prepare or overwrite any of those slots.
-        wait_late_sent();
     }
 }
 
@@ -7368,6 +7372,9 @@ impl Host {
         } else {
             group
         };
+        // Keep the fallback ordering invariant local to the dispatch
+        // boundary as well as the caller, including a rejected handoff.
+        wait_late_sent();
         if let Err(e) = self.dispatch_late_group(group) {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
@@ -7417,7 +7424,10 @@ impl Host {
                 let l = line();
                 (l.landed_seq, l.settling)
             };
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            thread_local! {
+                static EARLY_SPANS: std::cell::RefCell<ByCopy<(usize, usize)>> = Default::default();
+            }
+            let mut spans = EARLY_SPANS.with(|s| std::mem::take(&mut *s.borrow_mut()));
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
@@ -7433,7 +7443,11 @@ impl Host {
             }
             // No watched refreshes: skip a worker round-trip. The
             // normal gather below still includes any later card steps.
-            (!spans.is_empty()).then(|| (crate::watch::ask_first(spans.into_values().collect()), landed_before, was_settling))
+            let ranges: Vec<_> = spans.drain().map(|(_, span)| span).collect();
+            if spans.capacity() <= 4096 {
+                EARLY_SPANS.with(|s| *s.borrow_mut() = spans);
+            }
+            (!ranges.is_empty()).then(|| (crate::watch::ask_first(ranges), landed_before, was_settling))
         } else {
             None
         };
