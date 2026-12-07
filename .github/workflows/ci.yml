@@ -149,6 +149,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked ambient::tests::the_passes_build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: P2 cache, scheduling and direct FG regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked parallel_cache_misses_translate_once
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked speculative_pipeline_workers_reserve_capacity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked draws_promote_early_pipelines
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked pipelines_known_to_take_long
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked failed_pipeline_save_restores
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked amd_queue_profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked direct_scene_and_timing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::

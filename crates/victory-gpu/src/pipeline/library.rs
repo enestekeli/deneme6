@@ -719,6 +719,38 @@ fn save_seconds(value: Option<&str>) -> u64 {
     seconds.unwrap_or(20).max(5)
 }
 
+/// Request a periodic save without occupying a pipeline compiler worker.
+/// A one-slot channel coalesces bursts; forced shutdown saves still call
+/// save(true) and take the same serialization gate.
+pub(super) fn request_save() {
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    if DIR.get().is_none() { return; }
+    static WORKER: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        if std::env::var_os("VICTORY_LIBRARY_ASYNC_SAVE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (tx, rx) = sync_channel::<()>(1);
+        std::thread::Builder::new().name("victory-library-save".into()).spawn(move || {
+            // SAFETY: only lower our own thread priority.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            }
+            while rx.recv().is_ok() {
+                save(false);
+            }
+        }).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        match tx.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => return,
+            Err(TrySendError::Disconnected(())) => {}
+        }
+    }
+    save(false);
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and [`save_every`] has passed (or `now`). With no library
 /// (`VICTORY_LIBRARY=0`) nothing is written, the early and slow lists
