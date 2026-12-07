@@ -4706,8 +4706,10 @@ mod parts_tests {
             }
         }
         assert!(!Ahead::new().holds(0, 1));
-        assert_eq!(ahead.take().len(), all.len());
-        assert!(ahead.ranges.is_empty() && !ahead.holds(10, 11));
+        let taken = ahead.take();
+        assert_eq!(taken.ranges.len(), all.len());
+        assert_eq!(taken.most.len(), all.len());
+        assert!(ahead.ranges.is_empty() && ahead.most.is_empty() && !ahead.holds(10, 11));
     }
 
     #[test]
