@@ -598,6 +598,34 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
 }
 
 #[test]
+fn wrapped_bvh_buffer_pointers_return_kind_specific_misses() {
+    let (shader, _) = build(true, Descriptor::Table).expect("guarded BVH lowers");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (scene, _) = scene();
+    let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
+    let batch = [Some((0, 4, ray)), Some((0, 0, ray)), Some((0, 5, ray))];
+    let mut data = buffer(&scene, &batch, u64::from(NODES));
+    let record = (RECORD / 4) as usize;
+    data[0] = 0x2000_0004; // low dword wraps during the byte shift
+    data[record] = 0;
+    data[record + 1] = 1; // nonzero high dword cannot name a raw buffer offset
+    data[2 * record] = 0x0fff_fff5; // node exceeds the raw offset ceiling
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&shader).expect("BVH pipeline");
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(vec![0; 5]))],
+            views: &[View::Buffer { data: &data, stride: Stride::Raw }, View::RawUav(4 * THREADS)],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).expect("guarded BVH dispatch");
+        assert_eq!(&out[0][0..4], &[bvh::NONE; 4]);
+        assert_eq!(&out[0][4..8], &bvh::MISS.map(f32::to_bits));
+        assert_eq!(&out[0][8..12], &[bvh::NONE; 4]);
+    }
+}
+
+#[test]
 fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     // Pointers count from the buffer's start.
     run(true, Descriptor::Table, u64::from(NODES), true);
