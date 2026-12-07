@@ -43,7 +43,7 @@ thread_local! {
 #[derive(Clone, Copy)]
 enum NodeAt {
     /// At this byte of a raw buffer of the host.
-    Buffer { handle: V, byte: V },
+    Buffer { handle: V, byte: V, valid: V },
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
     /// the node's address, for the second half of a 128-byte node, and
@@ -147,7 +147,17 @@ impl<'a> Lower<'a> {
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                NodeAt::Buffer { handle, byte }
+                // Raw DXIL offsets are limited to below 2 GiB. Reject
+                // pointers that would wrap during the shift or during the
+                // last dword of a 128-byte node.
+                let limit = self.s.m.i32(0x0fff_fff0);
+                let mut valid = self.s.m.cmp(c, pred::IULT, pointer, limit);
+                if let Some(high) = pointer_high {
+                    let zero = self.s.m.i32(0);
+                    let low_only = self.s.m.cmp(c, pred::EQ, high, zero);
+                    valid = self.s.m.bin(c, Bin::And, valid, low_only);
+                }
+                NodeAt::Buffer { handle, byte, valid }
             }
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
@@ -182,14 +192,21 @@ impl<'a> Lower<'a> {
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
+        let valid = match at {
+            NodeAt::Buffer { valid, .. } | NodeAt::Memory { mapped: valid, .. } => valid,
+        };
+        // A missing page or invalid raw offset must never be interpreted
+        // as a real node. Keep the box and triangle miss encodings distinct.
+        let enter_box = self.s.m.bin(head, Bin::And, is_box, valid);
+        let enter_triangle = self.s.m.bin(head, Bin::And, is_triangle, valid);
         let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
         let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s
             .m
-            .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
+            .terminate(head, Term::CondBr(enter_box, box_block, leaf_block));
         self.s
             .m
-            .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
+            .terminate(leaf_block, Term::CondBr(enter_triangle, triangle_block, join));
         self.cur = box_block;
         let boxes = self.bvh_boxes(at, kind, &ray, sort);
         let box_end = self.cur;
@@ -201,7 +218,10 @@ impl<'a> Lower<'a> {
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): not known
         // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let none = self.s.m.i32(bvh::NONE);
+        // These values must dominate the join's incoming leaf edge.
+        let other = miss.map(|v| self.s.m.select(leaf_block, is_box, none, v));
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
@@ -255,10 +275,10 @@ impl<'a> Lower<'a> {
     /// their own maybe. Goes on in another block.
     fn bvh_second_half(&mut self, at: NodeAt) -> NodeAt {
         match at {
-            NodeAt::Buffer { handle, byte } => {
+            NodeAt::Buffer { handle, byte, valid } => {
                 let size = self.s.m.i32(64);
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                NodeAt::Buffer { handle, byte }
+                NodeAt::Buffer { handle, byte, valid }
             }
             NodeAt::Memory { low, high, .. } => {
                 let (low, high) = self.address_plus(low, high, 64);
@@ -280,7 +300,7 @@ impl<'a> Lower<'a> {
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let (handle, start_byte) = match at {
-            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
+            NodeAt::Buffer { handle, byte, .. } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
         };
         let mut out = Vec::with_capacity(count as usize);
         for start in (0..count).step_by(4) {
