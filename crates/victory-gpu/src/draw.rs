@@ -3628,9 +3628,12 @@ impl State {
             // XMEM #550: a GPU-written alias is not a CPU texture upload.
             // Route it through readable() to record the alias copy, rather
             // than accepting a matching hash or scheduling an ahead upload.
-            let is_alias = title_fills && crate::resource::private_alias_on()
+            let is_alias = crate::resource::private_alias_on()
                 && crate::resource::alias_of(resource).is_some();
-            if !title_fills {
+            // Private alias allocations are deliberately not title-filled.
+            // They still require a GPU copy before descriptor publication.
+            // Only ordinary host-written targets can take the early exit.
+            if !title_fills && !is_alias {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
