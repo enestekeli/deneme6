@@ -166,6 +166,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked direct_scene_and_timing
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: C-series storage and compiler allocation regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-hle --lib --locked staging_bypass_is_bounded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked storage_ram_tiers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-formats --lib --locked texture::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked emit::bitcode::opt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked ir::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked draw::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::

@@ -2735,9 +2735,9 @@ pub(crate) fn let_go_idle() {
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
-        *replaced = keep;
+        // Keep capacity for still-live generations and preserve their
+        // order. Only expired copies need to leave the locked registry.
+        let gone: Vec<_> = replaced.extract_if(.., |(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES)).collect();
         drop(replaced);
         for (_, made) in gone {
             crate::host::retire(made);
