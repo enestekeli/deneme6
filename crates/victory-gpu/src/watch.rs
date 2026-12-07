@@ -1388,15 +1388,8 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // Sort by start ascending, end descending so wider ranges drop narrower
     // contained sub-ranges in O(N log N) without merging across separate
     // VirtualAlloc allocations.
-    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let mut alone_ranges: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
-    let mut max_end = 0usize;
-    for (first, last) in candidates {
-        if last > max_end {
-            alone_ranges.push((first, last));
-            max_end = last;
-        }
-    }
+    retain_outer_asks(&mut candidates);
+    let alone_ranges = candidates;
     let mut ahead = held_ahead.take();
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
@@ -1443,6 +1436,33 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     }
     j.kept = !ahead.is_empty();
     j.ahead.set(ahead);
+}
+
+// Compact in place: the surviving queries are exactly the previous
+// sorted outer ranges. Do not merge adjacent ranges across allocations.
+fn retain_outer_asks(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut max_end = 0;
+    ranges.retain(|&(_, last)| {
+        if last <= max_end {
+            return false;
+        }
+        max_end = last;
+        true
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn outer_asks_reuse_capacity_without_joining_adjacent_allocations() {
+    let mut ranges = vec![(20, 30), (1, 5), (1, 10), (2, 8), (10, 20), (20, 30), (25, 40)];
+    let capacity = ranges.capacity();
+    retain_outer_asks(&mut ranges);
+    assert_eq!(ranges, [(1, 10), (10, 20), (20, 30), (25, 40)]);
+    assert_eq!(ranges.capacity(), capacity);
+    ranges.clear();
+    retain_outer_asks(&mut ranges);
+    assert!(ranges.is_empty());
 }
 
 /// Diagnostics: the ranges a submission's asking asks about alone
