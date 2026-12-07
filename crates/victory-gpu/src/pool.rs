@@ -209,6 +209,10 @@ impl Ranges {
             let at = start.next_multiple_of(align);
             if at + len <= start + size && best.is_none_or(|(_, best_size, _)| size < best_size) {
                 best = Some((start, size, at));
+                // No smaller span can fit, and the BTreeMap visits lower offsets first.
+                if size == len {
+                    break;
+                }
             }
         }
         let (start, size, at) = best?;
@@ -268,6 +272,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Reused allocation-ranking scratch; entries never escape take_ripe.
+    candidates: Vec<(bool, u64, usize)>,
     /// Bytes reserved by pieces, including those still resting after release.
     unavailable: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
@@ -285,7 +291,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_rest(most: usize, rest: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), unavailable: 0, spare: 0, most, retry_growth_at: 0, rest }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), candidates: Vec::new(), unavailable: 0, spare: 0, most, retry_growth_at: 0, rest }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -314,18 +320,17 @@ impl<B: Clone> Pool<B> {
         // non-empty ripe blocks (smallest `free_bytes < BLOCK`) first so
         // low-occupancy tail blocks drain to empty and return 64 MiB heaps to
         // WDDM; fall back to an empty ripe block only if no non-empty block fits.
-        let mut candidates: Vec<(bool, u64, usize)> = self
-            .blocks
+        self.candidates.clear();
+        self.candidates.extend(self.blocks
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
                 let b = b.as_ref()?;
                 (ripe.is(b) && b.free_bytes >= len).then_some((b.free.whole(BLOCK), b.free_bytes, i))
-            })
-            .collect();
-        candidates.sort_unstable();
+            }));
+        self.candidates.sort_unstable();
         let mut found = None;
-        for (_, _, i) in candidates {
+        for &(_, _, i) in &self.candidates {
             if let Some(block) = self.blocks[i].as_mut()
                 && let Some(start) = block.free.take_best_fit(len, align)
             {
@@ -336,16 +341,21 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| {
-                let block = self.blocks[i].as_mut()?;
-                let start = block.free.take_best_fit(len, align)?;
-                block.free_bytes -= len;
-                Some((i, start))
-            });
+            self.candidates.clear();
+            self.candidates.extend(self.blocks.iter().enumerate().filter_map(|(i, b)| Some((false, b.as_ref()?.made, i))));
+            self.candidates.sort_unstable();
+            for &(_, _, i) in &self.candidates {
+                if let Some(block) = self.blocks[i].as_mut()
+                    && let Some(start) = block.free.take_best_fit(len, align)
+                {
+                    block.free_bytes -= len;
+                    found = Some((i, start));
+                    break;
+                }
+            }
         }
+        // Indices are only valid for this allocation attempt.
+        self.candidates.clear();
         let (i, start) = match found {
             Some(found) => found,
             None => {
