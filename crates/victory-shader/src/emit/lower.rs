@@ -12655,6 +12655,17 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn buffer_atomic_call(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
+        let i32t = self.s.t.i32;
+        if op == u32::MAX {
+            let args = [h, coords[0], coords[1], coords[2], vals[1], vals[0]];
+            self.s.op(self.cur, "atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &args)
+        } else {
+            let args = [h, self.s.m.i32(op), coords[0], coords[1], coords[2], vals[0]];
+            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+        }
+    }
+
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         self.root_copy = None;
         let Fields::Buffer {
@@ -12771,7 +12782,8 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
+        let heap_stride = self.slot_stride(src)?;
+        if let Some(stride) = heap_stride
             && let Some(element) = index
             && !typed
             && used.is_none()
@@ -12938,6 +12950,60 @@ impl<'a> Lower<'a> {
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
+            // The runtime publishes a separate exact R32 UAV bit; a
+            // four-byte stride alone also matches packed integer formats.
+            let typed_atomic = if heap_stride.is_some() && used.is_none() && index.is_none() {
+                self.slot_word(src)?.map(|word| {
+                    let flag = self.s.m.i32(super::shader::VIEW_ATOMIC_R32);
+                    let bits = self.s.m.bin(c, Bin::And, word, flag);
+                    let zero = self.s.m.i32(0);
+                    let is_r32 = self.s.m.cmp(c, pred::NE, bits, zero);
+                    let sign = self.s.m.i32(super::shader::VIEW_SIGNED);
+                    let bits = self.s.m.bin(c, Bin::And, word, sign);
+                    let signed = self.s.m.cmp(c, pred::NE, bits, zero);
+                    (is_r32, signed)
+                })
+            } else { None };
+            if let Some((is_r32, signed)) = typed_atomic {
+                let Operand::Vector { reg, .. } = *d else {
+                    return Err("buffer atomic data");
+                };
+                let returns = matches!(inst.fields, Fields::Buffer { cache, .. } if cache.glc);
+                let old = match inst.read(Reg::V(reg)) {
+                    Some(v) if returns => self.i32_of(v)?,
+                    _ => self.s.m.i32(0),
+                };
+                let guard_at = self.begin_guarded(guard);
+                let (typed_block, raw_block, join) =
+                    (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(self.cur, Term::CondBr(is_r32, typed_block, raw_block));
+                self.cur = raw_block;
+                let h = self.handle(site, src, false, (11 | u, 0))?;
+                let raw = self.buffer_atomic_call(op, h, [off, iu, iu], &vals);
+                let raw_end = self.cur;
+                self.s.m.terminate(raw_end, Term::Br(join));
+                self.cur = typed_block;
+                let two = self.s.m.i32(2);
+                let element = self.s.m.bin(self.cur, Bin::LShr, off, two);
+                let (signed_block, unsigned_block) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(self.cur, Term::CondBr(signed, signed_block, unsigned_block));
+                let mut incoming = vec![(raw, raw_end)];
+                for (block, props) in [(signed_block, 0x104), (unsigned_block, 0x105)] {
+                    self.cur = block;
+                    let h = self.handle(site, src, false, (10 | u, props))?;
+                    let value = self.buffer_atomic_call(op, h, [element, iu, iu], &vals);
+                    incoming.push((value, self.cur));
+                    self.s.m.terminate(self.cur, Term::Br(join));
+                }
+                self.cur = join;
+                let result = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(result, incoming);
+                let result = self.end_guarded(guard_at, &[(result, old)])[0];
+                if returns {
+                    self.write(inst, Reg::V(reg), result, None);
+                }
+                return Ok(());
+            }
             let (h, coords) = match index {
                 // A raw buffer (stride 1) read by index: the index is the byte.
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {

@@ -1874,8 +1874,11 @@ fn view_stride(view: &View) -> Option<u32> {
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
 fn view_kind(view: &View) -> u32 {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::{VIEW_ATOMIC_R32, VIEW_INTEGER, VIEW_SIGNED};
+    let writable = matches!(view, View::Unordered(..) | View::Placed(true, ..));
     match view_elements(view) {
+        Some((0, false, 42)) if writable => VIEW_INTEGER | VIEW_ATOMIC_R32,
+        Some((0, false, 43)) if writable => VIEW_INTEGER | VIEW_SIGNED | VIEW_ATOMIC_R32,
         Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
         Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
@@ -6792,6 +6795,10 @@ mod tests {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        use victory_shader::emit::VIEW_ATOMIC_R32;
+        assert_eq!(view_kind(&uav(42, 0, 0)), VIEW_INTEGER | VIEW_ATOMIC_R32);
+        assert_eq!(view_kind(&uav(43, 0, 0)), VIEW_INTEGER | VIEW_SIGNED | VIEW_ATOMIC_R32);
+        assert_eq!(view_kind(&uav(25, 0, 0)), VIEW_INTEGER, "packed integer is not scalar R32");
         assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
         assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
         assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
