@@ -1990,13 +1990,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         && !crate::texture::host_wrote(this as usize)
         && alias_of(this).is_some()
         && crate::residency::replacement_room(footprint(&r.desc).map_or(u64::MAX, |f| f.size));
-    // Even an apparently unreferenced generation can have been selected
-    // by a submission being prepared. Publish only while the same idle
-    // guard used by staged migration excludes new submissions.
-    if migrate && let Some(_idle) = crate::host::idle_submission_guard() {
+    if migrate {
         let clear = r.host.clear.as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-        if let Some(texture) = host_texture_as(&r.desc, r.host.state, clear, false, false) {
+        // Allocation can reclaim memory, so never hold the submission
+        // gate during creation. Only publication needs the idle guard.
+        if let Some(texture) = host_texture_as(&r.desc, r.host.state, clear, false, false)
+            && let Some(_idle) = crate::host::idle_submission_guard()
+        {
             let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
             let host = HostTexture::new(texture, state);
             host.grown.store(true, Relaxed);
