@@ -123,6 +123,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-hle --lib --locked submitting_storage_bursts_preserves_queue_capacity_and_order
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: A06 CPU hashing, lock layout and guest memory tests
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked vaes_digest_matches_aesni
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked fused_blank_scan
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked made_lock_padding
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked page_windows_cover_one_run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::
