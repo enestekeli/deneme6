@@ -134,6 +134,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-hle --lib --locked page_windows_cover_one_run
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: P1 shader descriptor type and join regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked integer_typed_buffer_views_are_marked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked descriptor_join_requires_whole_predecessors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked waterfall_loops_over_descriptors_joined_per_lane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked water_tile_slots
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::
