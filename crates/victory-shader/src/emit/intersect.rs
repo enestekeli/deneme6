@@ -204,6 +204,10 @@ impl<'a> Lower<'a> {
         self.s
             .m
             .terminate(head, Term::CondBr(enter_box, box_block, leaf_block));
+        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let none = self.s.m.i32(bvh::NONE);
+        // These values must dominate the join's incoming leaf edge.
+        let other = miss.map(|v| self.s.m.select(leaf_block, is_box, none, v));
         self.s
             .m
             .terminate(leaf_block, Term::CondBr(enter_triangle, triangle_block, join));
@@ -218,10 +222,7 @@ impl<'a> Lower<'a> {
         self.cur = join;
         // Kinds 6 and 7 (an instance, a procedural primitive): not known
         // what the console returns; the title's programs do not read it.
-        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
-        let none = self.s.m.i32(bvh::NONE);
-        // These values must dominate the join's incoming leaf edge.
-        let other = miss.map(|v| self.s.m.select(leaf_block, is_box, none, v));
+
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
