@@ -628,7 +628,8 @@ impl Layout {
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
         if self.thick {
-            (z / self.block[2], z % self.block[2])
+            let depth = self.block[2];
+            (z >> depth.trailing_zeros(), z & (depth - 1))
         } else {
             (z, 0)
         }
@@ -680,8 +681,8 @@ impl Layout {
     fn column(&self, m: &Mip, x: u32) -> u64 {
         let bw = self.block[0];
         let x = x + m.tail.map_or(0, |t| t.x);
-        (u64::from(x / bw) << self.alignment.trailing_zeros())
-            + u64::from(self.pattern.axes[0][(x % bw) as usize])
+        (u64::from(x >> bw.trailing_zeros()) << self.alignment.trailing_zeros())
+            + u64::from(self.pattern.axes[0][(x & (bw - 1)) as usize])
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for

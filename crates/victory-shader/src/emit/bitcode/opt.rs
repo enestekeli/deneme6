@@ -32,6 +32,8 @@
 
 use std::collections::HashMap;
 
+type ExprMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::structure::Fx>>;
+
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
@@ -158,8 +160,8 @@ fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    bits: ExprMap<V, bool>,
+    compares: ExprMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -1162,9 +1164,9 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: ExprMap<Key, V> = ExprMap::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: ExprMap<Key, V> = ExprMap::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1172,7 +1174,7 @@ impl Module {
             Leave(usize, Learned),
         }
         let mut added: Vec<Key> = Vec::new();
-        let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+        let mut joins: ExprMap<Vec<(usize, V)>, V> = ExprMap::default();
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {

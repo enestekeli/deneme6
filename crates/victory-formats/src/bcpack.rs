@@ -262,6 +262,38 @@ impl Tables {
     }
 }
 
+// At most 2 MiB retained per decoder thread on the low-RAM profile.
+// Larger requests use temporary storage and never grow the retained cache.
+const RECORDS_CAP: usize = 2 << 20;
+thread_local! {
+    static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_records<T>(len: usize, decode: impl FnOnce(&mut [u8]) -> T) -> T {
+    if len > RECORDS_CAP {
+        return decode(&mut vec![0; len]);
+    }
+    RECORDS.with(|scratch| {
+        let mut records = scratch.borrow_mut();
+        records.clear();
+        records.resize(len, 0);
+        let result = decode(&mut records);
+        if records.capacity() > RECORDS_CAP {
+            *records = Vec::new();
+        }
+        result
+    })
+}
+
+#[test]
+fn records_scratch_is_zeroed_and_bounded() {
+    with_records(1024, |r| r.fill(0xff));
+    let cap = RECORDS.with(|s| s.borrow().capacity());
+    with_records(512, |r| assert!(r.iter().all(|&b| b == 0)));
+    with_records(RECORDS_CAP + 1, |r| assert_eq!(r.len(), RECORDS_CAP + 1));
+    assert_eq!(RECORDS.with(|s| s.borrow().capacity()), cap);
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
@@ -284,20 +316,22 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
-    let t = tables;
-    match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
-    }
+    let len = blocks.checked_mul(stride).ok_or(Error("record size overflow"))?;
+    with_records(len, |records| {
+        let mut next = src.iter().copied();
+        lanes(tables, widths, per, blocks, |_| next.next(), records)?;
+        let records = records.chunks_exact(stride);
+        let out = dst.chunks_exact_mut(block);
+        let t = tables;
+        match bc {
+            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            6 => bc6(records, out, &t.bc6),
+            _ => bc7(records, out, t),
+        }
+    })
 }
 
 // Lanes.
