@@ -406,6 +406,8 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    // Lazily computed once, only for shaders that join descriptors.
+    descriptor_whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -2311,6 +2313,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all, wave_tid(p, x)),
                 _ => HashSet::new(),
             },
+            descriptor_whole_blocks: std::cell::OnceCell::new(),
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -8221,9 +8224,10 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
+                let nonuniform = self.descriptor_join_nonuniform(src);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.s.heap_handle_at(self.cur, index, sampler, nonuniform, props, bounded))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8300,6 +8304,25 @@ impl<'a> Lower<'a> {
     /// predecessor whose descriptor is itself chosen by control flow (a
     /// phi of an earlier join, which dominates it) gives that join's phi,
     /// at most `depth` joins deep.
+    fn descriptor_join_nonuniform(&self, src: &Source) -> bool {
+        // If widening has already made the branch wave-wide, its blocks
+        // are whole. Otherwise a joined scalar descriptor can vary by lane.
+        // Indirect/unknown control flow is conservatively non-uniform.
+        let all = self.descriptor_whole_blocks.get_or_init(|| all_lane_blocks(self.x.st));
+        let Some(all) = all else { return true };
+        fn joined(p: &crate::ir::Program, all: &[bool], src: &Source, depth: u32) -> bool {
+            match src {
+                Source::Phi { block, args } if depth > 0 => {
+                    p.blocks[*block].preds.iter().any(|&q| !all.get(q).copied().unwrap_or(false))
+                        || args.iter().any(|arg| joined(p, all, arg, depth - 1))
+                }
+                Source::Loaded { .. } => false,
+                _ => true,
+            }
+        }
+        joined(self.x.p, all, src, 8)
+    }
+
     fn descriptor_phi(
         &mut self,
         block: usize,
