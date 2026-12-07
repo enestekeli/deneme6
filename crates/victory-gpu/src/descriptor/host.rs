@@ -101,7 +101,7 @@ struct Made {
 
 // Cache-line isolation is opt-in: 16K padded locks cost about 1 MiB
 // per heap. On low-RAM systems measure contention before enabling it.
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct PaddedMadeLock(Mutex<()>);
 
 enum MadeLocks {
@@ -133,7 +133,7 @@ fn made_lock_padding_preserves_lock_identity_and_isolates_cache_lines() {
     let address = |i| locks.at(i) as *const Mutex<()> as usize;
     assert_eq!(address(0) % 64, 0);
     assert_eq!(address(1) - address(0), 64);
-    assert_eq!(address(2), address(2));
+    assert_ne!(address(2), address(3));
     let guard = locks.at(2).lock().unwrap();
     assert!(locks.at(2).try_lock().is_err());
     assert!(locks.at(3).try_lock().is_ok());
