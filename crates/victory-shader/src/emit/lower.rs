@@ -691,6 +691,32 @@ pub(super) fn scalar_splits(p: &Program, st: &Structured) -> Option<Vec<usize>> 
     Some(out)
 }
 
+/// Additional wave-wide branch seeds for static descriptor phis. Unlike
+/// the scalar SSA scan, this follows the resource tracker's descriptor
+/// provenance, including nested joins. Explicit per-lane descriptors
+/// (waterfalls and fetched views) must keep their lane-specific meaning.
+pub(super) fn descriptor_splits(p: &Program, st: &Structured, res: &Resources) -> Option<Vec<usize>> {
+    fn collect(p: &Program, src: &Source, needs: &mut Vec<usize>, depth: usize) {
+        if depth == 0 { return; }
+        if let Source::Phi { block, args } = src {
+            if let Some(b) = p.blocks.get(*block) {
+                needs.extend(b.preds.iter().copied());
+            }
+            for arg in args {
+                collect(p, arg, needs, depth - 1);
+            }
+        }
+    }
+    let mut needs = Vec::new();
+    for d in &res.descriptors {
+        collect(p, &d.source, &mut needs, 8);
+    }
+    if needs.is_empty() { return Some(Vec::new()); }
+    needs.sort_unstable();
+    needs.dedup();
+    branches_around(st, &needs)
+}
+
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
