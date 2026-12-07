@@ -930,7 +930,9 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // Transfer commands in submission order without discarding the
+        // lane's reserved queue allocation on every storage burst.
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -2272,6 +2274,31 @@ mod tests {
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
         lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+    }
+
+    #[test]
+    fn submitting_storage_bursts_preserves_queue_capacity_and_order() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        for _ in 0..16 {
+            read(&mut l, 0, 0, 4096);
+        }
+        let capacity = l.lanes[&0].unsubmitted.capacity();
+        let mut next = l.next_seq;
+        for _ in 0..8 {
+            l.submit(0, false);
+            assert!(l.lanes[&0].unsubmitted.is_empty());
+            assert_eq!(l.lanes[&0].unsubmitted.capacity(), capacity);
+            for _ in 0..16 {
+                let job = l.start().unwrap();
+                assert_eq!(job.seq, next);
+                next += 1;
+                l.finish(&job, Ok(()));
+            }
+            for _ in 0..16 {
+                read(&mut l, 0, 0, 4096);
+            }
+        }
     }
 
     #[test]
