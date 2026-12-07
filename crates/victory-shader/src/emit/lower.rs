@@ -3625,6 +3625,26 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn unsigned_image_counter(&self, src: &Source) -> bool {
+        let Some(entry) = self.entry(src) else { return false };
+        let mut unsigned = false;
+        for d in &self.x.res.descriptors {
+            if d.role != Role::Resource || self.entry(&d.source) != Some(entry) {
+                continue;
+            }
+            let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
+            if !matches!(i.fields, Fields::Image { dmask: 1, d16: false, .. }) {
+                continue;
+            }
+            match i.name() {
+                "image_atomic_umin" | "image_atomic_umax" => unsigned = true,
+                "image_atomic_smin" | "image_atomic_smax" => return false,
+                _ => {}
+            }
+        }
+        unsigned
+    }
+
     /// Which table entry `src` is loaded from: its root parameter and byte.
     fn entry(&self, src: &Source) -> Option<(usize, u32)> {
         let Source::Loaded { load, first } = src else {
@@ -12157,7 +12177,13 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let h = self.handle(site, src, false, props)?;
+        // An explicitly unsigned min/max atomic on the exact same static
+        // table entry proves an integer UAV. Do not infer the texture's
+        // format just from downstream bit operations on loaded floats.
+        let int_load = op == 66 && uav && !*d16 && *dmask == 1
+            && self.unsigned_image_counter(src);
+        let load_props = if int_load { (props.0, 0x105) } else { props };
+        let h = self.handle(site, src, false, load_props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
@@ -12600,14 +12626,13 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
-            self.s.op(
-                c,
-                "textureLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                66,
-                &args,
-            )
+            if int_load {
+                let i32t = self.s.t.i32;
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)
+            } else {
+                self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66, &args)
+            }
         };
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
@@ -12629,6 +12654,8 @@ impl<'a> Lower<'a> {
                 let i32t = self.s.t.i32;
                 self.s
                     .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+            } else if int_load {
+                x
             } else {
                 self.as_int(x)
             });
