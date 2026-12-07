@@ -52,8 +52,25 @@ const BACK: Append = Append {
     kept: &[0x740..0x748, 0x74c..0x754, 0x75c..0x760, 0x770..0x774],
 };
 
-pub(super) fn on() -> bool {
-    std::env::var_os("VICTORY_WATER_TILE_SLOTS").is_none_or(|v| v != "0")
+/// "all" permits an A/B on wave64-capable AMD hosts too. Keep the
+/// existing wave32 default and identity checks for every other setting.
+pub(super) fn on(host_wave: u32) -> bool {
+    enabled(host_wave, std::env::var("VICTORY_WATER_TILE_SLOTS").ok().as_deref())
+}
+
+fn enabled(host_wave: u32, setting: Option<&str>) -> bool {
+    setting == Some("all") || (host_wave == 32 && setting != Some("0"))
+}
+
+#[cfg(test)]
+#[test]
+fn water_tile_slots_respects_wave_size_and_explicit_ab_mode() {
+    assert!(enabled(32, None));
+    assert!(!enabled(32, Some("0")));
+    assert!(!enabled(64, None));
+    assert!(!enabled(64, Some("1")));
+    assert!(enabled(64, Some("all")));
+    assert!(enabled(32, Some("all")));
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -73,7 +90,12 @@ pub(super) fn rewrite(native: &mut NativeProgram) -> bool {
     if !known(native) {
         return false;
     }
-    let before = native.code.clone();
+    rewrite_known_code(&mut native.code);
+    true
+}
+
+fn rewrite_known_code(code: &mut [u8]) {
+    let before = code.to_vec();
     let mut one: [u8; 4] = before[MOVE_ZERO..MOVE_ZERO + 4].try_into().expect("four bytes");
     // The source operand's nine bits: 0x80 is the constant 0, 0x81 the constant 1.
     one[0] |= 1;
@@ -83,14 +105,13 @@ pub(super) fn rewrite(native: &mut NativeProgram) -> bool {
         for piece in append.kept {
             new.extend_from_slice(&before[piece.clone()]);
         }
-        let body = &mut native.code[append.body];
+        let body = &mut code[append.body];
         debug_assert!(new.len() <= body.len() && body.len().is_multiple_of(4));
         body[..new.len()].copy_from_slice(&new);
         for word in body[new.len()..].chunks_exact_mut(4) {
             word.copy_from_slice(&nop);
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -131,18 +152,7 @@ mod tests {
         let mut code = before.clone();
         let one = 0x7e0a_0281u32.to_le_bytes();
         let nop = 0xbf80_0000u32.to_le_bytes();
-        // (the rewrite's body, without the identity test)
-        for append in [FRONT, BACK] {
-            let mut new = one.to_vec();
-            for piece in append.kept {
-                new.extend_from_slice(&before[piece.clone()]);
-            }
-            let body = &mut code[append.body];
-            body[..new.len()].copy_from_slice(&new);
-            for word in body[new.len()..].chunks_exact_mut(4) {
-                word.copy_from_slice(&nop);
-            }
-        }
+        rewrite_known_code(&mut code);
         assert_eq!(code.len(), before.len());
         // Front: the move of 1, the add (8 bytes of mark 1), the wait (4 bytes of mark 2).
         assert_eq!(&code[0x6a8..0x6ac], &one);

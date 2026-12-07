@@ -500,9 +500,8 @@ struct Prepared<'a> {
 /// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
 /// the container and calls [`emit`] calls this first. Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
+    c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on(lower::host_max_wave())
         && water_tile_slots::rewrite(native)
 }
 
