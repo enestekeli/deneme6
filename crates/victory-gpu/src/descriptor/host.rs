@@ -96,7 +96,49 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: Box<[Mutex<()>]>,
+    locks: MadeLocks,
+}
+
+// Cache-line isolation is opt-in: 16K padded locks cost about 1 MiB
+// per heap. On low-RAM systems measure contention before enabling it.
+#[repr(align(64))]
+struct PaddedMadeLock(Mutex<()>);
+
+enum MadeLocks {
+    Compact(Box<[Mutex<()>]>),
+    Padded(Box<[PaddedMadeLock]>),
+}
+
+impl MadeLocks {
+    fn new(count: usize, padded: bool) -> Self {
+        if padded {
+            Self::Padded((0..count).map(|_| PaddedMadeLock(Mutex::new(()))).collect())
+        } else {
+            Self::Compact((0..count).map(|_| Mutex::new(())).collect())
+        }
+    }
+
+    fn at(&self, index: usize) -> &Mutex<()> {
+        match self {
+            Self::Compact(locks) => &locks[index],
+            Self::Padded(locks) => &locks[index].0,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn made_lock_padding_preserves_lock_identity_and_isolates_cache_lines() {
+    let locks = MadeLocks::new(4, true);
+    let address = |i| locks.at(i) as *const Mutex<()> as usize;
+    assert_eq!(address(0) % 64, 0);
+    assert_eq!(address(1) - address(0), 64);
+    assert_eq!(address(2), address(2));
+    let guard = locks.at(2).lock().unwrap();
+    assert!(locks.at(2).try_lock().is_err());
+    assert!(locks.at(3).try_lock().is_ok());
+    drop(guard);
+    assert!(locks.at(2).try_lock().is_ok());
 }
 
 impl Made {
@@ -105,7 +147,9 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
+        static PADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let padded = *PADDED.get_or_init(|| std::env::var_os("VICTORY_DESCRIPTOR_PAD_LOCKS").is_some_and(|v| v == "1"));
+        Made { keys, locks: MadeLocks::new(Self::LOCKS, padded) }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones,
@@ -114,7 +158,7 @@ impl Made {
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks.at(lock).lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
