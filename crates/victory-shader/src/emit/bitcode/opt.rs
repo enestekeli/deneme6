@@ -160,8 +160,47 @@ fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: ExprMap<V, bool>,
+    // Only V::Inst values are learned. One byte per instruction is
+    // sufficient; constants and other values remain unknown here.
+    bits: Vec<Option<bool>>,
     compares: ExprMap<(u8, V, V), bool>,
+}
+
+impl Facts {
+    fn bit(&self, v: V) -> Option<bool> {
+        let V::Inst(i) = v else { return None };
+        self.bits.get(i as usize).copied().flatten()
+    }
+
+    fn remember(&mut self, i: u32, holds: bool) {
+        let i = i as usize;
+        if self.bits.len() <= i {
+            self.bits.resize(i + 1, None);
+        }
+        self.bits[i] = Some(holds);
+    }
+
+    fn forget(&mut self, v: V) {
+        if let V::Inst(i) = v
+            && let Some(bit) = self.bits.get_mut(i as usize)
+        {
+            *bit = None;
+        }
+    }
+}
+
+#[test]
+fn dense_facts_preserve_unknown_and_restore_branch_scope() {
+    let mut facts = Facts::default();
+    facts.remember(5, false);
+    facts.remember(300, true);
+    assert_eq!(facts.bit(V::Inst(5)), Some(false));
+    assert_eq!(facts.bit(V::Inst(300)), Some(true));
+    assert_eq!(facts.bit(V::Inst(6)), None);
+    assert_eq!(facts.bit(V::Const(5)), None);
+    facts.forget(V::Inst(300));
+    assert_eq!(facts.bit(V::Inst(300)), None);
+    assert_eq!(facts.bit(V::Inst(5)), Some(false));
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -382,10 +421,10 @@ impl Module {
     /// follows from it for the values `v` was made of.
     fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
         let V::Inst(i) = v else { return };
-        if facts.bits.contains_key(&v) {
+        if facts.bit(v).is_some() {
             return;
         }
-        facts.bits.insert(v, holds);
+        facts.remember(i, holds);
         learned.bits.push(v);
         if depth == 0 {
             return;
@@ -1184,7 +1223,7 @@ impl Module {
                         known.remove(&k);
                     }
                     for v in learned.bits {
-                        facts.bits.remove(&v);
+                        facts.forget(v);
                     }
                     for k in learned.compares {
                         facts.compares.remove(&k);
@@ -1203,7 +1242,7 @@ impl Module {
             {
                 self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
+            let known_bit = |facts: &Facts, v: V| match facts.bit(v) {
                 Some(true) => yes,
                 Some(false) => no,
                 None => v,
