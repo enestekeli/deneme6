@@ -973,6 +973,34 @@ mod tests {
     }
 
     #[test]
+    fn exact_fit_keeps_lowest_aligned_offset() {
+        let mut ranges = Ranges(BTreeMap::from([(1, 8), (16, 8), (32, 8), (64, 16)]));
+        // The first equal-sized span cannot fit after alignment. The
+        // lowest aligned exact match must win over later exact matches.
+        assert_eq!(ranges.take_best_fit(8, 8), Some(16));
+        assert_eq!(ranges.take_best_fit(8, 8), Some(32));
+        assert_eq!(ranges.take_best_fit(8, 8), Some(64));
+        assert_eq!(ranges.0.get(&1), Some(&8));
+        assert_eq!(ranges.0.get(&72), Some(&8));
+    }
+
+    #[test]
+    fn allocation_ranking_scratch_is_reused_and_cleared() {
+        let mut pool = Pool::new(SPARE);
+        let (first, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (second, _, _) = pool.take(BLOCK / 2, 1, 0, || None).unwrap();
+        assert_eq!(first.block, second.block);
+        let capacity = pool.candidates.capacity();
+        assert!(capacity > 0);
+        assert!(pool.candidates.is_empty());
+        pool.give(first, 0);
+        let (next, _, _) = pool.take(BLOCK / 2, 1, REST, || None).unwrap();
+        assert_eq!(next, first);
+        assert_eq!(pool.candidates.capacity(), capacity);
+        assert!(pool.candidates.is_empty());
+    }
+
+    #[test]
     fn reusable_bytes_match_free_ranges_through_allocation_and_reclaim() {
         let mut pool = Pool::new(SPARE);
         let mut held = VecDeque::new();
