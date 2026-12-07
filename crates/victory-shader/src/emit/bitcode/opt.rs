@@ -1263,7 +1263,8 @@ impl Module {
                         .iter()
                         .map(|&(v, from)| (from, resolve(&repl, v)))
                         .collect();
-                    key.sort();
+                    // Equal tuple keys are indistinguishable; stability is unnecessary.
+                    key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
