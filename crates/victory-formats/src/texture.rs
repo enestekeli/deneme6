@@ -493,7 +493,6 @@ impl Layout {
                 fixed[0] /= b[0] / BLOCK_256_2D[2][0];
                 fixed[1] /= b[1] / BLOCK_256_2D[2][1];
             }
-            let mut sizes = vec![];
             for i in 0..d.mips {
                 let (w, h) = padded(i);
                 if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
@@ -506,7 +505,6 @@ impl Layout {
                 let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
-                sizes.push(one * u64::from(block[2]));
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -526,7 +524,8 @@ impl Layout {
             };
             for i in (0..first_tail_mip as usize).rev() {
                 mips[i].offset = offset;
-                offset += sizes[i];
+                // Pitch and rows already retain the padded extent of this mip.
+                offset += u64::from(mips[i].pitch) * u64::from(mips[i].rows) * bpe * u64::from(block[2]);
             }
             let micro = if thick {
                 let b = BLOCK_256_3D[element_log2 as usize];
