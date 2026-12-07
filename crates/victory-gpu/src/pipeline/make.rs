@@ -35,6 +35,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Claimed from a speculative queue; released on completion or compiler crash.
+    was_early: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     completion: (Mutex<()>, Condvar),
     /// What identifies it across runs (shader containers and state), and
@@ -106,6 +108,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            was_early: AtomicBool::new(false),
             made: OnceLock::new(),
             completion: (Mutex::new(()), Condvar::new()),
             key: digest.to_hex()[..32].to_owned(),
@@ -359,11 +362,7 @@ fn lost(slot: usize) {
         }
     }
     if p.made.set(None).is_ok() { p.notify_completion(); }
-    if p.was_slow.swap(false, Ordering::Relaxed) {
-        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        queue.slow_now = queue.slow_now.saturating_sub(1);
-        AVAILABLE_ANY.notify_one();
-    }
+    release_claim(&p);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         drained();
     }
@@ -701,7 +700,7 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (configured_workers() / 4).max(1)
         }
     })
 }
@@ -718,6 +717,7 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    early_now: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -729,6 +729,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            early_now: 0,
             requested: VecDeque::new(),
         }
     }
@@ -759,25 +760,45 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_bounded(screens_only, slow_limit, usize::MAX)
+    }
+
+    fn pop_bounded(&mut self, screens_only: bool, slow_limit: usize, early_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.compute.pop_front().or_else(|| self.screen.pop_front());
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
+            p = self.requested.pop_front();
+            if p.is_none() && self.early_now < early_limit {
+                p = unclaimed(&mut self.early);
+                if p.is_none() && self.slow_now < slow_limit {
+                    p = unclaimed(&mut self.slow);
+                    if let Some(p) = &p {
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                    }
+                }
                 if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
+                    p.was_early.store(true, Ordering::Relaxed);
+                    self.early_now += 1;
                 }
             }
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+
+    fn release_claim(&mut self, p: &Pending) -> bool {
+        let slow = p.was_slow.swap(false, Ordering::Relaxed);
+        let early = p.was_early.swap(false, Ordering::Relaxed);
+        if slow { self.slow_now = self.slow_now.saturating_sub(1); }
+        if early { self.early_now = self.early_now.saturating_sub(1); }
+        slow || early
     }
 }
 
@@ -821,11 +842,33 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// and parallelize bursts of new compute shaders immediately on arrival).
 const SCREEN_WORKERS: usize = 4;
 
+fn release_claim(p: &Pending) {
+    if p.was_early.load(Ordering::Relaxed) || p.was_slow.load(Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.release_claim(p) { AVAILABLE_ANY.notify_one(); }
+    }
+}
+
+// Reserve general workers for actual title requests, not speculative
+// prewarm. A single worker must still be able to make early progress.
+fn early_worker_limit(workers: usize, reserve: usize) -> usize {
+    workers.saturating_sub(reserve).max(1)
+}
+
+fn early_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let reserve = std::env::var("VICTORY_PIPELINE_RESERVE_WORKERS").ok()
+            .and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(2);
+        early_worker_limit(configured_workers(), reserve)
+    })
+}
+
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cond = if screens_only { &AVAILABLE_SCREEN } else { &AVAILABLE_ANY };
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop_bounded(screens_only, slow_limit(), early_limit()) {
             return p;
         }
         queue = cond.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -842,24 +885,33 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     }
 }
 
+fn configured_workers() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| worker_count(
+        std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+        std::thread::available_parallelism().map_or(2, |n| n.get()),
+    ))
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-        );
-        tracing::info!(workers, "pipeline workers");
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let workers = configured_workers();
+        let screens = if screens_first() {
+            std::env::var("VICTORY_PIPELINE_SCREEN_WORKERS").ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(SCREEN_WORKERS).min(SCREEN_WORKERS)
+        } else { 0 };
+        tracing::info!(workers, screens, early_limit = early_limit(), "pipeline workers");
         guard_start();
-        for i in 0..workers + screens {
-            if spawn_worker(i >= workers) {
-                running = true;
-            }
+        for _ in 0..workers {
+            running |= spawn_worker(false);
+        }
+        // A screen-only pool cannot service normal graphics requests.
+        if running {
+            for _ in 0..screens { let _ = spawn_worker(true); }
         }
         running
     })
@@ -891,11 +943,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
-                if p.was_slow.load(Ordering::Relaxed) {
-                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    queue.slow_now -= 1;
-                    AVAILABLE_ANY.notify_one();
-                }
+                release_claim(&p);
                 if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                     drained();
                 } else {
@@ -1017,6 +1065,26 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn speculative_pipeline_workers_reserve_capacity_for_live_requests() {
+        assert_eq!(early_worker_limit(8, 2), 6);
+        assert_eq!(early_worker_limit(1, 2), 1);
+        assert_eq!(early_worker_limit(8, 0), 8);
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (a, b, live) = (new(), new(), new());
+        let mut queue = Queue::new();
+        queue.push_as(&a, EARLY, false);
+        queue.push_as(&b, EARLY, false);
+        assert!(Arc::ptr_eq(&queue.pop_bounded(false, 1, 1).unwrap(), &a));
+        assert!(queue.pop_bounded(false, 1, 1).is_none());
+        queue.push_as(&live, REQUESTED, false);
+        assert!(Arc::ptr_eq(&queue.pop_bounded(false, 1, 1).unwrap(), &live));
+        assert!(!queue.release_claim(&live));
+        assert!(queue.release_claim(&a));
+        assert!(!queue.release_claim(&a));
+        assert!(Arc::ptr_eq(&queue.pop_bounded(false, 1, 1).unwrap(), &b));
     }
 
     #[test]
