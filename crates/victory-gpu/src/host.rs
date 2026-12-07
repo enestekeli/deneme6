@@ -7431,7 +7431,9 @@ impl Host {
                     }
                 }
             }
-            Some((crate::watch::ask_first(spans.into_values().collect()), landed_before, was_settling))
+            // No watched refreshes: skip a worker round-trip. The
+            // normal gather below still includes any later card steps.
+            (!spans.is_empty()).then(|| (crate::watch::ask_first(spans.into_values().collect()), landed_before, was_settling))
         } else {
             None
         };

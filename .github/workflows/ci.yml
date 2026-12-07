@@ -202,6 +202,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked snapshot_pool_respects_budget
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Lifetime and write-watch regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked ahead_reindex_preserves_coverage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked retire_shard_preserves_order
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked alias_migration_publication_requires
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked alias_candidate_pressure_reclaim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::

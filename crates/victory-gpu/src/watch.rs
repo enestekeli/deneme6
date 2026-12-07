@@ -1310,12 +1310,29 @@ pub(crate) fn first() -> bool {
     *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
 }
 
-pub(crate) struct AskedFirst(std::sync::mpsc::Receiver<()>);
+pub(crate) struct AskedFirst(Option<std::sync::mpsc::Receiver<()>>);
 
 impl AskedFirst {
-    pub(crate) fn wait(self) {
-        if self.0.recv().is_err() {
+    pub(crate) fn wait(mut self) {
+        self.receive();
+    }
+
+    fn receive(&mut self) {
+        if let Some(receipt) = self.0.take()
+            && receipt.recv().is_err()
+        {
             crate::host::fail(format_args!("early write-watch worker stopped"));
+        }
+    }
+}
+
+impl Drop for AskedFirst {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            // A producer that exits before consuming the receipt must
+            // not leave a kernel query or standing journal behind.
+            self.receive();
+            ask_once_end();
         }
     }
 }
@@ -1344,7 +1361,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
             Ok(()) => {
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| tracing::info!("VICTORY_ASK_FIRST: first early write-watch job accepted"));
-                return AskedFirst(receipt);
+                return AskedFirst(Some(receipt));
             }
             Err(e) => e.0,
         }
@@ -1353,7 +1370,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     FALLBACK.call_once(|| tracing::warn!("VICTORY_ASK_FIRST: worker unavailable; querying synchronously"));
     ask_once(&job.0);
     let _ = job.1.send(());
-    AskedFirst(receipt)
+    AskedFirst(Some(receipt))
 }
 
 /// Complete a standing early asking with ranges added by the card steps.
