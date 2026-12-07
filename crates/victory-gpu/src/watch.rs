@@ -459,15 +459,19 @@ impl Ahead {
         Ahead { ranges: Vec::new(), most: Vec::new() }
     }
 
-    fn set(&mut self, mut ranges: Vec<(usize, usize)>) {
-        ranges.sort_unstable();
+    fn set(&mut self, ranges: Vec<(usize, usize)>) {
+        self.ranges = ranges;
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.ranges.sort_unstable();
         self.most.clear();
         let mut most = 0;
-        self.most.extend(ranges.iter().map(|r| {
+        self.most.extend(self.ranges.iter().map(|r| {
             most = most.max(r.1);
             most
         }));
-        self.ranges = ranges;
     }
 
     fn clear(&mut self) {
@@ -475,9 +479,8 @@ impl Ahead {
         self.most.clear();
     }
 
-    fn take(&mut self) -> Vec<(usize, usize)> {
-        self.most.clear();
-        std::mem::take(&mut self.ranges)
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::new())
     }
 
     /// Whether one of the ranges holds pages `[first, last)`.
@@ -486,6 +489,22 @@ impl Ahead {
         let n = self.ranges.partition_point(|r| r.0 <= first);
         n > 0 && self.most[n - 1] >= last
     }
+}
+
+#[test]
+fn ahead_reindex_preserves_coverage_and_reuses_prefix_storage() {
+    let mut ahead = Ahead::new();
+    ahead.set(vec![(20, 40), (1, 10), (5, 15)]);
+    assert!(ahead.holds(6, 15));
+    assert!(!ahead.holds(10, 20));
+    let cap = ahead.most.capacity();
+    let mut taken = ahead.take();
+    assert!(!ahead.holds(6, 15));
+    taken.ranges.push((30, 60));
+    taken.reindex();
+    assert!(taken.holds(35, 60));
+    assert!(!taken.holds(20, 60));
+    assert!(taken.most.capacity() >= cap);
 }
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -1363,7 +1382,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) {
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
-    let mut ahead = {
+    let mut held_ahead = {
         let mut j = journal_mut();
         j.ahead.take()
     };
@@ -1374,8 +1393,6 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
     let mut candidates: Vec<(usize, usize)> = Vec::new();
-    let mut held_ahead = Ahead::new();
-    held_ahead.set(std::mem::take(&mut ahead));
     for &(start, end) in ranges {
         if start >= end || published(start, end) || refused_as_view(start, end) {
             continue;
@@ -1390,7 +1407,6 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // VirtualAlloc allocations.
     retain_outer_asks(&mut candidates);
     let alone_ranges = candidates;
-    let mut ahead = held_ahead.take();
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
         #[cfg(feature = "diagnostics")]
@@ -1408,12 +1424,13 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
                 alone_empty += 1;
             }
             written.extend(pages);
-            ahead.push((first, last));
+            held_ahead.ranges.push((first, last));
         }
     }
     if alone_empty > 0 {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_EMPTY, alone_empty);
     }
+    held_ahead.reindex();
     note_hot(&written);
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -1424,8 +1441,8 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.kept = !ahead.is_empty();
-        j.ahead.set(ahead);
+        j.kept = !held_ahead.ranges.is_empty();
+        j.ahead = held_ahead;
         return;
     }
     let mut j = journal_mut();
@@ -1434,8 +1451,8 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     for (page, parts) in written {
         j.note_mirrored(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
-    j.ahead.set(ahead);
+    j.kept = !held_ahead.ranges.is_empty();
+    j.ahead = held_ahead;
 }
 
 // Compact in place: the surviving queries are exactly the previous

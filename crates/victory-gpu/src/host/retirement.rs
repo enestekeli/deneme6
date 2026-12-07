@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
+    let started = STARTED.load(Ordering::Acquire).saturating_add(queued);
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -30,9 +30,12 @@ fn insert_retired<T>(
         queue.extend(objects.into_iter().map(|object| (target, object)));
     } else {
         let at = queue.partition_point(|(n, _)| *n <= target);
-        let mut tail = queue.split_off(at);
+        // Rotate the appended items into place without allocating a
+        // second deque for the old tail. Preserve equal-fence FIFO.
+        let old_len = queue.len();
         queue.extend(objects.into_iter().map(|object| (target, object)));
-        queue.append(&mut tail);
+        let added = queue.len() - old_len;
+        queue.make_contiguous()[at..].rotate_right(added);
     }
 }
 
@@ -60,7 +63,7 @@ fn flush_retire_batch(buf: &mut Vec<ID3D12Resource>) {
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
         // Drop outside both the shard lock and the TLS borrow.
-        drop(std::mem::take(buf));
+        buf.clear();
         return;
     }
     RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
