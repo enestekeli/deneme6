@@ -654,6 +654,23 @@ pub fn emit(
             }
         }
     }
+    // A descriptor phi can survive scalar SSA simplification. Retry
+    // these joins only where one console wave is one host wave; never
+    // introduce a group barrier just to make a descriptor uniform.
+    // Keep the successful original nonuniform form if widening fails.
+    if native.stage == HwStage::Cs
+        && !(native.wave64 && lower::host_max_wave() == 32)
+        && std::env::var_os("VICTORY_DESCRIPTOR_WIDE").is_none_or(|v| v != "0")
+        && original.is_ok()
+    {
+        let splits = lower::descriptor_splits(p, st, res).unwrap_or_default();
+        if !splits.is_empty() {
+            let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+            if let Ok((shader, _)) = widen(c, native, p, &splits, why) {
+                return Ok(shader);
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
