@@ -114,6 +114,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked direct_dimensions_reject
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Open world P0 allocation regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked snapshot_pool_respects_budget_after_pressure_change
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked outer_asks_reuse_capacity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked submitting_storage_bursts_preserves_queue_capacity_and_order
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::
