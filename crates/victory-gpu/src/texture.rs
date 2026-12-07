@@ -1021,8 +1021,17 @@ fn digest_vaes<const ZERO: bool>(bytes: &[u8]) -> (Digest, bool) {
             let lo = _mm256_loadu_si256(block.as_ptr().cast());
             let hi = _mm256_loadu_si256(block.as_ptr().add(32).cast());
             if ZERO { nz = _mm256_or_si256(nz, _mm256_or_si256(lo, hi)); }
-            a = _mm256_aesenc_epi128(a, lo);
-            b = _mm256_aesenc_epi128(b, hi);
+            // The VAES intrinsic was stabilized in Rust 1.89. Use the
+            // equivalent register-only instruction to retain MSRV 1.88.
+            std::arch::asm!(
+                "vaesenc {a}, {a}, {lo}",
+                "vaesenc {b}, {b}, {hi}",
+                a = inout(ymm_reg) a,
+                b = inout(ymm_reg) b,
+                lo = in(ymm_reg) lo,
+                hi = in(ymm_reg) hi,
+                options(pure, nomem, nostack, preserves_flags),
+            );
         }
         // Lane order and all tail/finalization operations match AES-NI.
         let mut v = [
