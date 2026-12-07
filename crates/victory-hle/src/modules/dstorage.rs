@@ -555,6 +555,7 @@ struct Lanes {
     starved: bool,
     // Bounded bypasses while the weighted winner cannot fit staging.
     bypasses: usize,
+    blocked_seq: Option<u64>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -673,6 +674,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: STAGING,
                     starved: false,
             bypasses: 0,
+            blocked_seq: None,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -909,6 +911,12 @@ impl Lanes {
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
         const MAX_BYPASSES: usize = 4;
+        if self.staged == 0 || self.blocked_seq.is_some_and(|seq| {
+            !self.lanes.values().any(|l| l.reads.front().is_some_and(|(s, _)| *s == seq))
+        }) {
+            self.bypasses = 0;
+            self.blocked_seq = None;
+        }
         let clock = self.clock;
         let fits = |bytes: u64| self.staged == 0 || self.staged.saturating_add(bytes) <= self.staging;
         let candidates = || self.lanes.iter().filter_map(|(&id, l)| {
@@ -917,9 +925,13 @@ impl Lanes {
         });
         let (winner, bytes) = candidates().min_by_key(|&(key, _)| key)?;
         let id = if fits(bytes) {
-            self.bypasses = 0;
+            if self.blocked_seq == Some(winner.3) {
+                self.bypasses = 0;
+                self.blocked_seq = None;
+            }
             winner.4
         } else if self.bypasses < MAX_BYPASSES {
+            self.blocked_seq = Some(winner.3);
             let fitting = candidates().filter(|&(_, bytes)| fits(bytes)).min_by_key(|&(key, _)| key);
             match fitting {
                 Some((key, _)) => {
@@ -2320,6 +2332,7 @@ mod tests {
             staging,
             starved: false,
                     bypasses: 0,
+                    blocked_seq: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2343,12 +2356,12 @@ mod tests {
         let mut l = lanes(16 << 20);
         l.lanes.insert(0, Lane::new(0, 64));
         l.lanes.insert(1, Lane::new(1, 64));
-        read(&mut l, 0, 0, 10 << 20);
+        read(&mut l, 0, ZLIB, 10 << 20);
         l.submit(0, false);
         let hold = l.start().unwrap();
-        read(&mut l, 1, 0, 12 << 20);
+        read(&mut l, 1, ZLIB, 12 << 20);
         l.submit(1, false);
-        for _ in 0..8 { read(&mut l, 0, 0, 2 << 20); }
+        for _ in 0..8 { read(&mut l, 0, ZLIB, 2 << 20); }
         l.submit(0, false);
         for _ in 0..4 {
             let job = l.start().expect("fitting bypass");
