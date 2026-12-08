@@ -22,6 +22,7 @@ mimalloc = { version = "0.1.52", default-features = false, optional = true }
 
 [build-dependencies]
 blake3.workspace = true
+cc = "1"
 
 [features]
 # mimalloc instead of the Windows heap underneath the counting allocator.

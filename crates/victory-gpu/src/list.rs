@@ -1038,6 +1038,43 @@ const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
 const COPY_SOURCE: u32 = 0x800;
 
+/// Transition the same retained allocation that the copy locations name,
+/// even if the title resource publishes a newer generation meanwhile.
+#[cfg(windows)]
+fn ensure_copy_state(list: &crate::host::HostList, copy: &std::sync::Arc<crate::resource::HostTexture>, state: u32) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    if let Some((texture, before)) = list.transition_copy(copy.clone(), state) {
+        let after = crate::host::legal_state(texture, state);
+        // SAFETY: the retained allocation is owned by the list.
+        unsafe { list.list.barriers(&[crate::host::transition(texture, State(before as i32), State(after as i32))]) };
+    }
+}
+
+/// In a copy between different subresources of one allocation, temporarily
+/// change only the destination mip/slice. Restore the whole-resource state
+/// before returning to the legacy list tracker.
+#[cfg(windows)]
+fn copy_destination_barriers(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32)
+    -> [windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER; 2]
+{
+    use windows::Win32::Graphics::Direct3D12::*;
+    let make = |before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed COM pointer, kept by the list.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Subresource: sub,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    [make(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+     make(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]
+}
+
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 #[cfg(windows)]
 fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
@@ -1245,7 +1282,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(to_copy) = crate::resource::host_copy(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1279,6 +1316,7 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
+        let to = &to_copy.texture;
         if unlike(dst.resource, src.resource) {
             return;
         }
@@ -1295,6 +1333,7 @@ extern "system" fn copy_texture_region(
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        let mut same_allocation = false;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1328,9 +1367,10 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some(source_copy) = crate::resource::host_copy(src.resource) else {
                 return;
             };
+            let texture = &source_copy.texture;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
@@ -1343,13 +1383,14 @@ extern "system" fn copy_texture_region(
                 return;
             };
             from.footprint.offset = u64::from(src_sub);
-            same = texture.as_raw() == to.as_raw() && src_sub == dst_sub;
+            same_allocation = texture.as_raw() == to.as_raw();
+            same = same_allocation && src_sub == dst_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
             if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
+                ensure_copy_state(list, &source_copy, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
         }
@@ -1377,7 +1418,7 @@ extern "system" fn copy_texture_region(
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
-                    ensure_state(list, dst.resource, COPY_DEST);
+                    ensure_copy_state(list, &to_copy, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
                 }
@@ -1386,7 +1427,7 @@ extern "system" fn copy_texture_region(
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
-                ensure_state(list, dst.resource, COPY_SOURCE);
+                ensure_copy_state(list, &to_copy, COPY_SOURCE);
             }
         }
         // A destination made level by level gets the level's memory ahead
@@ -1399,7 +1440,13 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state(list, dst.resource, COPY_DEST);
+        let bracket = if same_allocation {
+            ensure_copy_state(list, &to_copy, COPY_SOURCE);
+            Some(copy_destination_barriers(to, dst_sub))
+        } else {
+            ensure_copy_state(list, &to_copy, COPY_DEST);
+            None
+        };
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         to_location.footprint.offset = u64::from(dst_sub);
@@ -1431,6 +1478,9 @@ extern "system" fn copy_texture_region(
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
+            if let Some(barriers) = &bracket {
+                list.list.barriers(&barriers[..1]);
+            }
             list.list.CopyTextureRegion(
                 (&raw const to_location).cast(),
                 x,
@@ -1438,7 +1488,10 @@ extern "system" fn copy_texture_region(
                 z,
                 (&raw const from).cast(),
                 host_box,
-            )
+            );
+            if let Some(barriers) = &bracket {
+                list.list.barriers(&barriers[1..]);
+            }
         };
     }
     #[cfg(not(windows))]
@@ -1476,7 +1529,8 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let source_copy = crate::resource::host_copy(src.resource).ok_or("no host texture")?;
+    let texture = &source_copy.texture;
     let sub = crate::resource::copy_subresource(src.resource, texture, title_subresource(src.footprint.offset))
         .ok_or("source readback mip or plane not held")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
@@ -1486,7 +1540,7 @@ fn read_back(
     if crate::texture::title_written(texture) {
         crate::texture::upload(list, src.resource, texture);
     }
-    ensure_state(list, src.resource, COPY_SOURCE);
+    ensure_copy_state(list, &source_copy, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     from.footprint.offset = u64::from(sub);

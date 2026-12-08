@@ -18,6 +18,12 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=src/pipeline/seh_guard.c");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        cc::Build::new().file("src/pipeline/seh_guard.c").compile("victory_seh_guard");
+    }
     println!("cargo::rustc-check-cfg=cfg(agility_runtime)");
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");

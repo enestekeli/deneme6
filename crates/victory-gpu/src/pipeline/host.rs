@@ -17,6 +17,60 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+// This is deliberately opt-in until the MSVC and native AMD test passes.
+#[cfg(target_env = "msvc")]
+fn compiler_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPILER_GUARD").is_some_and(|v| v == "1"))
+}
+
+#[cfg(target_env = "msvc")]
+type GuardCall = unsafe extern "C" fn(
+    *mut std::ffi::c_void, *const std::ffi::c_void,
+    *const windows::core::GUID, *mut *mut std::ffi::c_void, *mut u32,
+) -> i32;
+
+#[cfg(target_env = "msvc")]
+unsafe extern "C" {
+    fn victory_guard_compute(device: *mut std::ffi::c_void, desc: *const std::ffi::c_void, iid: *const windows::core::GUID, out: *mut *mut std::ffi::c_void, fault: *mut u32) -> i32;
+    fn victory_guard_graphics(device: *mut std::ffi::c_void, desc: *const std::ffi::c_void, iid: *const windows::core::GUID, out: *mut *mut std::ffi::c_void, fault: *mut u32) -> i32;
+    fn victory_guard_stream(device: *mut std::ffi::c_void, desc: *const std::ffi::c_void, iid: *const windows::core::GUID, out: *mut *mut std::ffi::c_void, fault: *mut u32) -> i32;
+}
+
+#[cfg(all(test, target_env = "msvc"))]
+#[test]
+fn native_compiler_guard_catches_synthetic_seh_exception() {
+    unsafe extern "C" {
+        fn victory_guard_test() -> u32;
+    }
+    // SAFETY: the native test raises and handles an exception within C.
+    assert_eq!(unsafe { victory_guard_test() }, 0xc000_001d);
+}
+
+#[cfg(target_env = "msvc")]
+fn guarded_create<D>(
+    device: &impl windows::core::Interface, desc: &D, name: &str, call: GuardCall,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+    let mut out = std::ptr::null_mut();
+    let mut fault = 0u32;
+    // SAFETY: the native wrapper calls the matching D3D12 method with live
+    // input descriptors, the requested interface IID and our out pointers.
+    // No Rust callback or Rust-owned stack frames are unwound by SEH.
+    let result = unsafe {
+        call(device.as_raw(), std::ptr::from_ref(desc).cast(), &ID3D12PipelineState::IID, &mut out, &mut fault)
+    };
+    if fault != 0 {
+        tracing::error!(pipeline = name, code = format_args!("{fault:#010x}"), "native PSO compiler exception; pipeline skipped");
+    }
+    windows::core::HRESULT(result).ok()?;
+    if out.is_null() {
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+    }
+    // SAFETY: successful creation transfers one COM reference to the caller.
+    Ok(unsafe { ID3D12PipelineState::from_raw(out) })
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -718,6 +772,10 @@ impl HostPipeline {
                 || {
                     let _p2_c = crate::phase2_prof::span(crate::phase2_prof::t::PSO_CREATE_CS);
                     crate::phase2_prof::inc(crate::phase2_prof::c::PSO_LIVE_COMPILES);
+                    #[cfg(target_env = "msvc")]
+                    if compiler_guard_enabled() {
+                        return guarded_create(&host.device, &desc, &name, victory_guard_compute);
+                    }
                     unsafe { host.device.CreateComputePipelineState(&desc) }
                 },
             );
@@ -880,6 +938,10 @@ impl HostPipeline {
                 || {
                     let _p2_c = crate::phase2_prof::span(crate::phase2_prof::t::PSO_CREATE_GFX);
                     crate::phase2_prof::inc(crate::phase2_prof::c::PSO_LIVE_COMPILES);
+                    #[cfg(target_env = "msvc")]
+                    if compiler_guard_enabled() {
+                        return guarded_create(&host.device, desc, name, victory_guard_graphics);
+                    }
                     unsafe { host.device.CreateGraphicsPipelineState(desc) }
                 },
             )
@@ -976,7 +1038,13 @@ fn stream_pipeline<S>(
         // SAFETY: the stream holds whole subobjects pointing at live data.
         |library, name| unsafe { library.LoadPipeline(name, &desc) },
         // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
+        || {
+            #[cfg(target_env = "msvc")]
+            if compiler_guard_enabled() {
+                return guarded_create(&device, &desc, name, victory_guard_stream);
+            }
+            unsafe { device.CreatePipelineState(&desc) }
+        },
     )
 }
 
