@@ -271,9 +271,16 @@ RWStructuredBuffer<float4> points : register(u2);
 RWByteAddressBuffer stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
+// Invalid history or a corrupt texture must not seed every subsequent
+// lighting pass. Leave finite colors unchanged.
+float3 finite_light(float3 c) {
+    return any(isnan(c)) || any(isinf(c)) ? float3(0, 0, 0) : c;
+}
+
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    if (isnan(d) || isinf(d)) d = 0.0;
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
@@ -289,8 +296,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
-        float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        float3 c = max(finite_light(radiance[p]), 0.0);
         // Lamps and glints count, but not for everything.
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
@@ -302,7 +308,8 @@ void mean() {
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
+    if (any(isnan(was)) || any(isinf(was))) was = 0.0;
+    float3 now = finite_light(sum / CELLS);
     // (`jump` > 0: a change of more than that factor either way is
     // followed at once, as a new room is.)
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
@@ -374,6 +381,12 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    if (any(isnan(c)) || any(isinf(c))) {
+        scattered[at] = 0.0;
+        return;
+    }
+    if (isnan(cap) || isinf(cap)) return;
+    cap = max(cap, 0.0);
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -401,8 +414,13 @@ void cap_reflect(uint3 at : SV_DispatchThreadID) {
     all = lerp(all, cells[CELLS].rgb, 0.2) * level;
     float cap = max(dot(all, LUMA) * most, 1e-6);
     float4 c = mirror[at.xy];
+    if (any(isnan(c.rgb)) || any(isinf(c.rgb))) {
+        mirror[at.xy] = float4(0, 0, 0, c.a);
+        return;
+    }
+    if (isnan(cap) || isinf(cap)) return;
     float has = dot(max(c.rgb, 0.0), LUMA);
-    if (has > cap || any(isnan(c.rgb))) mirror[at.xy] = float4(any(isnan(c.rgb)) ? 0.0 : c.rgb * (cap / has), c.a);
+    if (has > cap) mirror[at.xy] = float4(c.rgb * (cap / has), c.a);
 }
 #endif
 
@@ -412,7 +430,7 @@ float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
 uint pack(float3 c) {
-    c = clamp(c, 0.0, 65408.0);
+    c = clamp(finite_light(c), 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
     int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
     float scale = exp2(float(24 - e));
@@ -477,7 +495,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = max(finite_light(lerp(found, cells[CELLS].rgb, 0.2) * level * open), 0.0);
     float3 was = unpack(light[p]);
     // Filter magenta/violet garbage probes left by uninitialized/corrupted memory.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;

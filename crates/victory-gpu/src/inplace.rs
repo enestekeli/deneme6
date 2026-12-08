@@ -478,22 +478,27 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     }
     let v = views();
     let end = offset.saturating_add(len as u64);
+    if offset >= end {
+        return Vec::new();
+    }
+    section_runs(&v.pages, section, offset, end)
+}
+
+/// Walk only populated physical page keys. The previous loop probed every
+/// 64 KiB address, even through holes in a sparsely mapped section.
+fn section_runs(pages_by_offset: &BTreeMap<(usize, u64), Vec<usize>>, section: usize, offset: u64, end: u64) -> Vec<(usize, usize)> {
+    let first = offset - offset % K64 as u64;
     let mut pages: Vec<usize> = Vec::new();
-    let mut at = offset - offset % K64 as u64;
-    while at < end {
-        if let Some(shown) = v.pages.get(&(section, at))
-            && shown.len() <= crate::watch::MANY_VIEWS
-        {
+    for (&(_, at), shown) in pages_by_offset.range((section, first)..(section, end)) {
+        // Preserve the previous lookup's aligned keys and alias limit.
+        if at.is_multiple_of(K64 as u64) && shown.len() <= crate::watch::MANY_VIEWS {
             pages.extend(shown.iter().copied());
-        }
-        match at.checked_add(K64 as u64) {
-            Some(next) => at = next,
-            None => break,
         }
     }
     pages.sort_unstable();
     pages.dedup();
-    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+    // A long contiguous mapping can collapse thousands of pages into one run.
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pages.len().min(64));
     for page in pages {
         match runs.last_mut() {
             Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
@@ -501,6 +506,25 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         }
     }
     runs
+}
+
+#[test]
+fn section_runs_skip_holes_and_preserve_alias_limits() {
+    let k = K64 as u64;
+    let pages = BTreeMap::from([
+        ((1, 0), vec![9 * K64]),
+        ((2, 0), vec![4 * K64, 8 * K64]),
+        ((2, 1), vec![99 * K64]),
+        ((2, k), vec![5 * K64, 8 * K64]),
+        ((2, 5 * k), vec![0; crate::watch::MANY_VIEWS + 1]),
+        ((2, 1000 * k), vec![20 * K64]),
+        ((3, 0), vec![10 * K64]),
+    ]);
+    assert_eq!(section_runs(&pages, 2, 1, 1001 * k),
+        [(4 * K64, 2 * K64), (8 * K64, K64), (20 * K64, K64)]);
+    assert_eq!(section_runs(&pages, 2, k, 5 * k),
+        [(5 * K64, K64), (8 * K64, K64)]);
+    assert!(section_runs(&pages, 2, 2 * k, 4 * k).is_empty());
 }
 
 /// How many bytes of `[at, at + len)` views of physical pages show; `None`

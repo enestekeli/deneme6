@@ -1077,107 +1077,8 @@ pub(crate) fn idle_submission_guard() -> Option<std::sync::MutexGuard<'static, u
     (started == finished).then_some(guard)
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    insert_retired(&mut retired(), started, std::iter::once(Retired::Any(Box::new(object))));
-}
-
-/// Keep shards ordered even when two producers sample submission counters
-/// before taking the same lock. The common append path stays O(1).
-fn insert_retired<T>(
-    queue: &mut std::collections::VecDeque<(u64, T)>,
-    target: u64,
-    objects: impl IntoIterator<Item = T>,
-) {
-    if queue.back().is_none_or(|(last, _)| *last <= target) {
-        queue.extend(objects.into_iter().map(|object| (target, object)));
-    } else {
-        let at = queue.partition_point(|(n, _)| *n <= target);
-        let mut tail = queue.split_off(at);
-        queue.extend(objects.into_iter().map(|object| (target, object)));
-        queue.append(&mut tail);
-    }
-}
-
-#[derive(Default)]
-struct RetireBatch(Vec<ID3D12Resource>);
-
-impl Drop for RetireBatch {
-    fn drop(&mut self) {
-        // A worker can exit with fewer than RETIRE_TLS_BATCH resources.
-        // Do not release those references before their submission retires.
-        flush_retire_batch(&mut self.0);
-    }
-}
-
-thread_local! {
-    static RETIRE_TLS: std::cell::RefCell<RetireBatch> = const { std::cell::RefCell::new(RetireBatch(Vec::new())) };
-}
-
-const RETIRE_TLS_BATCH: usize = 64;
-
-fn flush_retire_batch(buf: &mut Vec<ID3D12Resource>) {
-    if buf.is_empty() { return; }
-    let started = STARTED.load(Ordering::Acquire).saturating_add(crate::queue::queued());
-    let n = buf.len() as u64;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
-        // Drop outside both the shard lock and the TLS borrow.
-        drop(std::mem::take(buf));
-        return;
-    }
-    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
-    let mut r = retired();
-    insert_retired(&mut r, started, buf.drain(..).map(Retired::Resource));
-}
-
-/// Flush per-thread retired resources with a single shard lock acquisition.
-pub(crate) fn flush_retired_tls() {
-    if let Ok(mut buf) = RETIRE_TLS.try_with(|tls| std::mem::take(&mut tls.borrow_mut().0)) {
-        flush_retire_batch(&mut buf);
-    }
-}
-
-/// Batch descriptor resource references; during TLS destruction fall back
-/// directly to the shared retirement queue.
-pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let mut object = Some(object);
-    let flush = RETIRE_TLS.try_with(|tls| {
-        let mut buf = tls.borrow_mut();
-        buf.0.push(object.take().expect("resource not handed off"));
-        buf.0.len() >= RETIRE_TLS_BATCH
-    });
-    match flush {
-        Ok(needed) => {
-            if needed || emergency_pressure() { flush_retired_tls(); }
-        }
-        Err(_) => {
-            let mut buf = vec![object.expect("TLS unavailable")];
-            flush_retire_batch(&mut buf);
-        }
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn retire_shard_preserves_order_when_producers_overtake() {
-    let mut q = std::collections::VecDeque::new();
-    insert_retired(&mut q, 8, ['a', 'b']);
-    insert_retired(&mut q, 3, ['c']);
-    insert_retired(&mut q, 8, ['d']);
-    insert_retired(&mut q, 5, ['e', 'f']);
-    assert_eq!(q.into_iter().collect::<Vec<_>>(), [(3, 'c'), (5, 'e'), (5, 'f'), (8, 'a'), (8, 'b'), (8, 'd')]);
-}
+mod retirement;
+pub(crate) use retirement::{flush_retired_tls, retire, retire_resource};
 
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
@@ -1746,7 +1647,7 @@ fn create() -> windows::core::Result<Host> {
         // Native Windows scheduling experiment. Do not change OS-wide
         // HAGS, TDR or process settings. Query/create failure keeps NORMAL.
         let high = crate::indirect::amd(&device)
-            && std::env::var_os("VICTORY_AMD_DRAW_HIGH").is_some_and(|v| v == "1")
+            && amd_queue_preferences().0
             && queue_high_supported(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
         let priority = if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 };
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -3588,6 +3489,32 @@ fn relay_copy() -> bool {
 /// A driver explicitly rejecting HIGH should not pay for a failed queue
 /// creation. On older drivers without this query, keep the existing
 /// create-and-retry policy.
+// Optional native D3D12 profile. Individual switches take precedence.
+fn queue_preferences(profile: Option<&str>, draw: Option<&str>, copy: Option<&str>) -> (bool, bool) {
+    let balanced = profile == Some("balanced");
+    let normal = profile == Some("normal");
+    (draw.map_or(balanced, |v| v == "1"), copy.map_or(balanced || normal, |v| v == "1"))
+}
+
+fn amd_queue_preferences() -> (bool, bool) {
+    static PREFERENCES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *PREFERENCES.get_or_init(|| queue_preferences(
+        std::env::var("VICTORY_AMD_QUEUE_PROFILE").ok().as_deref(),
+        std::env::var("VICTORY_AMD_DRAW_HIGH").ok().as_deref(),
+        std::env::var("VICTORY_AMD_COPY_NORMAL").ok().as_deref(),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn amd_queue_profile_preserves_defaults_and_explicit_overrides() {
+    assert_eq!(queue_preferences(None, None, None), (false, false));
+    assert_eq!(queue_preferences(Some("balanced"), None, None), (true, true));
+    assert_eq!(queue_preferences(Some("normal"), None, None), (false, true));
+    assert_eq!(queue_preferences(Some("balanced"), Some("0"), Some("0")), (false, false));
+    assert_eq!(queue_preferences(None, Some("1"), Some("1")), (true, true));
+}
+
 fn queue_high_supported(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> bool {
     let mut support = D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY {
         CommandListType: kind,
@@ -3719,20 +3646,24 @@ static PENDING_SEND: Mutex<Option<(crate::submit_handoff::Receipt, bool)>> = Mut
 static RELAY_COPY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn wait_late_sent() {
+    wait_late_if(false);
+}
+
+fn wait_late_slots() {
+    wait_late_if(true);
+}
+
+fn wait_late_if(slots_only: bool) {
     let mut pending = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    if slots_only && !pending.as_ref().is_some_and(|(_, slots)| *slots) {
+        return;
+    }
+    // Keep the receipt and its descriptor flag in one critical section.
+    // No second producer may pass this gate while the sender is active.
     if let Some((receipt, _)) = pending.take()
         && let Err(e) = receipt.wait()
     {
         fail(format_args!("ordered D3D12 sender failed: {e:?}"));
-    }
-}
-
-fn wait_late_slots() {
-    let pending_slots = PENDING_SEND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, slots)| *slots);
-    if pending_slots {
-        // Previous group has descriptor writes outstanding. Do not let the
-        // next producer prepare or overwrite any of those slots.
-        wait_late_sent();
     }
 }
 
@@ -6271,7 +6202,7 @@ impl Host {
                 // A normal-priority dedicated copy queue is preferable to
                 // drawing-queue fallback when the driver rejects HIGH.
                 let amd = crate::indirect::amd(&self.device);
-                let priority = if (amd && std::env::var_os("VICTORY_AMD_COPY_NORMAL").is_some_and(|v| v == "1"))
+                let priority = if (amd && amd_queue_preferences().1)
                     || !queue_high_supported(&self.device, D3D12_COMMAND_LIST_TYPE_COPY)
                 {
                     D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0
@@ -7441,6 +7372,9 @@ impl Host {
         } else {
             group
         };
+        // Keep the fallback ordering invariant local to the dispatch
+        // boundary as well as the caller, including a rejected handoff.
+        wait_late_sent();
         if let Err(e) = self.dispatch_late_group(group) {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
@@ -7490,7 +7424,10 @@ impl Host {
                 let l = line();
                 (l.landed_seq, l.settling)
             };
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            thread_local! {
+                static EARLY_SPANS: std::cell::RefCell<ByCopy<(usize, usize)>> = Default::default();
+            }
+            let mut spans = EARLY_SPANS.with(|s| std::mem::take(&mut *s.borrow_mut()));
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
@@ -7504,7 +7441,13 @@ impl Host {
                     }
                 }
             }
-            Some((crate::watch::ask_first(spans.into_values().collect()), landed_before, was_settling))
+            // No watched refreshes: skip a worker round-trip. The
+            // normal gather below still includes any later card steps.
+            let ranges: Vec<_> = spans.drain().map(|(_, span)| span).collect();
+            if spans.capacity() <= 4096 {
+                EARLY_SPANS.with(|s| *s.borrow_mut() = spans);
+            }
+            (!ranges.is_empty()).then(|| (crate::watch::ask_first(ranges), landed_before, was_settling))
         } else {
             None
         };
@@ -8121,9 +8064,13 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                let va = diagnostic_fault_address(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                text.push_str(&format!("; page fault at {raw:#x}"));
+                if va != raw {
+                    text.push_str(&format!(" (sign-extended 48-bit report: {va:#x})"));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -12716,6 +12663,9 @@ impl Host {
     fn present_direct_generated(&self, p: &mut Presenter, scene: &ID3D12Resource, state: D3D12_RESOURCE_STATES,
         overlay: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT)>, frame: u64) {
         let Some(fg) = p.direct_fg.as_mut() else { return; };
+        // A permanently refused generator must not force a full queue
+        // settlement and an empty synchronous list on every native frame.
+        if fg.blocked() { fg.skipped(); return; }
         // Settle before any SDK context can be renewed or resources reused.
         settle_now(WHY_SYNC);
         let back = unsafe { p.swap_chain.GetBuffer::<ID3D12Resource>(p.swap_chain.GetCurrentBackBufferIndex()) };
@@ -13234,6 +13184,23 @@ fn last_notes(runs: &[&HostList]) -> String {
     {
         let _ = runs;
         String::new()
+    }
+}
+
+/// Some DRED implementations report only the low 48 bits of a canonical
+/// GPU virtual address. Normalize for diagnostic lookup only; never change
+/// addresses passed to the GPU.
+fn diagnostic_fault_address(raw: u64) -> u64 {
+    if raw >> 47 == 1 { raw | 0xffff_0000_0000_0000 } else { raw }
+}
+
+#[test]
+fn diagnostic_fault_address_preserves_full_and_low_addresses() {
+    assert_eq!(diagnostic_fault_address(0xb802_1004_0000), 0xffff_b802_1004_0000);
+    assert_eq!(diagnostic_fault_address(0x8000_0000_0000), 0xffff_8000_0000_0000);
+    assert_eq!(diagnostic_fault_address(0xffff_ffff_ffff), u64::MAX);
+    for raw in [0, 0x7fff_ffff_ffff, 0xffff_b802_1004_0000, 0x1_8000_0000_0000] {
+        assert_eq!(diagnostic_fault_address(raw), raw);
     }
 }
 

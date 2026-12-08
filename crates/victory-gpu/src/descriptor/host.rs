@@ -96,7 +96,49 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: Box<[Mutex<()>]>,
+    locks: MadeLocks,
+}
+
+// Cache-line isolation is opt-in: 16K padded locks cost about 1 MiB
+// per heap. On low-RAM systems measure contention before enabling it.
+#[repr(C, align(64))]
+struct PaddedMadeLock(Mutex<()>);
+
+enum MadeLocks {
+    Compact(Box<[Mutex<()>]>),
+    Padded(Box<[PaddedMadeLock]>),
+}
+
+impl MadeLocks {
+    fn new(count: usize, padded: bool) -> Self {
+        if padded {
+            Self::Padded((0..count).map(|_| PaddedMadeLock(Mutex::new(()))).collect())
+        } else {
+            Self::Compact((0..count).map(|_| Mutex::new(())).collect())
+        }
+    }
+
+    fn at(&self, index: usize) -> &Mutex<()> {
+        match self {
+            Self::Compact(locks) => &locks[index],
+            Self::Padded(locks) => &locks[index].0,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn made_lock_padding_preserves_lock_identity_and_isolates_cache_lines() {
+    let locks = MadeLocks::new(4, true);
+    let address = |i| locks.at(i) as *const Mutex<()> as usize;
+    assert_eq!(address(0) % 64, 0);
+    assert_eq!(address(1) - address(0), 64);
+    assert_ne!(address(2), address(3));
+    let guard = locks.at(2).lock().unwrap();
+    assert!(locks.at(2).try_lock().is_err());
+    assert!(locks.at(3).try_lock().is_ok());
+    drop(guard);
+    assert!(locks.at(2).try_lock().is_ok());
 }
 
 impl Made {
@@ -105,7 +147,9 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
+        static PADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let padded = *PADDED.get_or_init(|| std::env::var_os("VICTORY_DESCRIPTOR_PAD_LOCKS").is_some_and(|v| v == "1"));
+        Made { keys, locks: MadeLocks::new(Self::LOCKS, padded) }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones,
@@ -114,7 +158,7 @@ impl Made {
     /// 4 ms a frame of each in each other's way, run b5-small).
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         let lock = index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
-        self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
+        self.locks.at(lock).lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -726,8 +770,39 @@ fn neutral_raw(raw: usize) -> bool {
 /// reference, so a destroyed heap cannot be mistaken for a new heap at the
 /// same address and its outstanding notifications do not retain the heap.
 #[derive(Default)]
+struct FlipQueue {
+    entries: Vec<Flip>,
+    first_fence: Option<u64>,
+}
+
+impl FlipQueue {
+    fn push(&mut self, flip: Flip) {
+        self.first_fence = Some(self.first_fence.map_or(flip.after, |first| first.min(flip.after)));
+        self.entries.push(flip);
+    }
+
+    fn ready(&mut self, finished: u64) -> Vec<Flip> {
+        if self.first_fence.is_none_or(|first| first > finished) {
+            return Vec::new();
+        }
+        // Preserve publication order even if concurrent producers overtake.
+        let mut next: Option<u64> = None;
+        let ready = self.entries.extract_if(.., |flip| {
+            if flip.after <= finished {
+                true
+            } else {
+                next = Some(next.map_or(flip.after, |first| first.min(flip.after)));
+                false
+            }
+        }).collect();
+        self.first_fence = next;
+        ready
+    }
+}
+
+#[derive(Default)]
 struct DeferredTextureSlots {
-    flips: Mutex<Vec<Flip>>,
+    flips: Mutex<FlipQueue>,
     /// Failed ahead uploads: (slot, title handle, record key).
     retry: Mutex<Vec<(u32, u64, u64)>>,
     pending: Mutex<std::collections::HashSet<(u32, u64)>>,
@@ -736,7 +811,7 @@ struct DeferredTextureSlots {
 impl DeferredTextureSlots {
     fn ready(&self, finished: u64) -> Vec<Flip> {
         self.flips.lock().unwrap_or_else(|e| e.into_inner())
-            .extract_if(.., |f| f.after <= finished).collect()
+            .ready(finished)
     }
 
     fn push(weak: &std::sync::Weak<Self>, flip: Flip) {
@@ -758,7 +833,13 @@ fn deferred_texture_slots_are_heap_local_and_fence_ordered() {
     assert!(new.ready(u64::MAX).is_empty());
     assert!(old.ready(4).is_empty());
     assert_eq!(old.ready(5)[0].after, 5);
-    assert_eq!(old.ready(9)[0].after, 9);
+    assert!(old.ready(8).is_empty());
+    DeferredTextureSlots::push(&weak, flip(7));
+    DeferredTextureSlots::push(&weak, flip(12));
+    assert_eq!(old.ready(9).iter().map(|f| f.after).collect::<Vec<_>>(), [9, 7]);
+    assert!(old.ready(11).is_empty());
+    assert_eq!(old.ready(12)[0].after, 12);
+    assert!(old.ready(u64::MAX).is_empty());
     drop(old);
     DeferredTextureSlots::push(&weak, flip(10));
     assert!(weak.upgrade().is_none());
@@ -1793,8 +1874,11 @@ fn view_stride(view: &View) -> Option<u32> {
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
 fn view_kind(view: &View) -> u32 {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::{VIEW_ATOMIC_R32, VIEW_INTEGER, VIEW_SIGNED};
+    let writable = matches!(view, View::Unordered(..) | View::Placed(true, ..));
     match view_elements(view) {
+        Some((0, false, 42)) if writable => VIEW_INTEGER | VIEW_ATOMIC_R32,
+        Some((0, false, 43)) if writable => VIEW_INTEGER | VIEW_SIGNED | VIEW_ATOMIC_R32,
         Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
         Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
@@ -4641,6 +4725,25 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// Resolve a descriptor's element range without letting malformed guest
+/// fields wrap into an unrelated buffer or alias.
+fn checked_view_range(base: u64, first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    let address = base.checked_add(first.checked_mul(element)?)?;
+    let bytes = u64::from(count).checked_mul(element)?;
+    address.checked_add(bytes)?;
+    Some((address, bytes))
+}
+
+#[test]
+fn checked_view_range_rejects_wraparound() {
+    assert_eq!(checked_view_range(100, 3, 4, 8), Some((124, 32)));
+    assert_eq!(checked_view_range(100, 3, 0, 8), Some((124, 0)));
+    assert_eq!(checked_view_range(0, u64::MAX, 1, 4), None);
+    assert_eq!(checked_view_range(u64::MAX - 3, 1, 1, 4), None);
+    assert_eq!(checked_view_range(0, 0, 2, u64::MAX), None);
+    assert_eq!(checked_view_range(u64::MAX - 3, 0, 1, 4), None);
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -4667,10 +4770,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The address a shader finds in a descriptor of title memory: where a
@@ -4772,10 +4872,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -4890,7 +4987,8 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     } else {
         crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let (start, end) = (first * element, ((first + u64::from(count)) * element).next_multiple_of(4));
+    let (start, bytes) = checked_view_range(0, first, count, element)?;
+    let end = start.checked_add(bytes)?.checked_next_multiple_of(4)?;
     let end = end.min(width & !3);
     let from = start & !15;
     if end <= start {
@@ -4915,9 +5013,12 @@ fn buffer_srv(
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let (start, bytes) = checked_view_range(address, own.FirstElement, own.NumElements, unit)?;
+    if bytes == 0 {
+        return None;
+    }
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4950,7 +5051,7 @@ fn buffer_srv(
             );
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -5033,9 +5134,12 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let (start, bytes) = checked_view_range(address, own.FirstElement, own.NumElements, unit)?;
+    if bytes == 0 {
+        return None;
+    }
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, bytes, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -5072,7 +5176,7 @@ fn buffer_uav(
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -5140,32 +5244,69 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// Per-format capability cache for the process-wide, immutable host device.
+/// 0 = unknown, 1 = unsupported, 2 = supported. The common DXGI format
+/// range needs no lock or linear search; uncommon values remain uncached.
+struct TypedUavSupport([std::sync::atomic::AtomicU8; 256]);
+
+impl TypedUavSupport {
+    const fn new() -> Self {
+        Self([const { std::sync::atomic::AtomicU8::new(0) }; 256])
+    }
+
+    fn get(&self, format: u32, query: impl FnOnce() -> Option<bool>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(slot) = self.0.get(format as usize) else {
+            return query().unwrap_or(false);
+        };
+        match slot.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                // No host yet is not a permanent negative capability.
+                let Some(ok) = query() else { return false };
+                // Concurrent first queries are harmless: capability is fixed
+                // for the singleton host. Do not publish other resource data.
+                slot.store(1 + u8::from(ok), Relaxed);
+                ok
+            }
+        }
+    }
+}
+
 /// Whether the host can store to a typed unordered access view in `format`.
 fn typed_store(format: u32) -> bool {
-    static SEEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = seen.iter().find(|&&(f, _)| f == format) {
-        return ok;
-    }
-    let Some(host) = host() else {
-        return false;
-    };
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
-    };
-    // SAFETY: plain feature query on a live device.
-    let ok = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_SUPPORT,
-            (&raw mut support).cast(),
-            size_of_val(&support) as u32,
-        )
-    }
-    .is_ok()
-        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
-    seen.push((format, ok));
-    ok
+    static SEEN: TypedUavSupport = TypedUavSupport::new();
+    SEEN.get(format, || {
+        let host = host()?;
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        // SAFETY: plain feature query on a live device.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+        Some(ok)
+    })
+}
+
+#[test]
+fn typed_uav_support_caches_both_results_but_not_missing_host() {
+    let cache = TypedUavSupport::new();
+    assert!(!cache.get(28, || None));
+    assert!(cache.get(28, || Some(true)));
+    assert!(cache.get(28, || panic!("positive cache miss")));
+    assert!(!cache.get(87, || Some(false)));
+    assert!(!cache.get(87, || panic!("negative cache miss")));
+    assert!(cache.get(1000, || Some(true)));
+    assert!(!cache.get(1000, || Some(false)));
 }
 
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
@@ -6711,6 +6852,10 @@ mod tests {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        use victory_shader::emit::VIEW_ATOMIC_R32;
+        assert_eq!(view_kind(&uav(42, 0, 0)), VIEW_INTEGER | VIEW_ATOMIC_R32);
+        assert_eq!(view_kind(&uav(43, 0, 0)), VIEW_INTEGER | VIEW_SIGNED | VIEW_ATOMIC_R32);
+        assert_eq!(view_kind(&uav(25, 0, 0)), VIEW_INTEGER, "packed integer is not scalar R32");
         assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
         assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
         assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");

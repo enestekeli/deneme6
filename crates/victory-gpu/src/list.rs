@@ -850,10 +850,18 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
+    // With cut waits, Windows records the wait in list parts instead.
+    // The process-wide mode is immutable, so the legacy registry is empty.
+    #[cfg(windows)]
+    let legacy_waits = !crate::queue::cuts();
+    #[cfg(not(windows))]
+    let legacy_waits = true;
+    if legacy_waits {
+        VALUE_WAITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(list, _)| list != this as usize);
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -2467,8 +2475,9 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
-    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
+    if crate::queue::cuts() { return by; }
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     waits.retain(|&(list, wait)| {
         match lists.iter().position(|&l| l as usize == list) {
             Some(i) => {

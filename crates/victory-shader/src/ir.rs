@@ -169,11 +169,15 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             exit: Exit::End,
         })
         .collect();
-    let next_offsets: Vec<Option<usize>> = (0..list.len())
-        .map(|i| list.get(i + 1).map(|n| n.offset))
-        .collect();
-    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
-        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
+    // Machine instructions are ordered by offset. A single cursor
+    // replaces a binary search per instruction and a second offset Vec.
+    let mut decoded = list.into_iter().zip(flows).enumerate().peekable();
+    let mut b = 0;
+    while let Some((n, (machine, flow))) = decoded.next() {
+        let next = decoded.peek().map(|(_, (machine, _))| machine.offset);
+        while leaders.get(b + 1).is_some_and(|&l| l <= machine.offset) {
+            b += 1;
+        }
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
             what: "unknown opcode",
@@ -197,7 +201,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             blocks[b].exit = Exit::Jump(fallthrough()?);
             continue;
         }
-        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
+        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.get(b + 1) == Some(&n));
         if ends {
             blocks[b].exit = match flow {
                 Flow::Next => Exit::Jump(fallthrough()?),

@@ -39,6 +39,9 @@ struct TableGroup {
     has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
+    // Preserve declaration order, but don't re-filter constant buffers
+    // in the repeated snapshot-readiness path.
+    readable_entries: Vec<usize>,
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
@@ -61,6 +64,7 @@ impl TablePlan {
                 has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
+                readable_entries: Vec::new(),
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
             })
@@ -78,6 +82,9 @@ impl TablePlan {
             group
                 .by_descriptor
                 .push((u.table_offset_dwords / 8, group.entries.len()));
+            if u.kind != ResourceType::Cbv {
+                group.readable_entries.push(group.entries.len());
+            }
             group.entries.push(u);
         }
         for group in &mut groups {
@@ -3621,9 +3628,12 @@ impl State {
             // XMEM #550: a GPU-written alias is not a CPU texture upload.
             // Route it through readable() to record the alias copy, rather
             // than accepting a matching hash or scheduling an ahead upload.
-            let is_alias = title_fills && crate::resource::private_alias_on()
+            let is_alias = crate::resource::private_alias_on()
                 && crate::resource::alias_of(resource).is_some();
-            if !title_fills {
+            // Private alias allocations are deliberately not title-filled.
+            // They still require a GPU copy before descriptor publication.
+            // Only ordinary host-written targets can take the early exit.
+            if !title_fills && !is_alias {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
@@ -4705,7 +4715,8 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for &entry in &group.readable_entries {
+                    let u = &entries[entry];
                     let k = u.table_offset_dwords / 8;
                     let w = if (k as usize) < 64 && u.table_offset_dwords.is_multiple_of(8) {
                         cached_words[k as usize]

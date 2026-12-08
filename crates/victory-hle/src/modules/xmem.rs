@@ -1201,19 +1201,36 @@ impl PageWindow {
     }
 }
 
+// The common DirectStorage destination is one consecutive run. Check it
+// under one table read, without allocating a temporary run vector or
+// cloning section references for a request that must use the scatter path.
+fn single_page_run(pages: &[usize], offset: usize, len: usize) -> Option<(Slice, usize)> {
+    let end = offset.checked_add(len)?;
+    let touched = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    let (first, rest) = touched.split_first()?;
+    let table = page_table();
+    let first = table.pages.get(first)?;
+    for (i, number) in rest.iter().enumerate() {
+        let slice = table.pages.get(number)?;
+        if !Arc::ptr_eq(&first.section, &slice.section)
+            || first.index.checked_add(i + 1) != Some(slice.index)
+        {
+            return None;
+        }
+    }
+    Some((first.clone(), touched.len()))
+}
+
 /// A window on bytes `[offset, offset + len)` of `pages` when they are
 /// consecutive pages of one allocation (how titles usually hand them out);
 /// `None` otherwise (pages of several allocations, out of order, or
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
-    let [(slice, n)] = runs.as_slice() else {
-        return None;
-    };
-    let view = match slice.section.window(slice.index, *n) {
+    let (slice, n) = single_page_run(pages, offset, len)?;
+    let view = match slice.section.window(slice.index, n) {
         Some(at) => Window::Kept(at, slice.section.clone()),
-        None => Window::Own(View::map(slice, *n)?),
+        None => Window::Own(View::map(&slice, n)?),
     };
     Some(PageWindow {
         view,

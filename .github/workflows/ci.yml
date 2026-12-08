@@ -114,6 +114,105 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked direct_dimensions_reject
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Open world P0 allocation regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked snapshot_pool_respects_budget_after_pressure_change
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked outer_asks_reuse_capacity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked submitting_storage_bursts_preserves_queue_capacity_and_order
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: A06 CPU hashing, lock layout and guest memory tests
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked vaes_digest_matches_aesni
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked fused_blank_scan
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked made_lock_padding
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked page_windows_cover_one_run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: P1 shader descriptor type and join regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked integer_typed_buffer_views_are_marked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked descriptor_join_requires_whole_predecessors
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked waterfall_loops_over_descriptors_joined_per_lane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked water_tile_slots
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked wrapped_bvh_buffer_pointers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked ambient::tests::the_passes_build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: P2 cache, scheduling and direct FG regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked parallel_cache_misses_translate_once
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked speculative_pipeline_workers_reserve_capacity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked draws_promote_early_pipelines
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked pipelines_known_to_take_long
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked failed_pipeline_save_restores
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked amd_queue_profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked direct_scene_and_timing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: C-series storage and compiler allocation regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-hle --lib --locked staging_bypass_is_bounded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked storage_ram_tiers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-formats --lib --locked texture::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked emit::bitcode::opt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked ir::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked op_declaration_cache_reuses_exact_signature
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-formats --lib --locked records_scratch_is_zeroed_and_bounded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-formats --lib --locked payload_fields_match_bit_reads
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-hle --lib --locked audio::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked draw::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Runtime memory and adaptive submission regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked adaptive_submission_limits_never_raise_configured_depth
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked incremental_sweep_wraps_after_empty_tail
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked pressure_spares_drop_only_empty_blocks
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked snapshot_budget_shrinks_before_emergency
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked snapshot_pool_respects_budget
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Lifetime and write-watch regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked ahead_reindex_preserves_coverage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked retire_shard_preserves_order
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked alias_migration_publication_requires
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked alias_candidate_pressure_reclaim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::

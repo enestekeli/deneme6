@@ -493,7 +493,6 @@ impl Layout {
                 fixed[0] /= b[0] / BLOCK_256_2D[2][0];
                 fixed[1] /= b[1] / BLOCK_256_2D[2][1];
             }
-            let mut sizes = vec![];
             for i in 0..d.mips {
                 let (w, h) = padded(i);
                 if w <= fixed[0] && h <= fixed[1] && d.mips - i <= max_in_tail {
@@ -506,7 +505,6 @@ impl Layout {
                 let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
-                sizes.push(one * u64::from(block[2]));
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
@@ -526,7 +524,8 @@ impl Layout {
             };
             for i in (0..first_tail_mip as usize).rev() {
                 mips[i].offset = offset;
-                offset += sizes[i];
+                // Pitch and rows already retain the padded extent of this mip.
+                offset += u64::from(mips[i].pitch) * u64::from(mips[i].rows) * bpe * u64::from(block[2]);
             }
             let micro = if thick {
                 let b = BLOCK_256_3D[element_log2 as usize];
@@ -628,7 +627,8 @@ impl Layout {
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
         if self.thick {
-            (z / self.block[2], z % self.block[2])
+            let depth = self.block[2];
+            (z >> depth.trailing_zeros(), z & (depth - 1))
         } else {
             (z, 0)
         }
@@ -680,8 +680,8 @@ impl Layout {
     fn column(&self, m: &Mip, x: u32) -> u64 {
         let bw = self.block[0];
         let x = x + m.tail.map_or(0, |t| t.x);
-        (u64::from(x / bw) << self.alignment.trailing_zeros())
-            + u64::from(self.pattern.axes[0][(x % bw) as usize])
+        (u64::from(x >> bw.trailing_zeros()) << self.alignment.trailing_zeros())
+            + u64::from(self.pattern.axes[0][(x & (bw - 1)) as usize])
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -833,7 +833,18 @@ impl Layout {
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         let regular = (!linear).then(|| self.row_runs(m)).flatten();
         // Irregular or unaligned views use their individual column addresses.
-        let mut runs = Vec::new();
+        // Keep only bounded scratch on a decoder thread; regular and
+        // linear layouts need no run buffer at all.
+        thread_local! {
+            static WALK_RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut runs = if !linear && regular.is_none() {
+            WALK_RUNS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+        } else {
+            Vec::new()
+        };
+        runs.clear();
         if !linear && regular.is_none() {
             let mut first_linear = 0;
             let mut first_tiled = self.column(m, 0) as usize;
@@ -884,11 +895,21 @@ impl Layout {
                         Some(32) if tiled_row.is_multiple_of(32) => {
                             copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
                         }
+                        Some(64) if tiled_row.is_multiple_of(64) => {
+                            copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                        }
+                        Some(128) if tiled_row.is_multiple_of(128) => {
+                            copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
+                        }
                         _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                     }
                     copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                 }
             }
+        }
+        if runs.capacity() != 0 && runs.capacity() <= 4096 {
+            runs.clear();
+            WALK_RUNS.with(|v| *v.borrow_mut() = runs);
         }
         Ok(())
     }

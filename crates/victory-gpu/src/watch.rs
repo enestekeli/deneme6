@@ -459,15 +459,19 @@ impl Ahead {
         Ahead { ranges: Vec::new(), most: Vec::new() }
     }
 
-    fn set(&mut self, mut ranges: Vec<(usize, usize)>) {
-        ranges.sort_unstable();
+    fn set(&mut self, ranges: Vec<(usize, usize)>) {
+        self.ranges = ranges;
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.ranges.sort_unstable();
         self.most.clear();
         let mut most = 0;
-        self.most.extend(ranges.iter().map(|r| {
+        self.most.extend(self.ranges.iter().map(|r| {
             most = most.max(r.1);
             most
         }));
-        self.ranges = ranges;
     }
 
     fn clear(&mut self) {
@@ -475,9 +479,8 @@ impl Ahead {
         self.most.clear();
     }
 
-    fn take(&mut self) -> Vec<(usize, usize)> {
-        self.most.clear();
-        std::mem::take(&mut self.ranges)
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::new())
     }
 
     /// Whether one of the ranges holds pages `[first, last)`.
@@ -486,6 +489,22 @@ impl Ahead {
         let n = self.ranges.partition_point(|r| r.0 <= first);
         n > 0 && self.most[n - 1] >= last
     }
+}
+
+#[test]
+fn ahead_reindex_preserves_coverage_and_reuses_prefix_storage() {
+    let mut ahead = Ahead::new();
+    ahead.set(vec![(20, 40), (1, 10), (5, 15)]);
+    assert!(ahead.holds(6, 15));
+    assert!(!ahead.holds(10, 20));
+    let cap = ahead.most.capacity();
+    let mut taken = ahead.take();
+    assert!(!ahead.holds(6, 15));
+    taken.ranges.push((30, 60));
+    taken.reindex();
+    assert!(taken.holds(35, 60));
+    assert!(!taken.holds(20, 60));
+    assert!(taken.most.capacity() >= cap);
 }
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -1291,12 +1310,29 @@ pub(crate) fn first() -> bool {
     *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
 }
 
-pub(crate) struct AskedFirst(std::sync::mpsc::Receiver<()>);
+pub(crate) struct AskedFirst(Option<std::sync::mpsc::Receiver<()>>);
 
 impl AskedFirst {
-    pub(crate) fn wait(self) {
-        if self.0.recv().is_err() {
+    pub(crate) fn wait(mut self) {
+        self.receive();
+    }
+
+    fn receive(&mut self) {
+        if let Some(receipt) = self.0.take()
+            && receipt.recv().is_err()
+        {
             crate::host::fail(format_args!("early write-watch worker stopped"));
+        }
+    }
+}
+
+impl Drop for AskedFirst {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            // A producer that exits before consuming the receipt must
+            // not leave a kernel query or standing journal behind.
+            self.receive();
+            ask_once_end();
         }
     }
 }
@@ -1325,7 +1361,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
             Ok(()) => {
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| tracing::info!("VICTORY_ASK_FIRST: first early write-watch job accepted"));
-                return AskedFirst(receipt);
+                return AskedFirst(Some(receipt));
             }
             Err(e) => e.0,
         }
@@ -1334,7 +1370,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     FALLBACK.call_once(|| tracing::warn!("VICTORY_ASK_FIRST: worker unavailable; querying synchronously"));
     ask_once(&job.0);
     let _ = job.1.send(());
-    AskedFirst(receipt)
+    AskedFirst(Some(receipt))
 }
 
 /// Complete a standing early asking with ranges added by the card steps.
@@ -1363,7 +1399,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) {
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
-    let mut ahead = {
+    let mut held_ahead = {
         let mut j = journal_mut();
         j.ahead.take()
     };
@@ -1374,8 +1410,6 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
     let mut candidates: Vec<(usize, usize)> = Vec::new();
-    let mut held_ahead = Ahead::new();
-    held_ahead.set(std::mem::take(&mut ahead));
     for &(start, end) in ranges {
         if start >= end || published(start, end) || refused_as_view(start, end) {
             continue;
@@ -1388,16 +1422,8 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // Sort by start ascending, end descending so wider ranges drop narrower
     // contained sub-ranges in O(N log N) without merging across separate
     // VirtualAlloc allocations.
-    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let mut alone_ranges: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
-    let mut max_end = 0usize;
-    for (first, last) in candidates {
-        if last > max_end {
-            alone_ranges.push((first, last));
-            max_end = last;
-        }
-    }
-    let mut ahead = held_ahead.take();
+    retain_outer_asks(&mut candidates);
+    let alone_ranges = candidates;
     let answers = spread_each(alone_ranges.len(), |r| {
         let (first, last) = alone_ranges[r];
         #[cfg(feature = "diagnostics")]
@@ -1415,12 +1441,13 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
                 alone_empty += 1;
             }
             written.extend(pages);
-            ahead.push((first, last));
+            held_ahead.ranges.push((first, last));
         }
     }
     if alone_empty > 0 {
         crate::phase2_prof::inc_by(crate::phase2_prof::c::WATCH_ALONE_EMPTY, alone_empty);
     }
+    held_ahead.reindex();
     note_hot(&written);
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -1431,8 +1458,8 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.kept = !ahead.is_empty();
-        j.ahead.set(ahead);
+        j.kept = !held_ahead.ranges.is_empty();
+        j.ahead = held_ahead;
         return;
     }
     let mut j = journal_mut();
@@ -1441,8 +1468,35 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     for (page, parts) in written {
         j.note_mirrored(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
-    j.ahead.set(ahead);
+    j.kept = !held_ahead.ranges.is_empty();
+    j.ahead = held_ahead;
+}
+
+// Compact in place: the surviving queries are exactly the previous
+// sorted outer ranges. Do not merge adjacent ranges across allocations.
+fn retain_outer_asks(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut max_end = 0;
+    ranges.retain(|&(_, last)| {
+        if last <= max_end {
+            return false;
+        }
+        max_end = last;
+        true
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn outer_asks_reuse_capacity_without_joining_adjacent_allocations() {
+    let mut ranges = vec![(20, 30), (1, 5), (1, 10), (2, 8), (10, 20), (20, 30), (25, 40)];
+    let capacity = ranges.capacity();
+    retain_outer_asks(&mut ranges);
+    assert_eq!(ranges, [(1, 10), (10, 20), (20, 30), (25, 40)]);
+    assert_eq!(ranges.capacity(), capacity);
+    ranges.clear();
+    retain_outer_asks(&mut ranges);
+    assert!(ranges.is_empty());
 }
 
 /// Diagnostics: the ranges a submission's asking asks about alone
@@ -3715,6 +3769,19 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
     if first >= last {
         return 0;
     }
+    // A normal single-block VEH fault needs neither a heap allocation nor
+    // an alias walk. Preserve the snapshot order of the general path and
+    // fall through whenever alias invalidation may be required.
+    if last - first == 1 {
+        let protected = g.protected.contains(first);
+        if !g.aliased.contains(first) {
+            if protected {
+                unguard(g, &[first]);
+                return 1;
+            }
+            return 0;
+        }
+    }
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
     let aliased: Vec<usize> = g.aliased.range(first..last).collect();
@@ -4044,8 +4111,12 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
     let g = guards();
-    let blocks: Vec<usize> =
-        ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
+    // Keep the guard across all aliases, but append directly to one buffer
+    // rather than allocating a temporary vector for each virtual view.
+    let mut blocks = Vec::new();
+    for &(at, n) in &ranges {
+        blocks.extend(g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)));
+    }
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);
@@ -4635,8 +4706,10 @@ mod parts_tests {
             }
         }
         assert!(!Ahead::new().holds(0, 1));
-        assert_eq!(ahead.take().len(), all.len());
-        assert!(ahead.ranges.is_empty() && !ahead.holds(10, 11));
+        let taken = ahead.take();
+        assert_eq!(taken.ranges.len(), all.len());
+        assert_eq!(taken.most.len(), all.len());
+        assert!(ahead.ranges.is_empty() && ahead.most.is_empty() && !ahead.holds(10, 11));
     }
 
     #[test]

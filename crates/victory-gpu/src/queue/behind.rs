@@ -961,6 +961,51 @@ fn frames_most() -> usize {
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }
 
+// Optional pressure-aware soft admission caps. Explicit user limits
+// remain ceilings, and an explicit zero present limit stays zero.
+// Do not change fence ordering or force a blocked queue to run.
+fn pressure_limits(runs: usize, frames: usize, level: u8) -> (usize, usize) {
+    match level {
+        0 => (runs, frames),
+        1 => (runs.min(32), frames.min(1)),
+        _ => (runs.min(16), 0),
+    }
+}
+
+fn admission_limits() -> (usize, usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_ADAPTIVE").is_some_and(|v| v == "1")) {
+        return (runs_most(), frames_most());
+    }
+    // Enter pressure immediately, but require two seconds of lower
+    // pressure before relaxing. Encode level and time in one atomic so
+    // producers cannot race a recovery against a newer pressure sample.
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms().min(u64::MAX >> 2);
+    let observed = crate::host::current_pressure_level().min(2);
+    let level = loop {
+        let old = STATE.load(Relaxed);
+        let level = (old & 3) as u8;
+        let since = old >> 2;
+        if observed < level && now.saturating_sub(since) < 2000 {
+            break level;
+        }
+        let next = (now.max(since) << 2) | u64::from(observed);
+        if STATE.compare_exchange_weak(old, next, Relaxed, Relaxed).is_ok() {
+            break observed;
+        }
+    };
+    pressure_limits(runs_most(), frames_most(), level)
+}
+
+#[test]
+fn adaptive_submission_limits_never_raise_configured_depth() {
+    assert_eq!(pressure_limits(64, 2, 0), (64, 2));
+    assert_eq!(pressure_limits(64, 2, 1), (32, 1));
+    assert_eq!(pressure_limits(64, 2, 2), (16, 0));
+    assert_eq!(pressure_limits(4, 0, 2), (4, 0));
+}
+
 fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
@@ -1087,10 +1132,11 @@ pub(super) fn submit(this: This, lists: &[This]) {
 
 /// Waits for room in the line, with `queued` submissions in it.
 fn room(queued: u64) {
-    if queued > runs_most() as u64 {
+    let (limit, _) = admission_limits();
+    if queued > limit as u64 {
         let began = Instant::now();
         let _waiting = crate::timeline::span("a submission waits for room in the line");
-        LANE.wait_runs(runs_most());
+        LANE.wait_runs(limit);
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
@@ -1160,7 +1206,7 @@ pub(super) fn present(
     LANE.push_one(this as usize, Job::Present(texture, overlay, shown));
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    LANE.wait_presents(admission_limits().1);
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 

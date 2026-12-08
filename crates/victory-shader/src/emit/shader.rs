@@ -25,7 +25,9 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+/// Exactly a scalar R32_UINT or R32_SINT typed buffer UAV, not packed integer formats.
+pub const VIEW_ATOMIC_R32: u32 = 1 << 29;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -223,6 +225,15 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// One declaration per exact dx.op signature, scoped to this module.
+// A same-name signature mismatch takes the original interning path.
+struct OpDecl {
+    f: V,
+    ret: Ty,
+    attr: Attr,
+    params: Vec<Ty>,
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -258,6 +269,7 @@ pub(crate) struct Shader {
     pub lds_dwords: u32,
     lds: Option<V>,
     main: V,
+    op_decls: std::collections::HashMap<String, OpDecl>,
     pub entry: usize,
 }
 
@@ -311,6 +323,7 @@ impl Shader {
             lds_dwords: 0,
             lds: None,
             main,
+            op_decls: Default::default(),
             entry,
         }
     }
@@ -337,15 +350,28 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(decl) = self.op_decls.get(name)
+            && decl.ret == ret
+            && decl.attr == attr
+            && decl.params.len() == args.len() + 1
+            && decl.params[1..].iter().zip(args).all(|(&ty, &v)| self.m.type_of(v) == ty)
+        {
+            decl.f
+        } else {
+            let mut params = Vec::with_capacity(args.len() + 1);
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params.clone());
+            self.m.ptr(fty);
+            let f = self.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+            if !self.op_decls.contains_key(name) {
+                self.op_decls.insert(name.to_owned(), OpDecl { f, ret, attr, params });
+            }
+            f
+        };
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
@@ -1038,4 +1064,22 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn op_declaration_cache_reuses_exact_signature() {
+    let mut s = Shader::new(false);
+    let arg = s.m.i32(7);
+    let ret = s.t.i32;
+    let entry = s.entry;
+    for _ in 0..16 {
+        s.op(entry, "unary.i32", Attr::ReadNone, ret, 30, &[arg]);
+    }
+    assert_eq!(s.op_decls.len(), 1);
+    let d = &s.op_decls["unary.i32"];
+    assert_eq!(d.ret, ret);
+    assert_eq!(d.params, [ret, ret]);
+    assert_eq!(d.attr, Attr::ReadNone);
 }

@@ -719,6 +719,38 @@ fn save_seconds(value: Option<&str>) -> u64 {
     seconds.unwrap_or(20).max(5)
 }
 
+/// Request a periodic save without occupying a pipeline compiler worker.
+/// A one-slot channel coalesces bursts; forced shutdown saves still call
+/// save(true) and take the same serialization gate.
+pub(super) fn request_save() {
+    use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+    if DIR.get().is_none() { return; }
+    static WORKER: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        if std::env::var_os("VICTORY_LIBRARY_ASYNC_SAVE").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (tx, rx) = sync_channel::<()>(1);
+        std::thread::Builder::new().name("victory-library-save".into()).spawn(move || {
+            // SAFETY: only lower our own thread priority.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            }
+            while rx.recv().is_ok() {
+                save(false);
+            }
+        }).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        match tx.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => return,
+            Err(TrySendError::Disconnected(())) => {}
+        }
+    }
+    save(false);
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and [`save_every`] has passed (or `now`). With no library
 /// (`VICTORY_LIBRARY=0`) nothing is written, the early and slow lists
@@ -778,7 +810,7 @@ pub(crate) fn save(now: bool) {
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
-    let bytes = {
+    let (bytes, saved_added) = {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -787,7 +819,7 @@ pub(crate) fn save(now: bool) {
             return;
         }
         if added == 0 {
-            0
+            (0, 0)
         } else {
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
@@ -795,20 +827,29 @@ pub(crate) fn save(now: bool) {
             let _writing = crate::timeline::span("pipeline: serialize the library to disk");
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
+                // The dirty list bit was consumed above. Retry it even
+                // if no new request arrives before the next save.
+                USED_CHANGED.store(true, Ordering::Release);
                 let _ = std::fs::remove_file(&tmp);
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
+            (size, added)
         }
     };
     store_later(library);
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used_lock().read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    let mut used: Vec<String> = used_lock().read().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    used.sort_unstable();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if library_written.is_err() {
+        // New PSOs may have been stored after serialization. Add the
+        // failed snapshot's dirty count back without overwriting theirs.
+        restore_save_work(&library.added, &USED_CHANGED, saved_added);
+    }
     if bytes > 0 && library_written.is_ok() {
+        SAVED.store(bytes as u64, Ordering::Relaxed);
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -822,12 +863,13 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
-    let slow: Vec<String> = slow_lock()
+    let mut slow: Vec<String> = slow_lock()
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(key, ms)| format!("{key} {ms}"))
         .collect();
+    slow.sort_unstable();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
@@ -842,8 +884,28 @@ pub(crate) fn save(now: bool) {
             new_static_samplers = super::sampler_order::NEW.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+        Err(e) => {
+            USED_CHANGED.store(true, Ordering::Release);
+            tracing::warn!(error = %e, "host pipeline library not saved");
+        }
     }
+}
+
+fn restore_save_work(added: &AtomicU64, changed: &AtomicBool, count: u64) {
+    added.fetch_add(count, Ordering::Relaxed);
+    changed.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+#[test]
+fn failed_pipeline_save_restores_dirty_snapshot_and_concurrent_additions() {
+    let added = AtomicU64::new(3);
+    let changed = AtomicBool::new(false);
+    restore_save_work(&added, &changed, 12);
+    assert_eq!(added.load(Ordering::Relaxed), 15);
+    assert!(changed.load(Ordering::Acquire));
+    restore_save_work(&added, &changed, 0);
+    assert_eq!(added.load(Ordering::Relaxed), 15);
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through

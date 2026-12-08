@@ -20,7 +20,7 @@
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
@@ -135,6 +135,8 @@ fn build() -> [u8; BUILD_LEN] {
         for name in [
             "VICTORY_WAVE_WIDE",
             "VICTORY_SCALAR_SPLITS",
+            "VICTORY_DESCRIPTOR_WIDE",
+            "VICTORY_WATER_TILE_SLOTS",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -261,6 +263,16 @@ fn cached(
     cached_by(cache, build, SOURCE, container, translate, refresh)
 }
 
+// Fixed memory, no unbounded map of in-flight shader keys. The same
+// cache key always selects the same shard, independent of worker count.
+fn translation_guard(key: &CacheKey) -> std::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    static FLIGHTS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hash);
+    FLIGHTS[hash.finish() as usize & 255].lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// [`cached`] with the build of the translator given (`source`).
 fn cached_by(
     cache: &Cache,
@@ -276,7 +288,21 @@ fn cached_by(
     };
     let key = CacheKey::from_parts(&converter, &[&build[..], container]);
     let path = cache.path_for(&key);
-    let mut old = std::fs::read(&path).ok().and_then(|b| decode(&b));
+    let read = || std::fs::read(&path).ok().and_then(|b| decode(&b));
+    let mut old = read();
+    // Hot cache hits never take a translation lock. On a miss, serialize
+    // only the relevant shard and check again after an earlier worker
+    // has published. This also protects stale-entry replacements.
+    let fresh = |entry: &Option<(HostShader, Vec<u8>)>| {
+        entry.as_ref().is_some_and(|(_, made_by)| !refresh || made_by == source.as_bytes())
+    };
+    let _flight = if fresh(&old) {
+        None
+    } else {
+        let held = translation_guard(&key);
+        old = read();
+        Some(held)
+    };
     if let Some((shader, made_by)) = old.take() {
         if made_by != source.as_bytes() {
             STALE.fetch_add(1, Ordering::Relaxed);
@@ -526,6 +552,31 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    #[test]
+    fn parallel_cache_misses_translate_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let translations = std::sync::atomic::AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let cache = &cache;
+                let translations = &translations;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    let got = cached_by(cache, &[9; BUILD_LEN], "parallel", b"shared", |_| {
+                        translations.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(shader())
+                    }, true).unwrap();
+                    assert_eq!(got, shader());
+                });
+            }
+        });
+        assert_eq!(translations.load(Ordering::Relaxed), 1);
     }
 
     #[test]

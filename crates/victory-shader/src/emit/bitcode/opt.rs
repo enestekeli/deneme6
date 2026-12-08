@@ -32,6 +32,8 @@
 
 use std::collections::HashMap;
 
+type ExprMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::structure::Fx>>;
+
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
@@ -158,8 +160,47 @@ fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
 struct Facts {
-    bits: HashMap<V, bool>,
-    compares: HashMap<(u8, V, V), bool>,
+    // Only V::Inst values are learned. One byte per instruction is
+    // sufficient; constants and other values remain unknown here.
+    bits: Vec<Option<bool>>,
+    compares: ExprMap<(u8, V, V), bool>,
+}
+
+impl Facts {
+    fn bit(&self, v: V) -> Option<bool> {
+        let V::Inst(i) = v else { return None };
+        self.bits.get(i as usize).copied().flatten()
+    }
+
+    fn remember(&mut self, i: u32, holds: bool) {
+        let i = i as usize;
+        if self.bits.len() <= i {
+            self.bits.resize(i + 1, None);
+        }
+        self.bits[i] = Some(holds);
+    }
+
+    fn forget(&mut self, v: V) {
+        if let V::Inst(i) = v
+            && let Some(bit) = self.bits.get_mut(i as usize)
+        {
+            *bit = None;
+        }
+    }
+}
+
+#[test]
+fn dense_facts_preserve_unknown_and_restore_branch_scope() {
+    let mut facts = Facts::default();
+    facts.remember(5, false);
+    facts.remember(300, true);
+    assert_eq!(facts.bit(V::Inst(5)), Some(false));
+    assert_eq!(facts.bit(V::Inst(300)), Some(true));
+    assert_eq!(facts.bit(V::Inst(6)), None);
+    assert_eq!(facts.bit(V::Const(5)), None);
+    facts.forget(V::Inst(300));
+    assert_eq!(facts.bit(V::Inst(300)), None);
+    assert_eq!(facts.bit(V::Inst(5)), Some(false));
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -380,10 +421,10 @@ impl Module {
     /// follows from it for the values `v` was made of.
     fn learn(&self, v: V, holds: bool, facts: &mut Facts, learned: &mut Learned, depth: u32) {
         let V::Inst(i) = v else { return };
-        if facts.bits.contains_key(&v) {
+        if facts.bit(v).is_some() {
             return;
         }
-        facts.bits.insert(v, holds);
+        facts.remember(i, holds);
         learned.bits.push(v);
         if depth == 0 {
             return;
@@ -1162,25 +1203,27 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: ExprMap<Key, V> = ExprMap::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: ExprMap<Key, V> = ExprMap::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(usize, Learned),
         }
+        let mut added: Vec<Key> = Vec::new();
+        let mut joins: ExprMap<Vec<(usize, V)>, V> = ExprMap::default();
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
-                    for k in keys {
+                Step::Leave(mark, learned) => {
+                    for k in added.drain(mark..) {
                         known.remove(&k);
                     }
                     for v in learned.bits {
-                        facts.bits.remove(&v);
+                        facts.forget(v);
                     }
                     for k in learned.compares {
                         facts.compares.remove(&k);
@@ -1188,7 +1231,7 @@ impl Module {
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let mark = added.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -1199,7 +1242,7 @@ impl Module {
             {
                 self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
+            let known_bit = |facts: &Facts, v: V| match facts.bit(v) {
                 Some(true) => yes,
                 Some(false) => no,
                 None => v,
@@ -1207,7 +1250,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1220,7 +1263,8 @@ impl Module {
                         .iter()
                         .map(|&(v, from)| (from, resolve(&repl, v)))
                         .collect();
-                    key.sort();
+                    // Equal tuple keys are indistinguishable; stability is unnecessary.
+                    key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
@@ -1235,9 +1279,12 @@ impl Module {
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            // Compact the original instruction buffer instead of
+            // allocating another equally large buffer on every pass.
+            let mut kept = 0;
+            for at in 0..body.len() {
+                let i = body[at];
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -1287,14 +1334,16 @@ impl Module {
                 if class == Effect::Writes {
                     read.clear();
                 }
-                kept.push(i);
+                body[kept] = i;
+                kept += 1;
             }
-            self.blocks[b].body = kept;
+            body.truncate(kept);
+            self.blocks[b].body = body;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(mark, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }

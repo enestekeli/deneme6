@@ -124,7 +124,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_ATOMIC_R32, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -500,9 +500,8 @@ struct Prepared<'a> {
 /// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
 /// the container and calls [`emit`] calls this first. Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    lower::host_max_wave() == 32
-        && c.digest == water_tile_slots::CONTAINER
-        && water_tile_slots::on()
+    c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on(lower::host_max_wave())
         && water_tile_slots::rewrite(native)
 }
 
@@ -651,6 +650,23 @@ pub fn emit(
                         eprintln!("SCALAR-SPLITS not widened: {:?}", other.err());
                     }
                 }
+            }
+        }
+    }
+    // A descriptor phi can survive scalar SSA simplification. Retry
+    // these joins only where one console wave is one host wave; never
+    // introduce a group barrier just to make a descriptor uniform.
+    // Keep the successful original nonuniform form if widening fails.
+    if native.stage == HwStage::Cs
+        && !(native.wave64 && lower::host_max_wave() == 32)
+        && std::env::var_os("VICTORY_DESCRIPTOR_WIDE").is_none_or(|v| v != "0")
+        && original.is_ok()
+    {
+        let splits = lower::descriptor_splits(p, st, res).unwrap_or_default();
+        if !splits.is_empty() {
+            let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+            if let Ok((shader, _)) = widen(c, native, p, &splits, why) {
+                return Ok(shader);
             }
         }
     }
