@@ -1810,9 +1810,11 @@ pub(crate) fn prepare_alias_migration(
     }
     if pending.is_none() {
         // Reserve no more than 4 candidates, each at most 16 MiB.
-        if footprint(&r.desc).is_none_or(|f| f.size > 16 << 20 || !crate::residency::replacement_room(f.size)) {
+        let bytes = footprint(&r.desc)?.size;
+        if bytes > 16 << 20 {
             return None;
         }
+        let _budget = crate::residency::reserve_replacement(bytes)?;
         // The reservation follows the candidate, including allocation
         // failures and unwinding before publication.
         let reservation = AliasReservation::take()?;
@@ -1988,7 +1990,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         && !crate::texture::host_wrote(this as usize)
         && alias_of(this).is_some()
         && crate::residency::replacement_room(footprint(&r.desc).map_or(u64::MAX, |f| f.size));
-    if migrate {
+    if migrate
+        && let Some(_budget) = crate::residency::reserve_replacement(footprint(&r.desc).map_or(u64::MAX, |f| f.size))
+    {
         let clear = r.host.clear.as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
         if let Some(texture) = host_texture_as(&r.desc, r.host.state, clear, false, false) {
