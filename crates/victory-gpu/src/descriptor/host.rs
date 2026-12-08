@@ -4725,6 +4725,25 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// Resolve a descriptor's element range without letting malformed guest
+/// fields wrap into an unrelated buffer or alias.
+fn checked_view_range(base: u64, first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    let address = base.checked_add(first.checked_mul(element)?)?;
+    let bytes = u64::from(count).checked_mul(element)?;
+    address.checked_add(bytes)?;
+    Some((address, bytes))
+}
+
+#[test]
+fn checked_view_range_rejects_wraparound() {
+    assert_eq!(checked_view_range(100, 3, 4, 8), Some((124, 32)));
+    assert_eq!(checked_view_range(100, 3, 0, 8), Some((124, 0)));
+    assert_eq!(checked_view_range(0, u64::MAX, 1, 4), None);
+    assert_eq!(checked_view_range(u64::MAX - 3, 1, 1, 4), None);
+    assert_eq!(checked_view_range(0, 0, 2, u64::MAX), None);
+    assert_eq!(checked_view_range(u64::MAX - 3, 0, 1, 4), None);
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -4751,10 +4770,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The address a shader finds in a descriptor of title memory: where a
@@ -4856,10 +4872,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -4974,7 +4987,8 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     } else {
         crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let (start, end) = (first * element, ((first + u64::from(count)) * element).next_multiple_of(4));
+    let (start, bytes) = checked_view_range(0, first, count, element)?;
+    let end = start.checked_add(bytes)?.checked_next_multiple_of(4)?;
     let end = end.min(width & !3);
     let from = start & !15;
     if end <= start {
@@ -4999,9 +5013,12 @@ fn buffer_srv(
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let (start, bytes) = checked_view_range(address, own.FirstElement, own.NumElements, unit)?;
+    if bytes == 0 {
+        return None;
+    }
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -5034,7 +5051,7 @@ fn buffer_srv(
             );
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -5117,9 +5134,12 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let (start, bytes) = checked_view_range(address, own.FirstElement, own.NumElements, unit)?;
+    if bytes == 0 {
+        return None;
+    }
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, bytes, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -5156,7 +5176,7 @@ fn buffer_uav(
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
