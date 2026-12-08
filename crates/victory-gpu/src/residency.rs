@@ -248,7 +248,7 @@ pub(crate) fn dual_segment_pressure(memory: Option<[u64; 4]>) -> bool {
 fn replacement_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
     memory.is_some_and(|[local, used, shared, shared_used]| {
         local > 0 && bytes > 0
-            && u128::from(used.saturating_add(bytes)) * 100 <= u128::from(local) * 90
+            && (u128::from(used) + u128::from(bytes)) * 100 <= u128::from(local) * 90
             && (shared == 0 || u128::from(shared_used) * 100 < u128::from(shared) * 75)
     })
 }
@@ -256,6 +256,45 @@ fn replacement_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
 pub(crate) fn replacement_room(bytes: u64) -> bool {
     !on() || (!pressured() && !critical_commit()
         && replacement_fits(crate::host::host().and_then(|h| h.video_memory()), bytes))
+}
+
+// Account for concurrent optional replacement allocations before the
+// driver's DXGI accounting has had an opportunity to observe them.
+static REPLACEMENT_RESERVED: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_replacement_bytes(counter: &AtomicU64, memory: Option<[u64; 4]>, bytes: u64) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        let total = current.checked_add(bytes)?;
+        replacement_fits(memory, total).then_some(total)
+    }).is_ok()
+}
+
+pub(crate) struct ReplacementReservation(u64);
+
+impl Drop for ReplacementReservation {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            REPLACEMENT_RESERVED.fetch_sub(self.0, Ordering::AcqRel);
+        }
+    }
+}
+
+/// A scoped admission token for optional replacements only. Hold it
+/// through creation, not through later GPU use (DXGI accounts live objects).
+/// This covers simultaneous allocations, not delayed DXGI accounting.
+pub(crate) fn reserve_replacement(bytes: u64) -> Option<ReplacementReservation> {
+    if !on() {
+        return Some(ReplacementReservation(0));
+    }
+    if pressured() || critical_commit() {
+        return None;
+    }
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    reserve_replacement_bytes(&REPLACEMENT_RESERVED, memory, bytes)
+        .then(|| ReplacementReservation(bytes))
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -632,6 +671,27 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_replacement_reservations_cannot_exceed_snapshot_budget() {
+        let reserved = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let memory = Some([1000, 800, 1000, 0]);
+        let winners = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                barrier.wait();
+                reserve_replacement_bytes(&reserved, memory, 100)
+            })).collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(reserved.load(Ordering::Acquire), 100);
+        reserved.fetch_sub(100, Ordering::AcqRel);
+        assert!(reserve_replacement_bytes(&reserved, memory, 100));
+        assert!(!reserve_replacement_bytes(&reserved, memory, u64::MAX));
+        assert!(!reserve_replacement_bytes(&reserved, memory, 0));
+        assert!(!replacement_fits(Some([u64::MAX, u64::MAX, 0, 0]), 1));
+    }
 
     #[test]
     fn p0_dual_pressure_and_replacement_reserve() {
