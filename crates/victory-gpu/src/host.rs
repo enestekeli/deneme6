@@ -8064,9 +8064,13 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                let va = diagnostic_fault_address(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                text.push_str(&format!("; page fault at {raw:#x}"));
+                if va != raw {
+                    text.push_str(&format!(" (sign-extended 48-bit report: {va:#x})"));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -13180,6 +13184,23 @@ fn last_notes(runs: &[&HostList]) -> String {
     {
         let _ = runs;
         String::new()
+    }
+}
+
+/// Some DRED implementations report only the low 48 bits of a canonical
+/// GPU virtual address. Normalize for diagnostic lookup only; never change
+/// addresses passed to the GPU.
+fn diagnostic_fault_address(raw: u64) -> u64 {
+    if raw >> 47 == 1 { raw | 0xffff_0000_0000_0000 } else { raw }
+}
+
+#[test]
+fn diagnostic_fault_address_preserves_full_and_low_addresses() {
+    assert_eq!(diagnostic_fault_address(0xb802_1004_0000), 0xffff_b802_1004_0000);
+    assert_eq!(diagnostic_fault_address(0x8000_0000_0000), 0xffff_8000_0000_0000);
+    assert_eq!(diagnostic_fault_address(0xffff_ffff_ffff), u64::MAX);
+    for raw in [0, 0x7fff_ffff_ffff, 0xffff_b802_1004_0000, 0x1_8000_0000_0000] {
+        assert_eq!(diagnostic_fault_address(raw), raw);
     }
 }
 
