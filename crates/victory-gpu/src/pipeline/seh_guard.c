@@ -34,3 +34,15 @@ HRESULT name(void *device, const void *desc, const GUID *iid, void **out, DWORD 
 GUARDED(victory_guard_compute, ID3D12Device, D3D12_COMPUTE_PIPELINE_STATE_DESC, ID3D12Device_CreateComputePipelineState)
 GUARDED(victory_guard_graphics, ID3D12Device, D3D12_GRAPHICS_PIPELINE_STATE_DESC, ID3D12Device_CreateGraphicsPipelineState)
 GUARDED(victory_guard_stream, ID3D12Device2, D3D12_PIPELINE_STATE_STREAM_DESC, ID3D12Device2_CreatePipelineState)
+
+/* Deterministic test of the native exception boundary, no GPU required. */
+DWORD victory_guard_test(void) {
+    DWORD fault = 0;
+    __try {
+        RaiseException(EXCEPTION_ILLEGAL_INSTRUCTION, 0, 0, NULL);
+    }
+    __except (compiler_fault(GetExceptionCode(), &fault)) {
+        return fault;
+    }
+    return 0;
+}
