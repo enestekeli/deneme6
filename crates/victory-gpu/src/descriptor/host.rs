@@ -243,7 +243,13 @@ impl DynamicBits {
     }
 
     /// Clears `first..end` and returns how many slots were previously taken.
+    #[cfg(test)]
     fn clear_range(&mut self, first: usize, end: usize) -> u32 {
+        self.clear_range_with(first, end, |_| {})
+    }
+
+    // Visit only occupied slots, before publishing them as free under next.
+    fn clear_range_with(&mut self, first: usize, end: usize, mut before_free: impl FnMut(usize)) -> u32 {
         let mut given = 0u32;
         let mut i = first;
         while i < end {
@@ -251,7 +257,12 @@ impl DynamicBits {
             let bit = i & 63;
             let take = (64 - bit).min(end - i);
             let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
-            given += (self.words[w] & mask).count_ones();
+            let mut occupied = self.words[w] & mask;
+            given += occupied.count_ones();
+            while occupied != 0 {
+                before_free(w * 64 + occupied.trailing_zeros() as usize);
+                occupied &= occupied - 1;
+            }
             self.words[w] &= !mask;
             i += take;
         }
@@ -3419,38 +3430,47 @@ impl HostHeap {
     /// [`dynamic`]: HostHeap::dynamic
     #[allow(dead_code)]
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.count) else {
-            return;
-        };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if (at as usize) < end {
-            let given = guard.1.clear_range(at as usize, end);
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.release_batch(&[(first, n)]);
     }
 
-    /// Gives back a batch of `(first, n)` dynamic slot ranges under a single
-    /// `self.next` lock acquisition.
+    /// Give back ranges under one allocator lock. Detach the old resource
+    /// and reset its pointer mirror before the slot can acquire a new owner.
+    /// Retire outside the allocator lock to avoid holding it
+    /// across host retirement work.
     pub(crate) fn release_batch(&self, ranges: &[(u32, u32)]) {
+        use std::sync::atomic::Ordering::Relaxed;
         if ranges.is_empty() {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let mut given_total = 0u32;
-        for &(first, n) in ranges {
-            let Some(at) = first.checked_sub(self.count) else {
-                continue;
-            };
-            let end = at.saturating_add(n).min(self.dynamic) as usize;
-            if (at as usize) < end {
-                given_total = given_total.saturating_add(guard.1.clear_range(at as usize, end));
+        let mut old = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut given_total = 0u32;
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if (at as usize) < end {
+                    given_total += guard.1.clear_range_with(at as usize, end, |offset| {
+                        let index = self.count as usize + offset;
+                        if self.kept_raw[index].load(Relaxed) != 0 {
+                            let mut slot = self.kept[index].lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(resource) = slot.take() {
+                                old.push(resource);
+                            }
+                            self.kept_raw[index].store(0, Relaxed);
+                        }
+                    });
+                }
+            }
+            if given_total > 0 {
+                self.free.fetch_add(given_total, Relaxed);
+                self.too_long.store(u32::MAX, Relaxed);
             }
         }
-        if given_total > 0 {
-            self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        for resource in old {
+            crate::host::retire_resource(resource);
         }
     }
 
@@ -7548,6 +7568,20 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn dynamic_release_visits_only_occupied_slots_once() {
+        let mut bits = DynamicBits::new(130);
+        bits.set_range(62, 5);
+        bits.set_range(70, 1);
+        bits.set_range(129, 1);
+        let mut visited = Vec::new();
+        assert_eq!(bits.clear_range_with(63, 130, |i| visited.push(i)), 6);
+        assert_eq!(visited, [63, 64, 65, 66, 70, 129]);
+        assert_eq!(bits.occupied(62), Some(true));
+        assert_eq!(bits.clear_range_with(63, 130, |_| panic!("already free")), 0);
+        assert_eq!(bits.clear_range_with(62, 63, |i| assert_eq!(i, 62)), 1);
     }
 
     #[test]
