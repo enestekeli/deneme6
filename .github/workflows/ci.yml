@@ -114,6 +114,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p victory-gpu --lib --locked direct_dimensions_reject
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: AMD compiler guard and descriptor lowering regressions
+        shell: pwsh
+        run: |
+          cargo test -p victory-gpu --lib --locked native_compiler_guard_catches_synthetic_seh_exception
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-shader --lib --locked waterfall_loops_over_descriptors_joined_per_lane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p victory-gpu --lib --locked copy_mip_mapping_preserves_array_and_stencil_plane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: X11 shader IR tests
         run: |
           cargo test -p victory-shader --lib --locked ir::
