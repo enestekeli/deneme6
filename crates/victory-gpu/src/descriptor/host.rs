@@ -220,7 +220,7 @@ impl DynamicBits {
     }
 
     /// Whether slot `index` is marked taken. `None` when `index` is past the mask.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     fn occupied(&self, index: usize) -> Option<bool> {
         if index >= self.len {
             return None;
