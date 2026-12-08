@@ -37,6 +37,16 @@ unsafe extern "C" {
     fn victory_guard_stream(device: *mut std::ffi::c_void, desc: *const std::ffi::c_void, iid: *const windows::core::GUID, out: *mut *mut std::ffi::c_void, fault: *mut u32) -> i32;
 }
 
+#[cfg(all(test, target_env = "msvc"))]
+#[test]
+fn native_compiler_guard_catches_synthetic_seh_exception() {
+    unsafe extern "C" {
+        fn victory_guard_test() -> u32;
+    }
+    // SAFETY: the native test raises and handles an exception within C.
+    assert_eq!(unsafe { victory_guard_test() }, 0xc000_001d);
+}
+
 #[cfg(target_env = "msvc")]
 fn guarded_create<D>(
     device: &impl windows::core::Interface, desc: &D, name: &str, call: GuardCall,
